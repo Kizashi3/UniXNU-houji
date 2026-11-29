@@ -8,6 +8,7 @@ on:
       - codex/battery-r721
       - codex/gpu-a750-v108
       - gpu-vktest-launchd-r738
+      - codex/houji-wifi-r738-ci
     paths-ignore:
       - ".github/workflows/data-seed-2g.yml"
       - "scripts/make-data-seed.py"
@@ -832,6 +833,28 @@ jobs:
           # Sweet AppleCLCD replaces the legacy display archive
           # DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-native-legacy-display.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
+      - name: Install the Houji Wi-Fi XNU patch
+        if: github.ref_name == 'codex/houji-wifi-r738-ci'
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          patch="$DEVICE_DIR/patches/xnu/houji-wifi-native.patch"
+          test -s "$patch"
+          install -m 644 "$patch" patches/xnu/zz-houji-wifi-native.patch
+          install -m 644 "$patch" out/houji/tree/patches/xnu/zz-houji-wifi-native.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          anchor = "python3 scripts/prepare-xnu-source.py\n"
+          hook = 'python3 "$DEVICE_DIR/scripts/register-houji-wifi.py" .cache/xnu-work/iokit/KernelConfigTables.cpp\n'
+          for path in (Path("scripts/build-xnu-4k-baseline.sh"),
+                       Path("out/houji/tree/scripts/build-xnu-4k-baseline.sh")):
+              text = path.read_text()
+              if text.count(anchor) != 1:
+                  raise SystemExit(f"Unexpected XNU staging layout in {path}")
+              if hook not in text:
+                  path.write_text(text.replace(anchor, anchor + hook, 1))
+          PY
+
       - name: Build houji kernel
         working-directory: unixnu
         env:
@@ -904,6 +927,23 @@ jobs:
             echo "warning: AES base constructor symbol not found in the image"
           fi
 
+      - name: Verify native Wi-Fi in the linked kernel
+        if: success() && github.ref_name == 'codex/houji-wifi-r738-ci'
+        working-directory: unixnu
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("out/houji/kernel/kernel.macho").read_bytes()
+          for marker in (
+              b"'IOClass'         = IO80211Controller;",
+              b"houji-wifi-pcie",
+              b"GIULIA WIFI: PCIe/MHI/QMI/WMI ready;",
+              bytes.fromhex("9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
+          ):
+              if marker not in kernel:
+                  raise SystemExit(f"Missing native Wi-Fi marker {marker!r}")
+          PY
+
       - name: Audit IOBlockStorageDevice ABI (diagnostic)
         if: always()
         working-directory: unixnu
@@ -925,7 +965,7 @@ jobs:
           } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Build APFS Data seed (hdiutil, sheng method)
-        if: always()
+        if: always() && github.ref_name != 'codex/houji-wifi-r738-ci'
         working-directory: unixnu
         run: |
           mkdir -p "$DIAG_DIR" out/houji/kernel
@@ -1009,7 +1049,7 @@ jobs:
         run: shasum -a 256 out/houji/kernel/kernel.macho > out/houji/kernel/kernel.macho.sha256
 
       - name: Upload kernel and reports
-        if: always()
+        if: always() && github.ref_name != 'codex/houji-wifi-r738-ci'
         uses: actions/upload-artifact@v4
         with:
           name: houji-xnu-kernel-${{ github.run_number }}
@@ -1024,12 +1064,24 @@ jobs:
             unixnu/out/houji/.config
             device/unixnu.lock
 
+      - name: Upload Houji Wi-Fi verification artifacts
+        if: always() && github.ref_name == 'codex/houji-wifi-r738-ci'
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-wifi-kernel-${{ github.run_number }}
+          if-no-files-found: warn
+          path: |
+            unixnu/out/houji/kernel/kernel.macho
+            unixnu/out/houji/kernel/kernel.json
+            unixnu/out/houji/kernel/kernel.macho.sha256
+            unixnu/out/houji/logs/*.log
+
       # Console logs are only readable with an API token, which this workspace
       # does not have, so publish the collected logs and the kernel image on
       # paths that anonymous HTTP can read: the ci-kernel-mrk branch for text
       # and a release for the binaries.
       - name: Publish CI diagnostics
-        if: always() && github.ref_name != 'codex/battery-r721'
+        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-r738-ci'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
