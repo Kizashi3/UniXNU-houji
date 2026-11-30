@@ -8,7 +8,7 @@ on:
       - codex/battery-r721
       - codex/gpu-a750-v108
       - gpu-vktest-launchd-r738
-      - codex/houji-wifi-r738-ci
+      - codex/houji-wifi-fps39-ci
     paths-ignore:
       - ".github/workflows/data-seed-2g.yml"
       - "scripts/make-data-seed.py"
@@ -834,7 +834,7 @@ jobs:
           # DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-native-legacy-display.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Install the Houji Wi-Fi XNU patch
-        if: github.ref_name == 'codex/houji-wifi-r738-ci'
+        if: github.ref_name == 'codex/houji-wifi-fps39-ci'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -935,7 +935,7 @@ jobs:
           fi
 
       - name: Verify native Wi-Fi in the linked kernel
-        if: success() && github.ref_name == 'codex/houji-wifi-r738-ci'
+        if: success() && github.ref_name == 'codex/houji-wifi-fps39-ci'
         working-directory: unixnu
         run: |
           python3 - <<'PY'
@@ -972,7 +972,7 @@ jobs:
           } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Build APFS Data seed (hdiutil, sheng method)
-        if: always() && github.ref_name != 'codex/houji-wifi-r738-ci'
+        if: always() && github.ref_name != 'codex/houji-wifi-fps39-ci'
         working-directory: unixnu
         run: |
           mkdir -p "$DIAG_DIR" out/houji/kernel
@@ -1056,7 +1056,7 @@ jobs:
         run: shasum -a 256 out/houji/kernel/kernel.macho > out/houji/kernel/kernel.macho.sha256
 
       - name: Upload kernel and reports
-        if: always() && github.ref_name != 'codex/houji-wifi-r738-ci'
+        if: always() && github.ref_name != 'codex/houji-wifi-fps39-ci'
         uses: actions/upload-artifact@v4
         with:
           name: houji-xnu-kernel-${{ github.run_number }}
@@ -1072,7 +1072,7 @@ jobs:
             device/unixnu.lock
 
       - name: Upload Houji Wi-Fi verification artifacts
-        if: always() && github.ref_name == 'codex/houji-wifi-r738-ci'
+        if: always() && github.ref_name == 'codex/houji-wifi-fps39-ci'
         uses: actions/upload-artifact@v4
         with:
           name: houji-wifi-kernel-${{ github.run_number }}
@@ -1088,7 +1088,7 @@ jobs:
       # paths that anonymous HTTP can read: the ci-kernel-mrk branch for text
       # and a release for the binaries.
       - name: Publish CI diagnostics
-        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-r738-ci'
+        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-fps39-ci'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
