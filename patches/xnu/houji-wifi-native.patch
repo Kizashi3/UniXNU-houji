@@ -7814,7 +7814,7 @@ new file mode 100644
 +    if((n!=GWI_GET_BYTES&&n!=GWI_SET_BYTES) || out>GWI_SET_CAPACITY ||
 +       (!a->structureInputDescriptor && !a->structureInput) ||
 +       (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
-+    uint8_t *owned_input=NULL;const uint8_t *input=a->structureInput;
++    uint8_t *owned_input=NULL;const uint8_t *input=(const uint8_t *)a->structureInput;
 +    if(a->structureInputDescriptor) {
 +        owned_input=(uint8_t *)IOMalloc(n);if(!owned_input)return kIOReturnNoMemory;
 +        if(a->structureInputDescriptor->readBytes(0,owned_input,n)!=n){gw_free_request(owned_input,n);return kIOReturnBadArgument;}
