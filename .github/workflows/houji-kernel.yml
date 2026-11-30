@@ -846,13 +846,20 @@ jobs:
           from pathlib import Path
           anchor = "python3 scripts/prepare-xnu-source.py\n"
           hook = 'python3 "$DEVICE_DIR/scripts/register-houji-wifi.py" .cache/xnu-work/iokit/KernelConfigTables.cpp\n'
+          loop = 'for PATCH in "$ROOT"/patches/xnu/*.patch'
+          remove = 'python3 "$DEVICE_DIR/scripts/register-houji-wifi.py" --remove .cache/xnu-work/iokit/KernelConfigTables.cpp\n'
           for path in (Path("scripts/build-xnu-4k-baseline.sh"),
                        Path("out/houji/tree/scripts/build-xnu-4k-baseline.sh")):
               text = path.read_text()
               if text.count(anchor) != 1:
                   raise SystemExit(f"Unexpected XNU staging layout in {path}")
+              if text.count(loop) != 1:
+                  raise SystemExit(f"Unexpected XNU patch loop in {path}")
+              if remove not in text:
+                  text = text.replace(loop, remove + loop, 1)
               if hook not in text:
-                  path.write_text(text.replace(anchor, anchor + hook, 1))
+                  text = text.replace(anchor, anchor + hook, 1)
+              path.write_text(text)
           PY
 
       - name: Build houji kernel
