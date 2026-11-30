@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       xcode:
-        description: Xcode version on the macOS runner
+        description: Unused on the Linux runner (kept for dispatch compatibility)
         required: true
         default: "26.6"
 
@@ -25,9 +25,10 @@ permissions:
 
 jobs:
   kernel:
-    # macos-26 repeatedly sat unassigned for 15 minutes on this repository,
-    # which is GitHub's queue timeout for an unacquired hosted runner.
-    runs-on: macos-15
+    # macOS runners are intermittently left unassigned until GitHub's queue
+    # timeout. The pinned UniXNU tree includes the cross-compiler used by the
+    # other Houji port, so build this kernel on a Linux runner instead.
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       DEVICE_DIR: ${{ github.workspace }}/device
@@ -79,38 +80,35 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install host tools
-        run: |
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
+      - name: Restore Linux toolchain cache
+        id: linux-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/unixnu-linux
+          key: unixnu-linux-toolchain-${{ hashFiles('unixnu/scripts/linux/**') }}
+          restore-keys: unixnu-linux-toolchain-
 
-      - name: Validate runner
+      - name: Install Linux host tools and toolchain
+        working-directory: unixnu
         run: |
-          # A push-triggered run has no workflow inputs, so resolve Xcode from the
-          # runner rather than trusting the dispatch-only input path.
-          selected=""
-          for candidate in "/Applications/Xcode_${XCODE_INPUT:-26.6}.app/Contents/Developer" \
-                           "$(xcode-select -p)" /Applications/Xcode.app/Contents/Developer; do
-            if [ -n "$candidate" ] && [ -d "$candidate" ]; then
-              selected="$candidate"
-              break
-            fi
-          done
-          if [ -z "$selected" ]; then
-            echo "no usable Xcode found on this runner"
-            ls -d /Applications/Xcode* 2>/dev/null || true
-            exit 1
-          fi
-          echo "selected DEVELOPER_DIR=$selected"
-          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
-          export DEVELOPER_DIR="$selected"
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --find mig
-          for tool in git make clang cmake ninja unifdef; do command -v "$tool"; done
+          sudo env UNIXNU_TOOLCHAIN="$HOME/unixnu-linux" \
+            python3 scripts/linux/setup-toolchain.py "$HOME/unixnu-linux"
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/unixnu-linux"
+          echo "UNIXNU_TOOLCHAIN=$HOME/unixnu-linux" >> "$GITHUB_ENV"
+
+      - name: Save Linux toolchain cache
+        if: always() && steps.linux-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/unixnu-linux
+          key: unixnu-linux-toolchain-${{ hashFiles('unixnu/scripts/linux/**') }}
+
+      - name: Validate Linux toolchain
+        run: |
+          set -euo pipefail
+          "$HOME/unixnu-linux/llvm/bin/clang" --version
+          command -v xcrun
+          for tool in git make cmake ninja unifdef; do command -v "$tool"; done
           mkdir -p "$DIAG_DIR"
 
       - name: Configure and fetch sources
@@ -868,6 +866,9 @@ jobs:
         working-directory: unixnu
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Linux needs the wrapper because the archive builders replay the
+          # per-object compile recipes that XNU's makefiles do not emit.
+          CCACHE: python3 ${{ env.DEVICE_DIR }}/scripts/compile-records.py
           # Rewrites the AES bindings the build generates (see ci-hooks/sitecustomize.py).
           PYTHONPATH: ${{ env.DEVICE_DIR }}/ci-hooks
         run: |
