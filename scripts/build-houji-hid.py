@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the in-kernel IOHIDEventService stack and SweetHIDTouch."""
 import json
+import shutil
 import subprocess
 import struct
 import sys
@@ -90,9 +91,12 @@ for name in names:
         sys.exit(1)
     if name == "HoujiNativeTouch.cpp":
         verify_native_vtable(obj, json.loads((src_dir / "abi-audit.json").read_text()))
-        llvm = Path(subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()) / "bin"
+        llvm_objcopy = shutil.which("llvm-objcopy")
+        if not llvm_objcopy:
+            llvm = Path(subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()) / "bin"
+            llvm_objcopy = str(llvm / "llvm-objcopy")
         late = out / "HoujiNativeTouch.late.o"
-        subprocess.run([llvm / "llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
+        subprocess.run([llvm_objcopy, "--remove-section=__DATA,__mod_init_func",
                         "--globalize-symbol=__GLOBAL__sub_I_HoujiNativeTouch.cpp", obj, late], check=True)
         bindings = out / "iohiddevice-bindings.o"
         subprocess.run(["xcrun", "clang", "-target", "arm64-apple-ios17.0", "-c",
