@@ -91,13 +91,19 @@ for name in names:
         sys.exit(1)
     if name == "HoujiNativeTouch.cpp":
         verify_native_vtable(obj, json.loads((src_dir / "abi-audit.json").read_text()))
-        llvm_objcopy = shutil.which("llvm-objcopy")
-        if not llvm_objcopy:
-            llvm = Path(subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()) / "bin"
-            llvm_objcopy = str(llvm / "llvm-objcopy")
         late = out / "HoujiNativeTouch.late.o"
-        subprocess.run([llvm_objcopy, "--remove-section=__DATA,__mod_init_func",
-                        "--globalize-symbol=__GLOBAL__sub_I_HoujiNativeTouch.cpp", obj, late], check=True)
+        if sys.platform.startswith("linux"):
+            subprocess.run([sys.executable, str(ROOT / "scripts/macho-late-object.py"),
+                            "--remove-section", "__DATA,__mod_init_func",
+                            "--globalize-symbol", "__GLOBAL__sub_I_HoujiNativeTouch.cpp",
+                            str(obj), str(late)], check=True)
+        else:
+            llvm_objcopy = shutil.which("llvm-objcopy")
+            if not llvm_objcopy:
+                llvm = Path(subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()) / "bin"
+                llvm_objcopy = str(llvm / "llvm-objcopy")
+            subprocess.run([llvm_objcopy, "--remove-section=__DATA,__mod_init_func",
+                            "--globalize-symbol=__GLOBAL__sub_I_HoujiNativeTouch.cpp", obj, late], check=True)
         bindings = out / "iohiddevice-bindings.o"
         subprocess.run(["xcrun", "clang", "-target", "arm64-apple-ios17.0", "-c",
                         src_dir / "iohiddevice-bindings.S", "-o", bindings], check=True)

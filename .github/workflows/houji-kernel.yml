@@ -862,6 +862,10 @@ jobs:
               path.write_text(text)
           PY
 
+      - name: Validate Mach-O late-object editor
+        working-directory: unixnu
+        run: python3 "$DEVICE_DIR/scripts/macho-late-object.py" --self-test
+
       - name: Build houji kernel
         working-directory: unixnu
         env:
