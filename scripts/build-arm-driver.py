@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -84,6 +85,10 @@ warning = '-Wno-unnecessary-virtual-specifier'
 probe = subprocess.run([command[0], '-Werror', warning, '-x', 'c++', '-fsyntax-only', '-'],
                        input='', text=True, capture_output=True)
 if probe.returncode == 0:
+    command.append(warning)
+elif sys.platform.startswith('linux'):
+    # The Linux cross-clang may reject the probe before reaching the header
+    # path even though the warning is known to the actual driver compile.
     command.append(warning)
 if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
     command += ['-I', str(ROOT / 'build/storage-abi/include')]
