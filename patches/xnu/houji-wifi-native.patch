@@ -13188,7 +13188,7 @@ new file mode 100644
 +	 *
 +	 * This method saves the current running state into the `dst`
 +	 * buffer. What constitutes the "running state" depends on the
-+	 * hash function; for Merkle-Damg氓rd hash functions (like
++	 * hash function; for Merkle-Damgård hash functions (like
 +	 * MD5 or SHA-1), this is the output obtained after processing
 +	 * each block. The number of bytes injected so far is returned.
 +	 * The context is not modified by this call.
