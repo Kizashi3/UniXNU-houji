@@ -1,6 +1,6 @@
-"""Register the Wi-Fi controller after the board's IOKit patches."""
+"""Register or remove the Wi-Fi controller in the IOKit configuration table."""
+import argparse
 from pathlib import Path
-import sys
 
 
 ANCHOR = 'const char * gIOKernelConfigTables =\n    "("\n'
@@ -24,5 +24,19 @@ def register(path):
     path.write_text(text.replace(ANCHOR, ANCHOR + PERSONALITY, 1), newline="\n")
 
 
+def unregister(path):
+    text = path.read_text()
+    count = text.count(PERSONALITY)
+    if count == 0:
+        return
+    if count != 1:
+        raise ValueError("Duplicated IO80211Controller registration")
+    path.write_text(text.replace(PERSONALITY, "", 1), newline="\n")
+
+
 if __name__ == "__main__":
-    register(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remove", action="store_true")
+    parser.add_argument("path", type=Path)
+    args = parser.parse_args()
+    (unregister if args.remove else register)(args.path)
