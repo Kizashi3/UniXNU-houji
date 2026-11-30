@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       xcode:
-        description: Xcode version on the macos-26 runner
+        description: Xcode version on the macOS runner
         required: true
         default: "26.6"
 
@@ -25,7 +25,9 @@ permissions:
 
 jobs:
   kernel:
-    runs-on: macos-26
+    # macos-26 repeatedly sat unassigned for 15 minutes on this repository,
+    # which is GitHub's queue timeout for an unacquired hosted runner.
+    runs-on: macos-15
     timeout-minutes: 360
     env:
       DEVICE_DIR: ${{ github.workspace }}/device
