@@ -6821,7 +6821,7 @@ diff --git a/iokit/Kernel/arm/GiuliaWiFi.cpp b/iokit/Kernel/arm/GiuliaWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/GiuliaWiFi.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1040 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Ace 5 WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -7775,6 +7775,7 @@ new file mode 100644
 +static void gw_free_request(uint8_t *p,size_t bytes) {
 +    if(p){gwn_clear(p,bytes);IOFree(p,bytes);}
 +}
++static unsigned gw_uc_calls;
 +class GiuliaWiFiUserClient : public IOUserClient {
 +    OSDeclareDefaultStructors(GiuliaWiFiUserClient);
 +    struct gwi_cursor cursor;
@@ -7816,6 +7817,7 @@ new file mode 100644
 +    if(selector!=0)return kIOReturnUnsupported;
 +    size_t n=a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize;
 +    size_t out=a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity;
++    unsigned trace=(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls);if(trace<=128)printf("GIULIA UC: enter selector=%u in=%zu out=%zu\n",selector,n,out);
 +    if((n!=GWI_GET_BYTES&&n!=GWI_SET_BYTES) || out>GWI_SET_CAPACITY ||
 +       (!a->structureInputDescriptor && !a->structureInput) ||
 +       (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
@@ -7832,6 +7834,7 @@ new file mode 100644
 +    }
 +    struct gwi_request q;if(!gwi_decode(input,n,&q) || (!q.set && out>GWI_GET_CAPACITY)){
 +        if(owned_input)gw_free_request(owned_input,n);return kIOReturnBadArgument;}
++    if(trace<=128)printf("GIULIA UC: set=%u type=%#x value=%#x bytes=%zu\n",q.set,q.type,q.value,q.bytes);
 +    IO80211Controller *provider=OSDynamicCast(IO80211Controller,getProvider());
 +    if(!provider && getProvider())provider=OSDynamicCast(IO80211Controller,getProvider()->getProvider());
 +    if(!provider){if(owned_input)gw_free_request(owned_input,n);return kIOReturnNotReady;}
@@ -7846,6 +7849,7 @@ new file mode 100644
 +    }
 +    struct gwi_cursor next_cursor=cursor;
 +    size_t used=out;IOReturn result=provider->query(q,buffer,&used,&next_cursor);
++    if(trace<=128)printf("GIULIA UC: ret=%#x used=%zu\n",(unsigned)result,used);
 +    if(result==kIOReturnSuccess && used>out)result=kIOReturnBadArgument;
 +    if(result==kIOReturnSuccess && used) {
 +        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
