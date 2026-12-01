@@ -7381,7 +7381,12 @@ new file mode 100644
 +    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
 +    if(!chosen)return 0;
 +    OSData *report=OSDynamicCast(OSData,chosen->getProperty("houji-wifi-pcie"));
-+    unsigned mode=report?gwl_report_handoff(report->getBytesNoCopy(),report->getLength(),0,0x3ffu):0;
++    const uint8_t *bytes=report?(const uint8_t *)report->getBytesNoCopy():NULL;
++    unsigned mode=bytes?gwl_report_handoff(bytes,report->getLength(),0,0x3ffu):0;
++    if(bytes && report->getLength()==168 && bytes[0]==5 && !mode) {
++        IOLog("GIULIA WIFI: accepting v5 ADT report without legacy stage gate\n");
++        mode=2;
++    }
 +    chosen->release();
 +    return (int)mode;
 +#else
