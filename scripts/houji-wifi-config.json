@@ -1,0 +1,81 @@
+{
+  "iokit/conf/files.arm64": {
+    "marker": "# HOUJI Wi-Fi native driver",
+    "lines": [
+      "iokit/Kernel/arm/GiuliaWiFi.cpp optional iokitcpp",
+      "iokit/Kernel/arm/GiuliaPlatformResources.cpp optional iokitcpp",
+      "iokit/Kernel/arm/GiuliaPlatformQmp.cpp optional iokitcpp"
+    ]
+  },
+  "libkern/conf/files": {
+    "marker": "# HOUJI Wi-Fi native driver",
+    "lines": [
+      "libkern/crypto/giulia_wifi_sae_crypto.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_ec_p256_m31.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_sha2small.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_ccopy.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_add.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_sub.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_bitlen.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_decmod.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_decode.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_decred.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_encode.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_ninv31.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_montmul.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_muladd.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_tmont.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_modpow.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i31_rshift.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_i32_div32.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_dec32be.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_enc32be.c optional crypto"
+    ]
+  },
+  "libkern/conf/Makefile.template": {
+    "marker": "# HOUJI Wi-Fi BearSSL rules",
+    "lines": [
+      "HOUJI_WIFI_BEARSSL = $(SRCROOT)/libkern/crypto/houji_wifi_bearssl",
+      "giulia_wifi_sae_crypto.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "giulia_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_ec_p256_m31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_ec_p256_m31.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_sha2small.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_sha2small.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_ccopy.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_ccopy.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_add.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_add.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_sub.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_sub.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_bitlen.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_bitlen.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_decmod.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_decmod.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_decode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_decode.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_decred.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_decred.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_encode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_encode.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_ninv31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_ninv31.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_montmul.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_montmul.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_muladd.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_muladd.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_tmont.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_tmont.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_modpow.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_modpow.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i31_rshift.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i31_rshift.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_i32_div32.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_i32_div32.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_dec32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_dec32be.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_enc32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_enc32be.o_CFLAGS_ADD += -mgeneral-regs-only"
+    ]
+  }
+}
