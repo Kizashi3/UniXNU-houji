@@ -6902,7 +6902,7 @@ diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1152 @@
+@@ -0,0 +1,1153 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -7528,9 +7528,10 @@ new file mode 100644
 +}
 +static bool gw_allocate(houji_wifi_runtime *r) {
 +    /* Physical addresses below feed our own SMMU, never an implicit mapper. */
-+    const IOOptionBits options=kIODirectionInOut|kIOMemoryHostPhysicallyContiguous|kIOMemoryMapperNone|kIOMapInhibitCache;
-+    r->arena=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,GW_ARENA_BYTES,0x200000);
-+    r->tables=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,0x4000,0x4000);
++    const IOOptionBits arena_options=kIODirectionInOut|kIOMemoryHostPhysicallyContiguous|kIOMemoryMapperNone|kIOMapWriteCombineCache;
++    const IOOptionBits table_options=kIODirectionInOut|kIOMemoryHostPhysicallyContiguous|kIOMemoryMapperNone|kIOMapInhibitCache;
++    r->arena=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,arena_options,GW_ARENA_BYTES,0x200000);
++    r->tables=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,table_options,0x4000,0x4000);
 +    if(!r->arena || !r->tables)return false;
 +    IOByteCount bytes=0;r->arena_pa=r->arena->getPhysicalSegment(0,&bytes,kIOMemoryMapperNone);
 +    if(bytes<GW_ARENA_BYTES || (r->arena_pa&0x1fffff))return false;
