@@ -12,6 +12,8 @@
 #include <libkern/OSKextLib.h>
 
 extern "C" void houji_native_touch_register_class();
+extern "C" void houji_pmic_buttons_start(void);
+extern "C" void houji_panel_power_start(void);
 
 namespace {
 
@@ -82,6 +84,11 @@ constexpr uint8_t kTouchDescriptor[] = {
     HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC
     HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC HOUJI_FINGER_DESC
     0x09, 0x54, 0x15, 0x00, 0x25, kHoujiTouchContacts, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0,
+    /* Report ID 2: Consumer Control (Power 0x30, Volume Up 0xE9, Volume Down 0xEA). */
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02,
+    0x09, 0x30, 0x09, 0xe9, 0x09, 0xea, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
+    0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0xc0,
 };
 #undef HOUJI_FINGER_DESC
 
@@ -245,7 +252,25 @@ extern "C" int houji_native_touch_start(IOService *provider)
     }
     touchDevice = device;
     IOLog("HOUJI-NATIVEHID: IOHIDDevice started\n");
+    houji_panel_power_start();
+    houji_pmic_buttons_start();
     return kIOReturnSuccess;
+}
+
+extern "C" IOReturn houji_native_touch_consumer_report(uint8_t mask)
+{
+    if (!touchDevice) {
+        return kIOReturnNotReady;
+    }
+    const uint8_t report[2] = {2, mask};
+    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(
+        report, sizeof(report), kIODirectionNone);
+    if (!buffer) {
+        return kIOReturnNoMemory;
+    }
+    const IOReturn status = touchDevice->handleReport(buffer, 0, 0);
+    buffer->release();
+    return status;
 }
 
 extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size)

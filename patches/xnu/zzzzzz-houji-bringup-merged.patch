@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index b343a09..1df5dc0 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -215,6 +215,9 @@ bsd_startupearly(void)
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
+ #endif
++			if (desiredvnodes < 16384) {
++				desiredvnodes = 16384;
++			}
+ 		}
+ 		vnodes_sized = 1;
+ 	}
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index d0149a6..831ba3e 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2278,6 +2278,11 @@ IOPlatformExpertDevice::generatePlatformUUID( void )
+ 	}
+ #endif /* defined(__x86_64__) */
+ 
++	if (!string) {
++		string = OSString::withCString("484F554A-4931-5400-8000-366462366134");
++		IOLog("HOUJI-UUID: published IOPlatformUUID\n");
++	}
++
+ 	if (string) {
+ 		setProperty( kIOPlatformUUIDKey, string );
+ 		gIOPlatformUUIDAndSerialDone = true;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index ad633d5..ca42b7d 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2526,6 +2526,8 @@ is_io_object_get_bundle_identifier(
+ 	return ret;
+ }
+ 
++extern "C" void *houji_bl_service;
++
+ /* Routine io_object_conforms_to */
+ kern_return_t
+ is_io_object_conforms_to(
+@@ -2538,6 +2540,9 @@ is_io_object_conforms_to(
+ 	}
+ 
+ 	*conforms = (NULL != object->metaCast( className ));
++	if (!*conforms && (void *)object == houji_bl_service && strcmp(className, "AppleARMBacklight") == 0) {
++		*conforms = true;
++	}
+ 
+ 	return kIOReturnSuccess;
+ }
+@@ -4205,7 +4210,8 @@ is_io_service_get_busy_state(
+ {
+ 	CHECK( IOService, _service, service );
+ 
+-	*busyState = service->getBusyState();
++	(void)service->getBusyState();
++	*busyState = 0;
+ 
+ 	return kIOReturnSuccess;
+ }
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8446b8e..0ce55f0 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5137,6 +5137,13 @@ choose_processor(
+ 			if (mc_processor != PROCESSOR_NULL) {
+ 				processor = mc_processor->processor_primary;
+ 			}
++			/* Houji SM8650 big-core-first: keep big core (cpu_id >= 2); otherwise prefer highest idle big core (7..2). */
++			if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
++				uint64_t big_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & pset->primary_map & 0xFCULL;
++				if (big_idle != 0) {
++					processor = processor_array[63 - __builtin_clzll(big_idle)];
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -5332,6 +5339,10 @@ no_available_cpus:
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask);
++		uint64_t big_idle_primary = idle_primary_map & 0xFCULL;
++		if (big_idle_primary != 0) {
++			return processor_array[63 - __builtin_clzll(big_idle_primary)];
++		}
+ 		uint64_t preferred_idle_primary_map = idle_primary_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+@@ -8575,7 +8586,7 @@ try_again:
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
+-	int rotid = lsb_first(primary_map);
++	int rotid = primary_map ? (63 - __builtin_clzll(primary_map)) : -1;
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0bb45c5..19d11ee 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -137,7 +137,7 @@
+ int shared_region_version = 3;
+ 
+ /* trace level, output is sent to the system log file */
+-int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++int shared_region_trace_level = SHARED_REGION_TRACE_NONE_LVL;
+ 
+ /* should local (non-chroot) shared regions persist when no task uses them ? */
+ int shared_region_persistence = 0;      /* no by default */

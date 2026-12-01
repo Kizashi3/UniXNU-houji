@@ -946,6 +946,16 @@ jobs:
               b"houji-wifi-pcie",
               b"HOUJI WIFI: PCIe/MHI/QMI/WMI ready;",
               bytes.fromhex("9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
+              b"HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4",
+              b"HOUJI-RTC: apid=%u rtc=%u unix=%llu",
+              b"HOUJI-PANEL: backboardd requested on=%u",
+              b"HOUJI-BL: applied DCS=51 level=%u result=%d",
+              b"HOUJI-NATIVE-EDGE: id=%u x=%u y=%u add-mask=0x800",
+              b"HOUJI-DB: p0=%x p1=%x m=%x",
+              b"HOUJI-120HZ: TimingElements+IOMFBDisplayRefresh=120Hz",
+              b"HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)",
+              b"HOUJI-CPUF: d=%u old=%u new=%u idx=%u",
+              b"HOUJI-UUID: published IOPlatformUUID",
           ):
               if marker not in kernel:
                   raise SystemExit(f"Missing native Wi-Fi marker {marker!r}")

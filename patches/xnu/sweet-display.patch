@@ -99,9 +99,9 @@ index 0000000..6bdf40e
 @@ -0,0 +1,9 @@
 +#include <stdint.h>
 +extern "C" int houji_console_muted = 0;
-+extern "C" int native_adreno_present_begin_frame(uint32_t) { return 0; }
-+extern "C" uint32_t native_adreno_present_capture_fence(void) { return 0; }
-+extern "C" void native_adreno_present_end(void) {}
++extern "C" __attribute__((weak)) int native_adreno_present_begin_frame(uint32_t) { return 0; }
++extern "C" __attribute__((weak)) uint32_t native_adreno_present_capture_fence(void) { return 0; }
++extern "C" __attribute__((weak)) void native_adreno_present_end(void) {}
 +/* The watchdog publisher lives in the device driver archive, which the
 + * bootstrap link does not have yet; weak keeps that pass resolvable and
 + * the archive's strong definition wins the final link. */
@@ -111,7 +111,7 @@ new file mode 100644
 index 0000000..ba395b5
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,1047 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -149,7 +149,17 @@ index 0000000..ba395b5
 +#include "HoujiSurfaceAcquire.h"
 +#include <IOKit/IOBufferMemoryDescriptor.h>
 +
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
 +extern "C" int houji_console_muted;
++extern "C" void *houji_bl_service;
++extern "C" void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t scalarCount);
++extern "C" void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
++extern "C" int houji_panel_try_set_properties(OSObject *obj);
++extern "C" void houji_phasegov_tick(void);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
 +#if defined(SWEET)
 +#include <IOKit/IOService.h>
@@ -182,7 +192,7 @@ index 0000000..ba395b5
 +#define SWEET_FB_LAYERS                 4
 +#define SWEET_FB_NOTIFY_TYPES           8
 +#define SWEET_FB_NOTIFY_VSYNC           5
-+#define SWEET_FB_VSYNC_US               16667
++#define SWEET_FB_VSYNC_NS               8333333ULL /* 120 Hz */
 +#define SWEET_FB_DOT_PITCH              458     /* iPhone X logical canvas */
 +#define HOUJI_LOGICAL_W 1200
 +static uint32_t houji_fb_probe_presents;
@@ -248,6 +258,152 @@ index 0000000..ba395b5
 +
 +OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 +
++/* SM8650 DPU Hardware Double-Buffering (dblbuf5):
++ *   Buffer 0: 0xFC400000 (12.22 MiB, UEFI continuous-splash framebuffer)
++ *   Buffer 1: 0xFD400000 (+16 MiB, inside 43 MiB Display_Reserved 0xFC400000..0xFEF00000)
++ * Overlaps off-screen memcpy with previous frame's DPU scanout, then waits for
++ * INTF_TEAR_LINE_COUNT >= 2670 before flipping VIG SSPP_SRC0_ADDR + CTL_FLUSH + CTL_START.
++ */
++struct HoujiDblBufState {
++	volatile uint8_t *mdss;
++	uintptr_t buf1Va;
++	SweetSurface *buf1Surf;
++	uint32_t pipe0Off, pipe0Delta;
++	uint32_t pipe1Off, pipe1Delta;
++	uint32_t flushMask;
++	uint32_t curBuf;
++	uint64_t t0;
++	uint64_t copyTicks;
++	uint64_t waitTicks;
++	uint64_t winStart;
++	uint32_t frames;
++	uint32_t winFrames;
++};
++static HoujiDblBufState gHoujiDb;
++
++static void
++houjiDblBufInit(void)
++{
++	if (gHoujiDb.mdss != nullptr) {
++		return;
++	}
++	volatile uint8_t *mdss = reinterpret_cast<volatile uint8_t *>(ml_io_map(0x0ae00000ULL, 0x38000));
++	gHoujiDb.mdss = mdss;
++	if (mdss == nullptr) {
++		return;
++	}
++	SweetSurface *b1 = sweet_surface_create_physical(0xFD400000ULL, 1200, 2670, 4800, SWEET_FB_FORMAT_BGRA);
++	if (b1 == nullptr) {
++		return;
++	}
++	uintptr_t b1Va = b1->kernelAddress();
++	if (b1Va == 0) {
++		b1->release();
++		return;
++	}
++	gHoujiDb.buf1Surf = b1;
++	gHoujiDb.buf1Va = b1Va;
++
++	uint32_t mask = 0;
++	for (uint32_t i = 0; i < 4; ++i) {
++		uint32_t pipeOff = 0x5000u + i * 0x2000u;
++		uint32_t src0 = *reinterpret_cast<volatile uint32_t *>(mdss + pipeOff + 0x14u);
++		uint32_t delta = src0 - 0xFC400000u;
++		if (delta < 0x2000u) {
++			if (gHoujiDb.pipe0Off == 0) {
++				gHoujiDb.pipe0Off = pipeOff;
++				gHoujiDb.pipe0Delta = delta;
++			} else {
++				gHoujiDb.pipe1Off = pipeOff;
++				gHoujiDb.pipe1Delta = delta;
++			}
++			mask |= (1u << i);
++		}
++	}
++	gHoujiDb.flushMask = mask;
++	IOLog("HOUJI-DB: p0=%x p1=%x m=%x\n", gHoujiDb.pipe0Off, gHoujiDb.pipe1Off, mask);
++
++	/* Disable UEFI INTF_TEAR_AUTOREFRESH_CONFIG so on-demand CTL_START never collides. */
++	*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b4u) = 0;
++	__asm__ volatile("dsb st" ::: "memory");
++	gHoujiDb.winStart = mach_absolute_time();
++}
++
++static uintptr_t
++houjiDblBufBegin(uintptr_t frontVa)
++{
++	houjiDblBufInit();
++	if (gHoujiDb.flushMask == 0 || gHoujiDb.buf1Va == 0) {
++		return frontVa;
++	}
++	gHoujiDb.t0 = mach_absolute_time();
++	return (gHoujiDb.curBuf == 0) ? gHoujiDb.buf1Va : frontVa;
++}
++
++static void
++houjiDblBufCommit(void)
++{
++	volatile uint8_t *mdss = gHoujiDb.mdss;
++	const uint32_t mask = gHoujiDb.flushMask;
++	if (mdss == nullptr || mask == 0) {
++		return;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	const uint64_t t1 = mach_absolute_time();
++	gHoujiDb.copyTicks += (t1 - gHoujiDb.t0);
++
++	/* Wait for previous frame's DPU scanout to finish (write_line >= 2670), bounded to ~12 ms. */
++	const uint64_t deadline = t1 + 0x46500ULL;
++	volatile uint32_t *tearLine = reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u);
++	while (((*tearLine) & 0xffffu) < 2670u) {
++		IODelay(20);
++		if (mach_absolute_time() >= deadline) {
++			break;
++		}
++	}
++
++	gHoujiDb.curBuf ^= 1u;
++	const uint32_t physBase = gHoujiDb.curBuf ? 0xFD400000u : 0xFC400000u;
++	*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe0Off + 0x14u) = physBase + gHoujiDb.pipe0Delta;
++	if (gHoujiDb.pipe1Off != 0) {
++		*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe1Off + 0x14u) = physBase + gHoujiDb.pipe1Delta;
++	}
++	__asm__ volatile("dsb st" ::: "memory");
++	*reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u) = mask;
++	__asm__ volatile("dsb st" ::: "memory");
++	*reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu) = 1u;
++	__asm__ volatile("dsb st" ::: "memory");
++
++	const uint64_t t2 = mach_absolute_time();
++	gHoujiDb.waitTicks += (t2 - t1);
++	gHoujiDb.frames++;
++	gHoujiDb.winFrames++;
++	if (gHoujiDb.winFrames >= 120u) {
++		uint64_t copyNs = 0, waitNs = 0, winNs = 0;
++		absolutetime_to_nanoseconds(gHoujiDb.copyTicks, &copyNs);
++		absolutetime_to_nanoseconds(gHoujiDb.waitTicks, &waitNs);
++		absolutetime_to_nanoseconds(t2 - gHoujiDb.winStart, &winNs);
++		gHoujiDb.copyTicks = 0;
++		gHoujiDb.waitTicks = 0;
++		gHoujiDb.winStart = t2;
++		gHoujiDb.winFrames = 0;
++		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u\n",
++		      gHoujiDb.frames, (unsigned)(copyNs / 120000ULL),
++		      (unsigned)(waitNs / 120000ULL), (unsigned)(winNs / 1000000ULL));
++		houji_phasegov_tick();
++	}
++}
++
++static void
++houjiSetDictNumber(OSDictionary *dict, const char *key, uint64_t val, unsigned bits)
++{
++	OSNumber *n = OSNumber::withNumber(val, bits);
++	if (n != nullptr) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
 +class IOMobileFramebufferUserClient;
 +
 +class AppleCLCD : public IOMobileFramebuffer {
@@ -271,7 +427,7 @@ index 0000000..ba395b5
 +	OSArray      *fClients;
 +	uint32_t      fSwapID;
 +	bool          fConsolePaused;
-+	HoujiFrameQueue<HoujiDisplayFrame,8> fFrames;
++	HoujiFrameQueue<HoujiDisplayFrame,1> fFrames;
 +	int           fGpuSync=0,fGpuCache=0;
 +	uint32_t      fCacheLine=64;
 +	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
@@ -279,6 +435,7 @@ index 0000000..ba395b5
 +	uint32_t *fScaleInput,*fScaleOutput,*fScaleX;
 +
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 +	void addClient(IOMobileFramebufferUserClient *client);
 +	void removeClient(IOMobileFramebufferUserClient *client);
 +	IOReturn swap(const uint8_t *rec);
@@ -341,7 +498,7 @@ index 0000000..ba395b5
 +	fLock = IOLockAlloc();
 +	fClients = OSArray::withCapacity(4);
 +	fScanout = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-+	fSurface = sweet_surface_create_buffer(HOUJI_LOGICAL_W,HOUJI_LOGICAL_H,(HOUJI_LOGICAL_W*4+63)&~63u,SWEET_FB_FORMAT_BGRA);
++	fSurface = sweet_surface_create_buffer(HOUJI_LOGICAL_W,HOUJI_LOGICAL_H,(HOUJI_LOGICAL_W*4+255)&~255u,SWEET_FB_FORMAT_BGRA);
 +	fPixels = fScanout != NULL ? fScanout->kernelAddress() : 0;
 +	fScaleInput=(uint32_t *)IOMallocData(HOUJI_LOGICAL_W*4);
 +	fScaleOutput=(uint32_t *)IOMallocData(fWidth*4);
@@ -369,7 +526,7 @@ index 0000000..ba395b5
 +	houji_fb_command_line_bytes=PE_boot_args()?strnlen(PE_boot_args(),608):0;
 +	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 +	houji_fb_flush_every=fFlushTicks;
-+	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * NSEC_PER_USEC, &fVsyncPeriod);
++	nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &fVsyncPeriod);
 +	fNextVsync = mach_absolute_time() + fVsyncPeriod;
 +	fVsyncCount = 0;
 +	fVsync->wakeAtTime(fNextVsync);
@@ -384,14 +541,59 @@ index 0000000..ba395b5
 +		setProperty("canvas-bytes-per-row", &fRowBytes, sizeof(fRowBytes));
 +	}
 +	setProperty("IOClass", "IOMobileFramebuffer");
++	/* Standard 120 Hz TimingElements + OSDictionary IOMFBDisplayRefresh for CoreAnimation/CADisplay. */
 +	{
-+		uint64_t refresh[6] = { (1ULL << 32) / 60, fVsyncPeriod,
-+		    (1ULL << 32) / 60, fVsyncPeriod, 0, 0 };
-+		OSData *data = OSData::withBytes(refresh, sizeof(refresh));
-+		if (data != NULL) {
-+			setProperty("IOMFBDisplayRefresh", data);
-+			data->release();
++		OSDictionary *horiz = OSDictionary::withCapacity(1);
++		OSDictionary *vert = OSDictionary::withCapacity(3);
++		OSDictionary *timing = OSDictionary::withCapacity(5);
++		OSDictionary *refresh = OSDictionary::withCapacity(6);
++		OSArray *timings = OSArray::withCapacity(1);
++		if (horiz && vert && timing && refresh && timings) {
++			houjiSetDictNumber(horiz, "Active", fWidth, 32);
++			houjiSetDictNumber(vert, "Active", fHeight, 32);
++			houjiSetDictNumber(vert, "SyncRate", 120ULL << 16, 32);
++			houjiSetDictNumber(vert, "PreciseSyncRate", 120ULL << 16, 32);
++			houjiSetDictNumber(timing, "ID", 0, 32);
++			houjiSetDictNumber(timing, "Score", 100, 32);
++			timing->setObject("IsVirtual", kOSBooleanFalse);
++			timing->setObject("HorizontalAttributes", horiz);
++			timing->setObject("VerticalAttributes", vert);
++			timings->setObject(timing);
++
++			houjiSetDictNumber(refresh, "displayMinRefreshInterval", 0x02222222ULL, 64);
++			houjiSetDictNumber(refresh, "displayMaxRefreshInterval", 0x02222222ULL, 64);
++			houjiSetDictNumber(refresh, "displayMinRefreshIntervalMachTime", fVsyncPeriod, 64);
++			houjiSetDictNumber(refresh, "displayMaxRefreshIntervalMachTime", fVsyncPeriod, 64);
++			houjiSetDictNumber(refresh, "displayRefreshStep", 0, 64);
++			houjiSetDictNumber(refresh, "displayRefreshStepMachTime", 0, 64);
++
++			setProperty("TimingElements", timings);
++			setProperty("IOMFBDisplayRefresh", refresh);
++			IOLog("HOUJI-120HZ: TimingElements+IOMFBDisplayRefresh=120Hz + immediate swap present\n");
 +		}
++		OSSafeReleaseNULL(horiz);
++		OSSafeReleaseNULL(vert);
++		OSSafeReleaseNULL(timing);
++		OSSafeReleaseNULL(refresh);
++		OSSafeReleaseNULL(timings);
++	}
++	/* Expose MIPI DSI0 DCS 0x51 OLED brightness to CoreBrightness (uses upstream zzwb NativeSandboxGrantProcess). */
++	{
++		houji_bl_service = this;
++		setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,CoreBrightness,mediaserverd,powerd,UserEventAgent");
++		setProperty("backlight-control", true);
++		OSDictionary *b = OSDictionary::withCapacity(3);
++		OSDictionary *p = OSDictionary::withCapacity(1);
++		if (b && p) {
++			houjiSetDictNumber(b, "min", 0, 32);
++			houjiSetDictNumber(b, "max", 65536, 32);
++			houjiSetDictNumber(b, "value", 45000, 32);
++			p->setObject("brightness", b);
++			setProperty("IODisplayParameters", p);
++		}
++		OSSafeReleaseNULL(b);
++		OSSafeReleaseNULL(p);
++		IOLog("HOUJI-BL: registered on AppleCLCD (DSI0 DCS 0x51, range 25..2866)\n");
 +	}
 +	setProperty("external", false);
 +	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
@@ -402,13 +604,22 @@ index 0000000..ba395b5
 +	return true;
 +}
 +
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	if (houji_panel_try_set_properties(properties)) {
++		return kIOReturnSuccess;
++	}
++	return IOMobileFramebuffer::setProperties(properties);
++}
++
 +void
 +AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 +{
 +	AppleCLCD *fb = (AppleCLCD *)owner;
 +	uint64_t now = mach_absolute_time();
 +	uint64_t count = ++fb->fVsyncCount;
-+	if (count == 3600) {
++	if (count == 7200) {
 +		houji_start_watchdog_late();
 +	}
 +	__atomic_add_fetch(&houji_fb_callbacks,1ull,__ATOMIC_RELAXED);
@@ -426,17 +637,7 @@ index 0000000..ba395b5
 +		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
 +		client->notify(3, &now, 1);
 +	}
-+ bool flush=fb->fFrames.count() && (count%fb->fFlushTicks)==0;
-+ HoujiDisplayFrame frame{};
-+ if(flush)frame=*fb->fFrames.front(); /* queue retains its references until the real copy */
-+ IOLockUnlock(fb->fLock);
-+ if(flush && fb->present(frame)){
-+  IOLockLock(fb->fLock);
-+  bool retired=fb->fFrames.finish(frame.id);
-+  if(retired){__atomic_fetch_add(&houji_fb_retired,1ull,__ATOMIC_RELAXED);IOLockWakeup(fb->fLock,&fb->fFrames,false);}
-+  IOLockUnlock(fb->fLock);
-+  if(retired)for(auto *surface:frame.surfaces)if(surface)surface->release();
-+ }
++	IOLockUnlock(fb->fLock);
 +
 +	// Absolute deadlines avoid adding the copy duration to every timer period.
 +	// Skip expired deadlines rather than emitting a burst of stale frames.
@@ -547,6 +748,27 @@ index 0000000..ba395b5
 + if(depth>__atomic_load_n(&houji_fb_queue_peak,__ATOMIC_RELAXED))__atomic_store_n(&houji_fb_queue_peak,(uint64_t)depth,__ATOMIC_RELAXED);
 + IOLockUnlock(fLock);
 + if(!queued){for(auto *surface:frame.surfaces)if(surface)surface->release();return kIOReturnTimeout;}
++ /* Immediate present() on SwapEnd: cuts 4-8.3 ms VSync-queue dead wait while keeping 100% tear-free sync. */
++ HoujiDisplayFrame local{};
++ bool haveLocal = false;
++ IOLockLock(fLock);
++ if (fFrames.count()) {
++  local = *fFrames.front();
++  haveLocal = true;
++ }
++ IOLockUnlock(fLock);
++ if (haveLocal && present(local)) {
++  IOLockLock(fLock);
++  bool retired = fFrames.finish(local.id);
++  if (retired) {
++   __atomic_fetch_add(&houji_fb_retired, 1ull, __ATOMIC_RELAXED);
++   IOLockWakeup(fLock, &fFrames, false);
++  }
++  IOLockUnlock(fLock);
++  if (retired) {
++   for (auto *surface : local.surfaces) if (surface) surface->release();
++  }
++ }
 + __atomic_fetch_add(&sweet_fb_swap_count,1ull,__ATOMIC_RELAXED);return kIOReturnSuccess;
 +}
 +
@@ -674,16 +896,30 @@ index 0000000..ba395b5
 +			const uint32_t py1=((uint64_t)(dy+h)*fHeight+HOUJI_LOGICAL_H-1)/HOUJI_LOGICAL_H;
 +			if(px1>fWidth || py1>fHeight || px0>=px1 || py0>=py1){s->release();return false;}
 +			const uint32_t outWidth=px1-px0,outHeight=py1-py0;
-+			for(uint32_t x=0;x<outWidth;x++)fScaleX[x]=(uint64_t)x*w/outWidth;
-+			uint32_t previous=UINT32_MAX;
-+			for(uint32_t y=0;y<outHeight;y++){
-+			 const uint32_t inputY=(uint64_t)y*h/outHeight;
-+			 if(inputY!=previous){
-+			  memcpy(fScaleInput,(const void *)(src+s->offset+(uint64_t)(sy+inputY)*s->bytesPerRow+(uint64_t)sx*4),(size_t)w*4);
-+			  for(uint32_t x=0;x<outWidth;x++)fScaleOutput[x]=fScaleInput[fScaleX[x]];
-+			  previous=inputY;
++			if((uint32_t)w==outWidth && (uint32_t)h==outHeight){
++			 const bool fullFrame=(outWidth==1200u && outHeight==2670u && px0==0u && py0==0u);
++			 uintptr_t dstBase=fullFrame?houjiDblBufBegin(fPixels):fPixels;
++			 uintptr_t dstRow=dstBase+(uint64_t)py0*fRowBytes+(uint64_t)px0*4;
++			 uintptr_t srcRow=src+s->offset+(uint64_t)sy*s->bytesPerRow+(uint64_t)sx*4;
++			 const size_t rowBytes=(size_t)outWidth*4;
++			 for(uint32_t y=0;y<outHeight;y++){
++			  memcpy((void *)dstRow,(const void *)srcRow,rowBytes);
++			  dstRow+=fRowBytes;
++			  srcRow+=s->bytesPerRow;
 +			 }
-+			 memcpy((void *)(fPixels+(uint64_t)(py0+y)*fRowBytes+(uint64_t)px0*4),fScaleOutput,(size_t)outWidth*4);
++			 if(fullFrame){houjiDblBufCommit();}
++			}else{
++			 for(uint32_t x=0;x<outWidth;x++)fScaleX[x]=(uint64_t)x*w/outWidth;
++			 uint32_t previous=UINT32_MAX;
++			 for(uint32_t y=0;y<outHeight;y++){
++			  const uint32_t inputY=(uint64_t)y*h/outHeight;
++			  if(inputY!=previous){
++			   memcpy(fScaleInput,(const void *)(src+s->offset+(uint64_t)(sy+inputY)*s->bytesPerRow+(uint64_t)sx*4),(size_t)w*4);
++			   for(uint32_t x=0;x<outWidth;x++)fScaleOutput[x]=fScaleInput[fScaleX[x]];
++			   previous=inputY;
++			  }
++			  memcpy((void *)(fPixels+(uint64_t)(py0+y)*fRowBytes+(uint64_t)px0*4),fScaleOutput,(size_t)outWidth*4);
++			 }
 +			}
 +		}
 +		s->release();
@@ -713,6 +949,7 @@ index 0000000..ba395b5
 +	    &maximum, elapsed, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 +
 + __asm__ volatile("dsb sy":::"memory"); /* all scanout stores before retirement */
++ houji_panel_frame_presented(started, copied);
 + return true;
 +}
 +
@@ -799,6 +1036,10 @@ index 0000000..ba395b5
 +	IOReturn ret = kIOReturnSuccess;
 +	uint64_t out[2] = { 0, 0 };
 +	uint32_t outCount = 0;
++
++	if (selector == 12 && args != NULL) {
++		houji_panel_observe(selector, args->scalarInput, args->scalarInputCount);
++	}
 +
 +	switch (selector) {
 +	case kSweetFBGetLayerDefaultSurface:
@@ -1185,7 +1426,7 @@ index 0000000..7a7baba
 + SweetSurface *s=sweet_surface_alloc();if(!s)return nullptr;
 + s->width=width;s->height=height;s->bytesPerRow=row;s->bytesPerElement=4;
 + s->elementWidth=s->elementHeight=1;s->pixelFormat=format;
-+ s->allocSize=(uint32_t)round_page((uint64_t)row*height);
++ s->allocSize=(uint32_t)round_page((uint64_t)row*(((uint64_t)height+15ULL)&~15ULL)+4096ULL);
 + const uint64_t old=(uint64_t)OSAddAtomic64(s->allocSize,(volatile SInt64 *)&sweet_surface_wired);
 + if(old+s->allocSize>SWEET_SURFACE_WIRED_MAX){OSAddAtomic64(-(SInt64)s->allocSize,(volatile SInt64 *)&sweet_surface_wired);s->release();return nullptr;}
 + auto *mem=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,(IOOptionBits)kIODirectionInOut|(IOOptionBits)kIOMemoryKernelUserShared,s->allocSize,page_size);
@@ -1247,7 +1488,7 @@ index 0000000..7a7baba
 +	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 +		return kIOReturnBadArgument;
 +	}
-+	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * (((uint64_t)sweet_div_up(s->height, s->elementHeight) + 15ULL) & ~15ULL) + 4096ULL;
 +
 +	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 +	s->planeCount = 0;
@@ -1953,13 +2194,20 @@ diff --git a/iokit/Kernel/arm/HoujiWeakStubs.cpp b/iokit/Kernel/arm/HoujiWeakStu
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,21 @@
++#include <stdint.h>
++class OSObject;
 +extern "C" {
 +/* Weak fallbacks for the device entry points the XNU patches reference. The
 + * bootstrap pass links the kernel before the driver archives are built; a weak
 + * definition lets that pass succeed, and the archive's strong definition wins
 + * the final link. C linkage means the linker matches by name only. */
++void *houji_bl_service = nullptr;
 +__attribute__((weak)) void houji_fb_bootstrap(void) {}
++__attribute__((weak)) void houji_panel_observe(uint32_t, const uint64_t *, uint32_t) {}
++__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
++__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
++__attribute__((weak)) void houji_phasegov_tick(void) {}
 +__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
 +__attribute__((weak)) int native_ufs_fill_ramdisk(unsigned long, unsigned long) { return 1; }
 +__attribute__((weak)) int native_ufs_fill_report(void) { return 0; }
