@@ -3222,8 +3222,8 @@ new file mode 100644
 +    IOLog("HOUJI WIFI NETWORK: phase=%u error=%u status=%u peer_mapped=%u authorized=%u\n",
 +        phase,error,r->station.status,r->station.peer_mapped,r->station.authorized);
 +    if(phase==GWT_KEY_WAIT || phase==GWT_RUN || phase==GWT_STOPPING || phase==GWT_FAILED) {
-+        IOLog("HOUJI WIFI DP-STAT: phase=%u rsn_ph=%u rsn_err=%u sae_ph=%u rx=%u drop=%u dmask=0x%x rxerr=%u rxerr_last=0x%x crypto=0x%x tx=%u bad=%u tx0=0x%08x tx1=0x%08x htt=0x%x ast=%u/%u\n",
-+            phase,r->rsn.phase,r->rsn.error,r->security.sae.phase,
++        IOLog("HOUJI WIFI DP-STAT: phase=%u aid=%u inst=0x%x rsn_ph=%u rsn_err=%u sae_ph=%u rx=%u drop=%u dmask=0x%x rxerr=%u rxerr_last=0x%x crypto=0x%x tx=%u bad=%u tx0=0x%08x tx1=0x%08x htt=0x%x ast=%u/%u\n",
++            phase,r->station.aid,r->station.installed,r->rsn.phase,r->rsn.error,r->security.sae.phase,
 +            r->dp.rx_packets,r->dp.rx_dropped,r->dp.rx_drop_mask,
 +            r->dp.rx_error_ring_packets,(unsigned)r->dp.rx_error_ring_last,(unsigned)r->dp.rx_crypto_reject,
 +            r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_first,(unsigned)r->dp.tx_info_second,
