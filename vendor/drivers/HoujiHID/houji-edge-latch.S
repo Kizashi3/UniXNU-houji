@@ -26,11 +26,9 @@ _houji_native_edge_hook:
     cbnz    w11, L_edge_check_owner
     cbz     w22, L_edge_normal
     str     xzr, [x10]
-    cmp     w25, #0xa3e
+    /* Narrow left edge to ~6 pt (18 px) and drop right edge so keyboard keys (123/Shift/Backspace/Join) are never hijacked. */
+    cmp     w25, #0x3d0
     b.lo    L_edge_latch
-    mov     w11, #0xf5c3
-    cmp     w25, w11
-    b.hs    L_edge_latch
     cmp     w23, #0x49b
     b.lo    L_edge_latch
     mov     w11, #0xfb66
