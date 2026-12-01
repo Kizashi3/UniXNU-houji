@@ -2,15 +2,15 @@
   "iokit/conf/files.arm64": {
     "marker": "# HOUJI Wi-Fi native driver",
     "lines": [
-      "iokit/Kernel/arm/GiuliaWiFi.cpp optional iokitcpp",
-      "iokit/Kernel/arm/GiuliaPlatformResources.cpp optional iokitcpp",
-      "iokit/Kernel/arm/GiuliaPlatformQmp.cpp optional iokitcpp"
+      "iokit/Kernel/arm/HoujiWiFi.cpp optional iokitcpp",
+      "iokit/Kernel/arm/HoujiPlatformResources.cpp optional iokitcpp",
+      "iokit/Kernel/arm/HoujiPlatformQmp.cpp optional iokitcpp"
     ]
   },
   "libkern/conf/files": {
     "marker": "# HOUJI Wi-Fi native driver",
     "lines": [
-      "libkern/crypto/giulia_wifi_sae_crypto.c optional crypto",
+      "libkern/crypto/houji_wifi_sae_crypto.c optional crypto",
       "libkern/crypto/houji_wifi_sae_ec_p256_m31.c optional crypto",
       "libkern/crypto/houji_wifi_sae_sha2small.c optional crypto",
       "libkern/crypto/houji_wifi_sae_ccopy.c optional crypto",
@@ -36,8 +36,8 @@
     "marker": "# HOUJI Wi-Fi BearSSL rules",
     "lines": [
       "HOUJI_WIFI_BEARSSL = $(SRCROOT)/libkern/crypto/houji_wifi_bearssl",
-      "giulia_wifi_sae_crypto.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
-      "giulia_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only",
+      "houji_wifi_sae_crypto.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
+      "houji_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only",
       "houji_wifi_sae_ec_p256_m31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",
       "houji_wifi_sae_ec_p256_m31.o_CFLAGS_ADD += -mgeneral-regs-only",
       "houji_wifi_sae_sha2small.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src",

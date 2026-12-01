@@ -1,12 +1,12 @@
-diff --git a/iokit/Kernel/arm/giulia_platform_power.h b/iokit/Kernel/arm/giulia_platform_power.h
+diff --git a/iokit/Kernel/arm/houji_platform_power.h b/iokit/Kernel/arm/houji_platform_power.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_platform_power.h
++++ b/iokit/Kernel/arm/houji_platform_power.h
 @@ -0,0 +1,58 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
-+#ifndef GIULIA_GPU_POWER_CONSUMER_H
-+#define GIULIA_GPU_POWER_CONSUMER_H
-+#include "giulia_platform_power_report.h"
++#ifndef HOUJI_GPU_POWER_CONSUMER_H
++#define HOUJI_GPU_POWER_CONSUMER_H
++#include "houji_platform_power_report.h"
 +
 +enum { GGPH_INVALID, GGPH_RECORDED, GGPH_PREPARED };
 +static inline unsigned ggph_decode(const void *bytes,unsigned length,struct gpp_report *out)
@@ -61,14 +61,14 @@ new file mode 100644
 +    return !(r.flags&(GPP_QMP_UNCERTAIN|GPP_PROTOCOL_UNCERTAIN));
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_platform_power_report.h b/iokit/Kernel/arm/giulia_platform_power_report.h
+diff --git a/iokit/Kernel/arm/houji_platform_power_report.h b/iokit/Kernel/arm/houji_platform_power_report.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_platform_power_report.h
++++ b/iokit/Kernel/arm/houji_platform_power_report.h
 @@ -0,0 +1,93 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
-+#ifndef GIULIA_GPU_POWER_REPORT_H
-+#define GIULIA_GPU_POWER_REPORT_H
++#ifndef HOUJI_GPU_POWER_REPORT_H
++#define HOUJI_GPU_POWER_REPORT_H
 +#if !defined(GPP_FIRMWARE_TYPES)
 +typedef uint32_t GPP_U32;
 +typedef uint64_t GPP_U64;
@@ -159,10 +159,10 @@ new file mode 100644
 +    return 1;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_platform_qmp.h b/iokit/Kernel/arm/giulia_platform_qmp.h
+diff --git a/iokit/Kernel/arm/houji_platform_qmp.h b/iokit/Kernel/arm/houji_platform_qmp.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_platform_qmp.h
++++ b/iokit/Kernel/arm/houji_platform_qmp.h
 @@ -0,0 +1,235 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Ace 5 APSS -> AOP QMP v1, using the observed already-UP link handoff.
@@ -177,8 +177,8 @@ new file mode 100644
 + * uncertain published data is retained. Only the APSS channel state and its
 + * ACK of the AOP channel are changed; shared link fields are never written.
 + */
-+#ifndef GIULIA_WIFI_QMP_H
-+#define GIULIA_WIFI_QMP_H
++#ifndef HOUJI_WIFI_QMP_H
++#define HOUJI_WIFI_QMP_H
 +
 +#define QPT_MSGRAM_PA UINT32_C(0x0c300000)
 +#define QPT_MSGRAM_BYTES UINT32_C(0x400)
@@ -399,10 +399,10 @@ new file mode 100644
 +    b->release(b->context,s);return QPT_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_platform_resources.h b/iokit/Kernel/arm/giulia_platform_resources.h
+diff --git a/iokit/Kernel/arm/houji_platform_resources.h b/iokit/Kernel/arm/houji_platform_resources.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_platform_resources.h
++++ b/iokit/Kernel/arm/houji_platform_resources.h
 @@ -0,0 +1,298 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Bounded platform resource ledger, ABI 1. No MMIO, SCM or allocator calls.
@@ -410,8 +410,8 @@ new file mode 100644
 + * global lock. A lease records software exclusion, not proof of hardware
 + * readiness. Never initialize a second ledger for another device driver.
 + */
-+#ifndef GIULIA_PLATFORM_RESOURCES_H
-+#define GIULIA_PLATFORM_RESOURCES_H
++#ifndef HOUJI_PLATFORM_RESOURCES_H
++#define HOUJI_PLATFORM_RESOURCES_H
 +#ifndef UINT64_MAX
 +#define UINT64_MAX (~(uint64_t)0)
 +#endif
@@ -675,12 +675,12 @@ new file mode 100644
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
-+const char *giulia_platform_resources_identity(void);
++const char *houji_platform_resources_identity(void);
 +/* Process-context bootstrap before publishing any broker client. This is
 + * the only allocating wrapper. Every other wrapper is bounded/non-allocating;
 + * owns before initialization returns false and never creates a lock. */
 +int gpr_global_initialize(void);
-+int giulia_platform_qmp_available(void);
++int houji_platform_qmp_available(void);
 +int gpr_global_open_epoch(const void *,uint64_t);
 +int gpr_global_retire_epoch(const void *,uint64_t);
 +int gpr_global_claim(const struct gpr_key *,const void *,uint64_t,unsigned,uint64_t,struct gpr_token *);
@@ -702,16 +702,16 @@ new file mode 100644
 +}
 +#endif
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_sha256.h b/iokit/Kernel/arm/giulia_sha256.h
+diff --git a/iokit/Kernel/arm/houji_sha256.h b/iokit/Kernel/arm/houji_sha256.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_sha256.h
++++ b/iokit/Kernel/arm/houji_sha256.h
 @@ -0,0 +1,44 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Small SHA-256 implementation for original-firmware integrity bindings.
 + */
-+#ifndef GIULIA_WIFI_SHA256_H
-+#define GIULIA_WIFI_SHA256_H
++#ifndef HOUJI_WIFI_SHA256_H
++#define HOUJI_WIFI_SHA256_H
 +static inline uint32_t gwh_rotr(uint32_t x,unsigned n){return (x>>n)|(x<<(32-n));}
 +static inline void gwh_block(uint32_t state[8],const unsigned char *p)
 +{
@@ -751,20 +751,20 @@ new file mode 100644
 +static inline int gwh_equal(const unsigned char a[32],const unsigned char b[32])
 +{unsigned difference=0;for(unsigned i=0;i<32;i++)difference|=a[i]^b[i];return difference==0;}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_apple.h b/iokit/Kernel/arm/giulia_wifi_apple.h
+diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_apple.h
-@@ -0,0 +1,213 @@
++++ b/iokit/Kernel/arm/houji_wifi_apple.h
+@@ -0,0 +1,232 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * iOS 16.7.16 / 20H392 arm64 IO80211.framework proxy wire ABI, observed in
 + * Apple80211ScanAsync, Apple80211Scan and the IOConnectCallStructMethod calls.
 + * GET and SET have DIFFERENT envelope capacities. No user pointer in the
 + * trailing request is ever followed. The platform must snapshot input first.
 + */
-+#ifndef GIULIA_WIFI_APPLE_H
-+#define GIULIA_WIFI_APPLE_H
-+#include "giulia_wifi_wmi.h"
++#ifndef HOUJI_WIFI_APPLE_H
++#define HOUJI_WIFI_APPLE_H
++#include "houji_wifi_wmi.h"
 +#define GWI_GET 0xc02869c9u
 +#define GWI_SET 0x802869c8u
 +#define GWI_GET_BYTES 0x3c30u
@@ -772,19 +772,24 @@ new file mode 100644
 +#define GWI_GET_CAPACITY 0x3c00u
 +#define GWI_SET_CAPACITY 0x3c000u
 +#define GWI_SCAN_REQUEST_BYTES 0x1550u
++#define GWI_SCAN_REQUEST_MULTIPLE_BYTES 0x14e0u
++#define GWI_SCAN_REQUEST_MULTIPLE_BYTES_ALT 0x14e8u
 +#define GWI_SCAN_RESULT_BYTES 0x48cu
 +#define GWI_CHANNELS_BYTES 0x12d8u
 +#define GWI_POWER_BYTES 24u
 +#define GWI_CAPABILITIES_BYTES 13u
 +#define GWI_VERSION_BYTES 256u
 +enum gwi_type {
-+    GWI_SSID=1,GWI_CHANNEL=4,GWI_POWERSAVE=5,GWI_RATE=8,GWI_BSSID=9,GWI_SCAN_REQUEST=10,GWI_SCAN_RESULT=11,
++    GWI_SSID=1,GWI_AUTH_TYPE=2,GWI_CIPHER_KEY=3,GWI_CHANNEL=4,GWI_POWERSAVE=5,
++    GWI_TXPOWER=7,GWI_RATE=8,GWI_BSSID=9,GWI_SCAN_REQUEST=10,GWI_SCAN_RESULT=11,
 +    GWI_CAPABILITIES=12,GWI_STATE=13,GWI_PHY_MODE=14,GWI_OP_MODE=15,
 +    GWI_RSSI=16,GWI_NOISE=17,GWI_INT_MIT=18,GWI_POWER=19,GWI_ASSOCIATE_RESULT=21,
-+    GWI_DEVICE_NAME=23,GWI_CHANNELS=27,GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
++    GWI_DEVICE_NAME=23,GWI_CHANNELS=27,GWI_LOCALE=28,GWI_DEAUTH=29,
++    GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
 +    GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,
++    GWI_SCAN_REQUEST_MULTIPLE=86,GWI_SCANCACHE_CLEAR=90,
 +    GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,
-+    GWI_ASSOCIATE_RESULT_EXTENDED=371
++    GWI_HW_SUPPORTED_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
 +};
 +enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
 +struct gwi_cursor { unsigned index;uint32_t generation; };
@@ -795,10 +800,11 @@ new file mode 100644
 +struct gwi_request {unsigned set,type,value;const uint8_t *data;size_t bytes;};
 +static inline int gwi_decode(const void *v,size_t n,struct gwi_request *r) {
 +    if(!v || !r || (n!=GWI_GET_BYTES && n!=GWI_SET_BYTES))return 0;
-+    const uint8_t *p=(const uint8_t *)v;unsigned command=gwq_u32(p);size_t cap;
-+    if(command==GWI_GET && n==GWI_GET_BYTES)cap=GWI_GET_CAPACITY;
-+    else if(command==GWI_SET && n==GWI_SET_BYTES)cap=GWI_SET_CAPACITY;
-+    else return 0;
++    /* 20H392 IO80211 sends both GET and SET through selector 0 (0x3c30)
++     * for normal requests and selector 6 (0x3c030) for large requests. */
++    const uint8_t *p=(const uint8_t *)v;unsigned command=gwq_u32(p);
++    if(command!=GWI_GET && command!=GWI_SET)return 0;
++    size_t cap=n==GWI_GET_BYTES?GWI_GET_CAPACITY:GWI_SET_CAPACITY;
 +    size_t z=gwq_u32(p+4);if(z>cap)return 0;
 +    const uint8_t *tail=p+8+cap;
 +    if(tail[0]!='e' || tail[1]!='n' || tail[2]!='0' || tail[3])return 0;
@@ -812,6 +818,11 @@ new file mode 100644
 +    return r && r->data && r->set==1 && r->type==GWI_SCAN_REQUEST &&
 +        r->bytes==GWI_SCAN_REQUEST_BYTES && gwq_u32(r->data)==1;
 +}
++static inline int gwi_scan_request_multiple(const struct gwi_request *r) {
++    return r && r->data && r->set==1 && r->type==GWI_SCAN_REQUEST_MULTIPLE &&
++        (r->bytes==GWI_SCAN_REQUEST_MULTIPLE_BYTES || r->bytes==GWI_SCAN_REQUEST_MULTIPLE_BYTES_ALT) &&
++        gwq_u32(r->data)==1;
++}
 +static inline int gwi_channels(void *out,size_t bytes) {
 +    /* 20H392 request 27 allocates 0x12d8 bytes, reads count at +4, then
 +     * channel/flags at +12/+16 with a 12-byte stride. Advertise exactly the
@@ -821,7 +832,7 @@ new file mode 100644
 +    gwq_w32(p,1);gwq_w32(p+4,GWW_SCAN_CHANNELS);
 +    for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++) {
 +        unsigned frequency=gww_scan_frequencies[i];uint8_t *c=p+8+i*12;
-+        gwq_w32(c,1);gwq_w32(c+4,gww_channel(frequency));gwq_w32(c+8,2|(frequency<3000?8:16));
++        gwq_w32(c,1);gwq_w32(c+4,gww_channel(frequency));gwq_w32(c+8,2|0x80|(frequency<3000?8:16));
 +    }
 +    return 1;
 +}
@@ -854,11 +865,11 @@ new file mode 100644
 +    case GWI_SCAN_RESULT:case GWI_CURRENT_NETWORK:return GWI_SCAN_RESULT_BYTES;
 +    case GWI_CAPABILITIES:return GWI_CAPABILITIES_BYTES;
 +    case GWI_STATE:case GWI_OP_MODE:case GWI_ASSOCIATE_RESULT:case GWI_ASSOCIATION_STATUS:
-+    case GWI_ASSOCIATE_RESULT_EXTENDED:case GWI_POWERSAVE:case GWI_RATE:case GWI_INT_MIT:case GWI_MCS:return 4;
++    case GWI_ASSOCIATE_RESULT_EXTENDED:case GWI_POWERSAVE:case GWI_TXPOWER:case GWI_RATE:case GWI_INT_MIT:case GWI_MCS:return 4;
 +    case GWI_PHY_MODE:return 12;
 +    case GWI_RSSI:case GWI_NOISE:return 52;
 +    case GWI_POWER:return GWI_POWER_BYTES;
-+    case GWI_CHANNELS:return GWI_CHANNELS_BYTES;
++    case GWI_CHANNELS:case GWI_HW_SUPPORTED_CHANNELS:return GWI_CHANNELS_BYTES;
 +    case GWI_DRIVER_VERSION:case GWI_HARDWARE_VERSION:return GWI_VERSION_BYTES;
 +    case GWI_COUNTRY:return 3;
 +    case GWI_RADIO_INFO:return 8;
@@ -870,7 +881,7 @@ new file mode 100644
 +static inline int gwi_scalar(unsigned type) {
 +    return type==GWI_STATE || type==GWI_OP_MODE ||
 +        type==GWI_ASSOCIATE_RESULT || type==GWI_ASSOCIATION_STATUS || type==GWI_ASSOCIATE_RESULT_EXTENDED || type==GWI_POWERSAVE ||
-+        type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS || type==GWI_VIRTUAL_IF_ROLE;
++        type==GWI_TXPOWER || type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS || type==GWI_VIRTUAL_IF_ROLE;
 +}
 +static inline void gwi_string(uint8_t *out,size_t bytes,const char *text) {
 +    size_t i=0;while(i+1<bytes && text[i]){out[i]=(uint8_t)text[i];i++;}
@@ -884,7 +895,7 @@ new file mode 100644
 +    if(!bytes)return GWI_ARGUMENT;
 +    size_t capacity=*bytes;*bytes=0;
 +    if(!s || !s->wmi || !q || !cursor || q->set>1 ||
-+       q->bytes>(q->set?GWI_SET_CAPACITY:GWI_GET_CAPACITY) ||
++       q->bytes>GWI_SET_CAPACITY ||
 +       (q->bytes && !q->data) || capacity>GWI_SET_CAPACITY || (capacity && !output))return GWI_ARGUMENT;
 +    if(!s->ready)return GWI_NOT_READY;
 +    if(s->wmi->bss_count>GWW_BSS_MAX || s->wmi->chains>2)return GWI_ARGUMENT;
@@ -900,19 +911,26 @@ new file mode 100644
 +            if(busy)return GWI_BUSY;
 +        } else if(q->type==GWI_POWER) {
 +            if(q->bytes!=GWI_POWER_BYTES || gwq_u32(q->data)!=1 ||
-+               gwq_u32(q->data+4)!=1 || gwq_u32(q->data+8)>1)return GWI_ARGUMENT;
-+            if(!gwq_u32(q->data+8) && busy)return GWI_BUSY;
++               !gwq_u32(q->data+4) || gwq_u32(q->data+4)>4)return GWI_ARGUMENT;
++        } else if(q->type==GWI_SCANCACHE_CLEAR || q->type==GWI_LOCALE ||
++                  q->type==GWI_COUNTRY || q->type==GWI_POWERSAVE ||
++                  q->type==GWI_AUTH_TYPE || q->type==GWI_CIPHER_KEY ||
++                  q->type==GWI_ABORT_SCAN) {
++            /* Accepted configuration no-ops issued by wifid during bring-up. */
 +        } else return GWI_UNSUPPORTED;
 +        /* A short echo must not succeed after already changing radio state. */
 +        if(capacity && capacity<q->bytes)return GWI_ARGUMENT;
 +        if(capacity) {
-+            gwq_copy(out,q->data,q->bytes);
++            if(q->bytes)gwq_copy(out,q->data,q->bytes);
 +            for(size_t i=q->bytes;i<capacity;i++)out[i]=0;
 +            *bytes=q->bytes;
 +        }
 +        if(q->type==GWI_SCAN_REQUEST) {
 +            s->scan_pending=1;cursor->index=0;cursor->generation=s->wmi->scan_id;
-+        } else s->powered=gwq_u32(q->data+8);
++        } else if(q->type==GWI_POWER) {
++            s->powered=gwq_u32(q->data+8)!=0;
++            if(!s->powered)s->scan_pending=0;
++        }
 +        return GWI_OK;
 +    }
 +    size_t required=gwi_get_bytes(q->type);
@@ -924,7 +942,7 @@ new file mode 100644
 +     * empty payload and 256-byte output (20H392 0x1d3ed4ef8..0x1d3ed4f7c).
 +     * The generic GET path supplies the 256-byte payload instead. */
 +    unsigned bind_version=q->type==GWI_DRIVER_VERSION && !q->bytes;
-+    if(capacity>GWI_GET_CAPACITY || capacity<required || !out ||
++    if(capacity>GWI_SET_CAPACITY || capacity<required || !out ||
 +       (!bind_version && q->bytes!=(gwi_scalar(q->type)?0:required)))return GWI_ARGUMENT;
 +    switch(q->type) {
 +    case GWI_SSID:case GWI_CHANNEL:case GWI_BSSID:case GWI_RSSI:case GWI_NOISE:
@@ -953,9 +971,10 @@ new file mode 100644
 +        gwq_w32(out,1);gwq_w32(out+4,0x0e);break; /* legacy 11a/b/g; no HT rates */
 +    case GWI_OP_MODE:gwq_w32(out,1);break;
 +    case GWI_POWER:gwq_w32(out,1);gwq_w32(out+4,1);gwq_w32(out+8,s->powered);break;
-+    case GWI_DEVICE_NAME:gwi_string(out,required,"OnePlus Ace 5 WCN7850");break;
-+    case GWI_CHANNELS:(void)gwi_channels(out,required);break;
-+    case GWI_DRIVER_VERSION:gwi_string(out,required,"Giulia WCN7850 iOS16 passive-scan 1");break;
++    case GWI_DEVICE_NAME:gwi_string(out,required,"Xiaomi 14 Houji WCN7850");break;
++    case GWI_TXPOWER:gwq_w32(out,15);break;
++    case GWI_CHANNELS:case GWI_HW_SUPPORTED_CHANNELS:(void)gwi_channels(out,required);break;
++    case GWI_DRIVER_VERSION:gwi_string(out,required,"Houji WCN7850 iOS16 1");break;
 +    case GWI_HARDWARE_VERSION:gwi_string(out,required,"Qualcomm WCN7850");break;
 +    case GWI_COUNTRY:out[0]='C';out[1]='N';break;
 +    case GWI_RADIO_INFO:gwq_w32(out,1);gwq_w32(out+4,s->wmi->chains);break;
@@ -969,10 +988,10 @@ new file mode 100644
 +    *bytes=required;return GWI_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_ce.h b/iokit/Kernel/arm/giulia_wifi_ce.h
+diff --git a/iokit/Kernel/arm/houji_wifi_ce.h b/iokit/Kernel/arm/houji_wifi_ce.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_ce.h
++++ b/iokit/Kernel/arm/houji_wifi_ce.h
 @@ -0,0 +1,158 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 Copy Engine 0/1/2/3/4, polled HTC/WMI/HTT control transport. Register/descriptor
@@ -982,9 +1001,9 @@ new file mode 100644
 + * The caller serializes
 + * MMIO/window access and keeps the MHI wake vote asserted.
 + */
-+#ifndef GIULIA_WIFI_CE_H
-+#define GIULIA_WIFI_CE_H
-+#include "giulia_wifi_qmi.h"
++#ifndef HOUJI_WIFI_CE_H
++#define HOUJI_WIFI_CE_H
++#include "houji_wifi_qmi.h"
 +#define GWC_BYTES 0x200000u
 +#define GWC_BUFFER 2048u
 +enum gwc_error { GWC_OK,GWC_ARGUMENT,GWC_INHERITED,GWC_DMA,GWC_REGISTER,GWC_POINTER,GWC_LENGTH,GWC_FULL };
@@ -1132,10 +1151,10 @@ new file mode 100644
 +    }
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_dp.h b/iokit/Kernel/arm/giulia_wifi_dp.h
+diff --git a/iokit/Kernel/arm/houji_wifi_dp.h b/iokit/Kernel/arm/houji_wifi_dp.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_dp.h
++++ b/iokit/Kernel/arm/houji_wifi_dp.h
 @@ -0,0 +1,807 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 bounded single-station data transport. Hardware field definitions
@@ -1146,9 +1165,9 @@ new file mode 100644
 + * Cookie conversion is explicitly disabled: the documented software-cookie
 + * completion format avoids exporting kernel pointers through device CMEM.
 + */
-+#ifndef GIULIA_WIFI_DP_H
-+#define GIULIA_WIFI_DP_H
-+#include "giulia_wifi_qmi.h"
++#ifndef HOUJI_WIFI_DP_H
++#define HOUJI_WIFI_DP_H
++#include "houji_wifi_qmi.h"
 +#ifdef HOUJI_WIFI_PROBE_TRACE
 +extern void HoujiWifiStage(unsigned stage, unsigned detail);
 +#define GWD_REPORT_STAGE(stage, detail) HoujiWifiStage((stage), (detail))
@@ -1944,18 +1963,18 @@ new file mode 100644
 +    s->queue_bank=s->next_queue_bank=0;s->reclaim_phase=s->reo_pending=s->reo_ack=0;return 1;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_firmware.h b/iokit/Kernel/arm/giulia_wifi_firmware.h
+diff --git a/iokit/Kernel/arm/houji_wifi_firmware.h b/iokit/Kernel/arm/houji_wifi_firmware.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_firmware.h
++++ b/iokit/Kernel/arm/houji_wifi_firmware.h
 @@ -0,0 +1,88 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Read-only firmware pack. Its complete SHA-256 is compiled into the driver;
 + * individual payloads retain the signed vendor bytes, including ELF headers.
 + */
-+#ifndef GIULIA_WIFI_FIRMWARE_H
-+#define GIULIA_WIFI_FIRMWARE_H
-+#include "giulia_sha256.h"
++#ifndef HOUJI_WIFI_FIRMWARE_H
++#define HOUJI_WIFI_FIRMWARE_H
++#include "houji_sha256.h"
 +enum { GWF_PRODUCT_ACE5=23851, GWF_PRODUCT_HOUJI=0x8650 };
 +struct gwf_view {const unsigned char *data;size_t bytes;unsigned count,valid,product;};
 +struct gwf_asset {const unsigned char *data,*sha256;size_t bytes;};
@@ -2037,30 +2056,30 @@ new file mode 100644
 +    name[at]=0;return gwf_get(v,name,a);
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_firmware_pin.h b/iokit/Kernel/arm/giulia_wifi_firmware_pin.h
+diff --git a/iokit/Kernel/arm/houji_wifi_firmware_pin.h b/iokit/Kernel/arm/houji_wifi_firmware_pin.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_firmware_pin.h
++++ b/iokit/Kernel/arm/houji_wifi_firmware_pin.h
 @@ -0,0 +1,7 @@
 +/* Xiaomi 14 Houji WCN7850 firmware digest. Generated locally. */
-+#ifndef GIULIA_WIFI_FIRMWARE_PIN_H
-+#define GIULIA_WIFI_FIRMWARE_PIN_H
++#ifndef HOUJI_WIFI_FIRMWARE_PIN_H
++#define HOUJI_WIFI_FIRMWARE_PIN_H
 +#define GW_FIRMWARE_PACK_HOUJI 1
 +static const unsigned char gw_firmware_pack_sha256[32] __attribute__((used))={0x9a,0xf2,0xf9,0xe1,0xd6,0xe1,0x2f,0x1b,0xdd,0xc0,0xa6,0xfd,0x56,0xb8,0xcb,0x0e,0x26,0x18,0x1e,0x35,0x3a,0x71,0xe8,0x19,0x86,0xe0,0x80,0x31,0xcf,0x18,0x9a,0x93};
 +#define GW_FIRMWARE_PACK_BYTES 6794390u
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_link.h b/iokit/Kernel/arm/giulia_wifi_link.h
+diff --git a/iokit/Kernel/arm/houji_wifi_link.h b/iokit/Kernel/arm/houji_wifi_link.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_link.h
++++ b/iokit/Kernel/arm/houji_wifi_link.h
 @@ -0,0 +1,170 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Complete a prepared Ace 5 PCIe0 handoff after ExitBootServices.
 + * UEFI owns power/clock setup; XNU owns PERST release, LTSSM and CFG0.
 + * No endpoint writes, BAR assignment, DMA or interrupts in this layer.
 + */
-+#ifndef GIULIA_WIFI_LINK_H
-+#define GIULIA_WIFI_LINK_H
++#ifndef HOUJI_WIFI_LINK_H
++#define HOUJI_WIFI_LINK_H
 +#include <string.h>
 +enum {GWL_ROOT,GWL_PARF,GWL_PHY,GWL_GCC,GWL_GPIO,GWL_CFG,GWL_REFCLK,GWL_CRM,GWL_REGIONS};
 +static const uint64_t gwl_bases[GWL_REGIONS]={0x60000000,0x1c00000,0x1c06000,0x16b000,
@@ -2224,20 +2243,20 @@ new file mode 100644
 +    return (int)s->error;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_mapping.h b/iokit/Kernel/arm/giulia_wifi_mapping.h
+diff --git a/iokit/Kernel/arm/houji_wifi_mapping.h b/iokit/Kernel/arm/houji_wifi_mapping.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_mapping.h
++++ b/iokit/Kernel/arm/houji_wifi_mapping.h
 @@ -0,0 +1,182 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Checked WCN7850 host/device address mappings. These helpers do not touch
 + * hardware or grant DMA ownership. The caller owns each mapping, serializes
 + * dynamic BAR window changes and retains backing while DMA is outstanding.
 + */
-+#ifndef GIULIA_WIFI_MAPPING_H
-+#define GIULIA_WIFI_MAPPING_H
++#ifndef HOUJI_WIFI_MAPPING_H
++#define HOUJI_WIFI_MAPPING_H
 +
-+/* The first eight IDs intentionally match giulia_wifi_link.h's GWL regions. */
++/* The first eight IDs intentionally match houji_wifi_link.h's GWL regions. */
 +enum { GWMAP_ROOT,GWMAP_PARF,GWMAP_PHY,GWMAP_GCC,GWMAP_GPIO,GWMAP_CFG,
 +    GWMAP_REFCLK,GWMAP_CRM,GWMAP_SMMU,GWMAP_QMP,GWMAP_IPCC,GWMAP_BAR,GWMAP_REGIONS };
 +#define GWMAP_ARENA_BYTES ((size_t)0x4000000)
@@ -2411,10 +2430,10 @@ new file mode 100644
 +    m->allocated=offset+bytes;return 1;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_mhi.h b/iokit/Kernel/arm/giulia_wifi_mhi.h
+diff --git a/iokit/Kernel/arm/houji_wifi_mhi.h b/iokit/Kernel/arm/houji_wifi_mhi.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_mhi.h
++++ b/iokit/Kernel/arm/houji_wifi_mhi.h
 @@ -0,0 +1,360 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Polling MHI/BHI/BHIE transport for WCN7850. Wire layout and sequencing:
@@ -2423,8 +2442,8 @@ new file mode 100644
 + * arena. One caller serializes access. The platform must establish an isolated DMA
 + * arena and an owned MSI sink before master() may grant bus mastering.
 + */
-+#ifndef GIULIA_WIFI_MHI_H
-+#define GIULIA_WIFI_MHI_H
++#ifndef HOUJI_WIFI_MHI_H
++#define HOUJI_WIFI_MHI_H
 +
 +#define GWM_CHANNELS 128u
 +#define GWM_CTX_SIZE 44u
@@ -2776,22 +2795,22 @@ new file mode 100644
 +    return GWM_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_network.h b/iokit/Kernel/arm/giulia_wifi_network.h
+diff --git a/iokit/Kernel/arm/houji_wifi_network.h b/iokit/Kernel/arm/houji_wifi_network.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_network.h
-@@ -0,0 +1,286 @@
++++ b/iokit/Kernel/arm/houji_wifi_network.h
+@@ -0,0 +1,326 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * 20H392 IO80211 station request ABI. Apple80211AssociateAsync at
 + * 0x1d3ebf830 passes 0x250 bytes; 0x1d3ec0ab0 stores the derived 32-byte
 + * PMK at +0x48 and {length=32,cipher=6} at +0x3c. This is not the desktop
 + * apple80211_assoc_data size. Never log the key or follow an embedded pointer.
 + */
-+#ifndef GIULIA_WIFI_NETWORK_H
-+#define GIULIA_WIFI_NETWORK_H
-+#include "giulia_wifi_apple.h"
-+#include "giulia_wifi_station.h"
-+#include "giulia_wifi_rsn.h"
++#ifndef HOUJI_WIFI_NETWORK_H
++#define HOUJI_WIFI_NETWORK_H
++#include "houji_wifi_apple.h"
++#include "houji_wifi_station.h"
++#include "houji_wifi_rsn.h"
 +#define GWN_ASSOCIATE 20u
 +#define GWN_DISASSOCIATE 22u
 +#define GWN_CIPHER_KEY 3u
@@ -2857,45 +2876,80 @@ new file mode 100644
 +    if(value>65535)return GWI_ARGUMENT;
 +    *reason=value;return GWI_OK;
 +}
-+/* Actual __getScanData in 20H392: primary SSID +0x10/+0x14,
-+ * channels +0x44/+0x48 (400 records, stride 12), optional ten network
-+ * SSIDs +0x1314/+0x1318 (stride 56, version/length/bytes). */
-+static inline int gwn_scan_decode(const struct gwi_request *q,struct gww_scan_request *out) {
-+    if(!q || !out || !gwi_scan_request(q))return GWI_ARGUMENT;
-+    const uint8_t *p=q->data;unsigned type=gwq_u32(p+0x34),ssid=gwq_u32(p+0x10);
-+    unsigned networks=gwq_u32(p+0x1314),channels=gwq_u32(p+0x44);
-+    if(type>4 || ssid>32 || networks>10 || channels>400 || (ssid && networks))return GWI_ARGUMENT;
-+    struct gww_scan_request scan;gwn_clear(&scan,sizeof(scan));scan.active=type==1 || type==4;
-+    if(ssid){scan.ssid_count=1;scan.ssids[0].length=(uint8_t)ssid;gwq_copy(scan.ssids[0].bytes,p+0x14,ssid);}
-+    else for(unsigned i=0;i<networks;i++) {
-+        const uint8_t *v=p+0x1318+56*i;unsigned n=gwq_u32(v+4);
-+        /* __getScanData emits length zero for an empty network SSID. Keep
-+         * that wildcard and merge repeated entries before the WMI worker,
-+         * whose scan validator requires each SSID to be unique. */
-+        if(gwq_u32(v)!=1 || n>32)return GWI_ARGUMENT;
-+        unsigned duplicate=0;
-+        for(unsigned j=0;j<scan.ssid_count;j++)if(scan.ssids[j].length==n &&
-+            gww_same_bytes(scan.ssids[j].bytes,v+8,n))duplicate=1;
-+        if(duplicate)continue;
-+        struct gww_scan_ssid *entry=&scan.ssids[scan.ssid_count++];
-+        entry->length=(uint8_t)n;gwq_copy(entry->bytes,v+8,n);
-+    }
-+    if(gwn_nonzero(p+8,6)) {
-+        unsigned broadcast=1;for(unsigned i=0;i<6;i++)broadcast&=p[8+i]==255;
-+        if(!broadcast){if(!gwn_mac(p+8))return GWI_ARGUMENT;scan.bssid_count=1;gwq_copy(scan.bssids[0],p+8,6);}
-+    }
-+    for(unsigned i=0;i<channels;i++) {
-+        const uint8_t *v=p+0x48+12*i;unsigned channel=gwq_u32(v+4),flags=gwq_u32(v+8),frequency=0;
-+        if(gwq_u32(v)!=1)return GWI_ARGUMENT;
++static inline void gwn_scan_add_ssid(struct gww_scan_request *scan,const uint8_t *bytes,unsigned n) {
++    if(n>32 || scan->ssid_count>=GWW_SCAN_SSID_MAX)return;
++    for(unsigned j=0;j<scan->ssid_count;j++)if(scan->ssids[j].length==n &&
++        gww_same_bytes(scan->ssids[j].bytes,bytes,n))return;
++    struct gww_scan_ssid *entry=&scan->ssids[scan->ssid_count++];
++    entry->length=(uint8_t)n;if(n)gwq_copy(entry->bytes,bytes,n);
++}
++static inline void gwn_scan_add_bssid(struct gww_scan_request *scan,const uint8_t mac[6]) {
++    if(!gwn_mac(mac) || scan->bssid_count>=GWW_SCAN_BSSID_MAX)return;
++    for(unsigned j=0;j<scan->bssid_count;j++)if(gww_same_bytes(scan->bssids[j],mac,6))return;
++    gwq_copy(scan->bssids[scan->bssid_count++],mac,6);
++}
++static inline void gwn_scan_add_channels(struct gww_scan_request *scan,const uint8_t *list,unsigned count) {
++    for(unsigned i=0;i<count;i++) {
++        const uint8_t *v=list+12*i;unsigned channel=gwq_u32(v+4),flags=gwq_u32(v+8),frequency=0;
++        if(gwq_u32(v)!=1)continue;
++        if(flags&0x2000u)continue; /* skip 6 GHz entries unsupported by this 2.4/5 GHz scan list */
 +        if((flags&24)==8 && channel>=1 && channel<=13)frequency=2407+channel*5;
 +        else if((flags&24)==16 && channel>=36 && channel<=165)frequency=5000+channel*5;
 +        else if(!(flags&24) && channel>=1 && channel<=13)frequency=2407+channel*5;
 +        else if(!(flags&24) && channel>=36 && channel<=165)frequency=5000+channel*5;
-+        if(!gww_channel(frequency))return GWI_UNSUPPORTED;
-+        unsigned duplicate=0;for(unsigned j=0;j<scan.frequency_count;j++)duplicate|=scan.frequencies[j]==frequency;
-+        if(duplicate)continue;if(scan.frequency_count>=GWW_SCAN_FREQ_MAX)return GWI_ARGUMENT;
-+        scan.frequencies[scan.frequency_count++]=(uint16_t)frequency;
++        if(!gww_channel(frequency))continue;
++        unsigned duplicate=0;for(unsigned j=0;j<scan->frequency_count;j++)duplicate|=scan->frequencies[j]==frequency;
++        if(duplicate)continue;
++        if(scan->frequency_count>=GWW_SCAN_FREQ_MAX){scan->frequency_count=0;return;}
++        scan->frequencies[scan->frequency_count++]=(uint16_t)frequency;
 +    }
++}
++/* Actual __getScanData in 20H392: request 10 (0x1550 bytes) has primary SSID
++ * +0x10/+0x14, channels +0x44/+0x48 (400 records, stride 12), optional ten
++ * network SSIDs +0x1314/+0x1318 (stride 56). Request 86 (0x14e0 bytes) has
++ * SSIDs +0x08/+0x0c (stride 40), BSSIDs +0x19c/+0x1a0 (stride 6), scan_type
++ * +0x200, and channels +0x210/+0x214 (stride 12). */
++static inline int gwn_scan_decode(const struct gwi_request *q,struct gww_scan_request *out,unsigned *cached) {
++    if(cached)*cached=0;
++    if(!q || !out)return GWI_ARGUMENT;
++    struct gww_scan_request scan;gwn_clear(&scan,sizeof(scan));
++    if(gwi_scan_request_multiple(q)) {
++        const uint8_t *p=q->data;
++        unsigned ssids=gwq_u32(p+0x08),bssids=gwq_u32(p+0x19c);
++        unsigned type=gwq_u32(p+0x200),channels=gwq_u32(p+0x210);
++        if(type>4 || ssids>10 || bssids>10 || channels>400)return GWI_ARGUMENT;
++        if(cached)*cached=(type==3);
++        scan.active=(type==1 || type==4);
++        for(unsigned i=0;i<ssids;i++) {
++            const uint8_t *v=p+0x0c+40*i;unsigned n=gwq_u32(v+4);
++            if(n>32)return GWI_ARGUMENT;
++            gwn_scan_add_ssid(&scan,v+8,n);
++        }
++        for(unsigned i=0;i<bssids;i++) {
++            const uint8_t *mac=p+0x1a0+6*i;
++            unsigned bcast=1;for(unsigned k=0;k<6;k++)bcast&=mac[k]==255;
++            if(!bcast && gwn_nonzero(mac,6))gwn_scan_add_bssid(&scan,mac);
++        }
++        gwn_scan_add_channels(&scan,p+0x214,channels);
++        *out=scan;return GWI_OK;
++    }
++    if(!gwi_scan_request(q))return GWI_ARGUMENT;
++    const uint8_t *p=q->data;unsigned type=gwq_u32(p+0x34),ssid=gwq_u32(p+0x10);
++    unsigned networks=gwq_u32(p+0x1314),channels=gwq_u32(p+0x44);
++    if(type>4 || ssid>32 || networks>10 || channels>400 || (ssid && networks))return GWI_ARGUMENT;
++    if(cached)*cached=(type==3);
++    scan.active=(type==1 || type==4);
++    if(ssid)gwn_scan_add_ssid(&scan,p+0x14,ssid);
++    else for(unsigned i=0;i<networks;i++) {
++        const uint8_t *v=p+0x1318+56*i;unsigned n=gwq_u32(v+4);
++        if(gwq_u32(v)!=1 || n>32)return GWI_ARGUMENT;
++        gwn_scan_add_ssid(&scan,v+8,n);
++    }
++    if(gwn_nonzero(p+8,6)) {
++        unsigned broadcast=1;for(unsigned i=0;i<6;i++)broadcast&=p[8+i]==255;
++        if(!broadcast){if(!gwn_mac(p+8))return GWI_ARGUMENT;gwn_scan_add_bssid(&scan,p+8);}
++    }
++    gwn_scan_add_channels(&scan,p+0x48,channels);
 +    *out=scan;return GWI_OK;
 +}
 +static inline int gwn_join_decode(const struct gwi_request *q,struct gwn_join *out) {
@@ -2999,7 +3053,7 @@ new file mode 100644
 +    if(!s->available)return GWI_UNSUPPORTED;
 +    *handled=1;size_t capacity=*bytes;*bytes=0;
 +    size_t n=q->type==GWN_AUTH_TYPE?16:gwi_get_bytes(q->type);
-+    if(!output || (q->bytes && !q->data) || q->bytes!=(gwi_scalar(q->type)?0:n) || capacity<n || capacity>GWI_GET_CAPACITY)return GWI_ARGUMENT;
++    if(!output || (q->bytes && !q->data) || q->bytes!=(gwi_scalar(q->type)?0:n) || capacity<n || capacity>GWI_SET_CAPACITY)return GWI_ARGUMENT;
 +    /* MHI wakefulness alone is not an 802.11 powersave policy. The platform
 +     * marks this only after submitting firmware's explicit active-mode
 +     * command; until then GET5 must not invent a disabled state. */
@@ -3025,10 +3079,15 @@ new file mode 100644
 +    uint8_t *p=(uint8_t *)output;for(size_t i=0;i<n;i++)p[i]=0;
 +    switch(q->type) {
 +    case GWI_CAPABILITIES:
-+        /* 20H392 checks capability 75 (handle +0x59, bit 3) before it
-+         * can emit SAE auth 0x1000. The live network backend supplies
-+         * CCMP, WPA2 and SAE/PMF; no WPA1, TKIP or enterprise bits. */
-+        p[0]=1u<<3;p[1]=1u<<6;p[9]=1u<<3;break;
++        /* 20H392 checks bit 22 (cap[2] bit 6) before multi-SSID scans,
++         * bit 46 (cap[5] bit 6) for event-driven scan/join completion,
++         * and bit 75 (cap[9] bit 3) before emitting SAE auth 0x1000. */
++        p[0]=(1u<<2)|(1u<<3)|(1u<<6);
++        p[1]=(1u<<1)|(1u<<2)|(1u<<6);
++        p[2]=(1u<<1)|(1u<<3)|(1u<<6);
++        p[5]=(1u<<6);
++        p[9]=(1u<<3);
++        break;
 +    case GWI_STATE:gwq_w32(p,s->phase);break;
 +    case GWI_POWERSAVE:break; /* APPLE80211_POWERSAVE_MODE_DISABLED = 0 */
 +    case GWI_RATE:
@@ -3067,25 +3126,25 @@ new file mode 100644
 +    *bytes=n;return GWI_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_network_impl.h b/iokit/Kernel/arm/giulia_wifi_network_impl.h
+diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji_wifi_network_impl.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_network_impl.h
-@@ -0,0 +1,355 @@
++++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
+@@ -0,0 +1,368 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
 + * current ring entry has been retired, avoiding recursive polling of a ring.
 + */
 +static void gd_sync(void *v,size_t offset,size_t bytes,int) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;size_t absolute=0;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;size_t absolute=0;
 +    if(!gwmap_dma_allocated_offset(&r->dma,r->dp_offset,GWD_BYTES,offset,bytes,&absolute)) {
 +        r->mapping_error=1;return;
 +    }
 +    __asm__ volatile("dsb sy" ::: "memory");
 +}
 +static int gd_receive(void *v,const void *data,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;const uint8_t *p=(const uint8_t *)data;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;const uint8_t *p=(const uint8_t *)data;
 +    if(!p || bytes<14 || bytes>GWN_FRAME_BYTES || !r->powered || r->disconnect_pending ||
 +       __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
 +    if(p[12]==0x88 && p[13]==0x8e) {
@@ -3097,7 +3156,7 @@ new file mode 100644
 +    r->net_rx_drops++;return 1;
 +}
 +static void gd_complete(void *v,uint32_t token,unsigned status) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;if(status)r->net_tx_errors++;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;if(status)r->net_tx_errors++;
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +    if(token && token==r->m4_tx_token)r->m4_tx_completion=status+1;
 +#else
@@ -3105,45 +3164,45 @@ new file mode 100644
 +#endif
 +}
 +static void gd_peer(void *v,unsigned vdev,const uint8_t *mac,unsigned peer,int mapped) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    gwt_peer_map(&r->station,vdev,mac,peer,(unsigned)mapped);
 +}
-+static int gd_connect(void *v) {giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gwd_connect(&r->dp,&r->dio);}
++static int gd_connect(void *v) {houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwd_connect(&r->dp,&r->dio);}
 +static int gd_control(void *v,const uint8_t *p,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gwd_htc_control(&r->dp,p,bytes);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwd_htc_control(&r->dp,p,bytes);
 +}
 +static int gd_htt(void *v,unsigned endpoint,const uint8_t *p,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gwd_receive_htt(&r->dp,&r->dio,endpoint,p,bytes);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwd_receive_htt(&r->dp,&r->dio,endpoint,p,bytes);
 +}
 +static int gt_ready(void *v,unsigned encrypted) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    return encrypted>1 || !r->dp.active || r->dp.error || r->mapping_error ||
 +        __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE);
 +}
 +static int gt_channel(void *v,unsigned frequency,struct gwt_channel *out) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gwt_channel_allowed(&r->wmi,frequency,out);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwt_channel_allowed(&r->wmi,frequency,out);
 +}
 +static int gt_hold(void *v,const uint8_t *frame,size_t bytes,uint32_t cookie,uint64_t *iova) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(!iova || !frame || !bytes || bytes>GWD_MGMT_BYTES || !cookie || r->mgmt_cookie || !r->dp.active)return 1;
 +    gwq_copy(r->dio.memory+GWD_MGMT,frame,bytes);gd_sync(r,GWD_MGMT,bytes,1);
 +    if(r->mapping_error)return 1;
 +    *iova=r->dio.dma+GWD_MGMT;r->mgmt_cookie=cookie;return 0;
 +}
 +static void gt_done(void *v,uint32_t cookie,unsigned) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->mgmt_cookie==cookie)r->mgmt_cookie=0;
 +}
 +static int gt_queue(void *v,unsigned tid,uint64_t *iova) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gwd_reo_queue(&r->dp,&r->dio,tid,iova);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwd_reo_queue(&r->dp,&r->dio,tid,iova);
 +}
 +static int gt_key(void *v,unsigned peer,unsigned index,unsigned pairwise,uint64_t rsc) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(!r->dp.peer_mapped || peer!=r->dp.peer_id)return 1;
 +    return gwd_key_ready(&r->dp,index,(int)pairwise,rsc);
 +}
 +static int gt_port(void *v,unsigned peer,unsigned open) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(open && (!r->dp.peer_mapped || peer!=r->dp.peer_id))return 1;
 +    unsigned before=r->dp.authorized;int error=gwd_authorize(&r->dp,(int)open);
 +    if(!open)gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
@@ -3151,8 +3210,8 @@ new file mode 100644
 +    return error;
 +}
 +static void gt_notify(void *v,unsigned phase,unsigned error) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-+    IOLog("GIULIA WIFI NETWORK: phase=%u error=%u status=%u peer_mapped=%u authorized=%u\n",
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++    IOLog("HOUJI WIFI NETWORK: phase=%u error=%u status=%u peer_mapped=%u authorized=%u\n",
 +        phase,error,r->station.status,r->station.peer_mapped,r->station.authorized);
 +    /* RUN can recur for the current AP during GTK rekey while a replacement
 +     * request is still selecting/scanning/leaving. Only the connection which
@@ -3170,10 +3229,10 @@ new file mode 100644
 +        r->link_pending=1;
 +    }
 +}
-+#include "giulia_wifi_security_impl.h"
++#include "houji_wifi_security_impl.h"
 +static int gr_random(void *,uint8_t out[32]) {read_random(out,32);return 0;}
 +static int gr_send(void *v,const uint8_t *eapol,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(!r || !eapol || bytes<4 || bytes>1024)return 1;
 +    uint8_t frame[1038];gwq_copy(frame,r->station.request.bss.bssid,6);gwq_copy(frame+6,r->mac,6);
 +    frame[12]=0x88;frame[13]=0x8e;gwq_copy(frame+14,eapol,bytes);
@@ -3208,14 +3267,14 @@ new file mode 100644
 +    return error;
 +}
 +static int gr_install(void *v,unsigned index,unsigned pairwise,uint64_t rsc,const uint8_t key[16]) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;struct gwt_key k;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;struct gwt_key k;
 +    k.index=index;k.pairwise=pairwise;k.rsc=rsc;gwq_copy(k.data,key,16);
 +    int error=gwt_install_key(&r->station,&k);
 +    if(!error && pairwise && r->station.request.pmf){gwq_copy(r->security.ptk,key,16);r->security.pending_ptk=1;}
 +    gwn_clear(&k,sizeof(k));return error;
 +}
 +static int gr_key_ready(void *v,unsigned index,unsigned pairwise) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->station.error || r->station.phase==GWT_FAILED || r->station.phase==GWT_STOPPING)return -1;
 +    if(r->station.key_pending)return 0;
 +    if(pairwise && (r->station.installed&1) && r->security.pending_ptk) {
@@ -3225,10 +3284,10 @@ new file mode 100644
 +    return (r->station.installed&(1u<<(pairwise?0:index+1)))?1:0;
 +}
 +static int gr_authorize(void *v,unsigned open) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    return open?gwt_authorize(&r->station):gt_port(r,r->station.peer_id,0);
 +}
-+static int gn_prepare(giulia_wifi_runtime *r) {
++static int gn_prepare(houji_wifi_runtime *r) {
 +    uintptr_t cpu=0;uint64_t physical=0,iova=0;
 +    if(!gwmap_dma_allocate(&r->dma,GWD_BYTES,0x4000,&cpu,&physical,&iova))return GWD_DMA;
 +    r->dp_offset=(size_t)(iova-r->dma.iova);
@@ -3241,17 +3300,17 @@ new file mode 100644
 +    r->wmi.service_context=r;r->wmi.connect_services=gd_connect;r->wmi.htc_control=gd_control;r->wmi.htc_data=gd_htt;
 +    return gwd_prepare(&r->dp,&r->dio);
 +}
-+static int gn_start(giulia_wifi_runtime *r) {
++static int gn_start(houji_wifi_runtime *r) {
 +    if(!r->wmi.hw_valid || !r->wmi.regulatory.valid)return GWD_NOT_READY;
 +    int error=gwd_start(&r->dp,&r->dio);if(error)return error;
 +    r->error_domain="WMI_STATION";r->operation="station-active-policy";
 +    error=gwt_active_policy(&r->station);if(error)return error;
 +    r->error_domain="DATA";r->operation="datapath-ready";
 +    r->network_available=1;r->net_result=GWN_RESULT_PENDING;
-+    IOLog("GIULIA WIFI PROFILE: 20H392; station=1; legacy20=1; security=open,wpa2,sae-pmf; data=htt-tcl-reo\n");
-+    IOLog("GIULIA WIFI NETWORK: datapath prepared; association and keys await requests\n");return 0;
++    IOLog("HOUJI WIFI PROFILE: 20H392; station=1; legacy20=1; security=open,wpa2,sae-pmf; data=htt-tcl-reo\n");
++    IOLog("HOUJI WIFI NETWORK: datapath prepared; association and keys await requests\n");return 0;
 +}
-+static void gn_disable(giulia_wifi_runtime *r) {
++static void gn_disable(houji_wifi_runtime *r) {
 +    r->network_available=0;r->join_pending=r->disconnect_pending=0;
 +    r->dp.authorized=0;r->rsn_started=0;r->link_pending=1;
 +    gwr_clear(&r->rsn);gwn_clear(&r->join,sizeof(r->join));
@@ -3262,7 +3321,7 @@ new file mode 100644
 +    gwn_clear(&r->tx_queue,sizeof(r->tx_queue));gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
 +    gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
 +}
-+static int gn_begin_rsn(giulia_wifi_runtime *r) {
++static int gn_begin_rsn(houji_wifi_runtime *r) {
 +    uint8_t association[192];size_t association_bytes=gwt_assoc_frame(&r->station,association);
 +    const uint8_t *assoc_ie=NULL;size_t assoc_bytes=0;
 +    for(size_t at=28;at<association_bytes;) {
@@ -3288,8 +3347,8 @@ new file mode 100644
 +    }
 +    return error;
 +}
-+#include "giulia_wifi_session_impl.h"
-+static void gn_work(giulia_wifi_runtime *r) {
++#include "houji_wifi_session_impl.h"
++static void gn_work(houji_wifi_runtime *r) {
 +    if(!r->network_available)return;
 +    gn_session_tick(r);
 +    gns_tick(r);
@@ -3330,13 +3389,15 @@ new file mode 100644
 +}
 +/* Called without the runtime lock: the network stack may synchronously
 + * call output/ioctl back into this driver while consuming an input packet. */
-+static void gn_deliver(giulia_wifi_runtime *r) {
-+    unsigned link=0,notice=0,up=0,result=0,security=0,reason=0,scan=0,scan_status=0;
++static void gn_deliver(houji_wifi_runtime *r) {
++    unsigned link=0,notice=0,up=0,result=0,security=0,reason=0,scan=0,scan_status=0,power_notice=0;
 +    int rssi=0,noise=0;uint8_t bssid[6];
 +    IOLockLock(r->lock);link=r->link_pending;r->link_pending=0;notice=r->assoc_notice;r->assoc_notice=0;
 +    up=r->dp.authorized;result=r->net_result;security=r->station.request.security;reason=r->station.reason;
 +    rssi=r->station.request.bss.rssi;noise=r->station.request.bss.noise;gwq_copy(bssid,r->station.request.bss.bssid,6);
-+    scan=r->scan_notice_pending;scan_status=r->scan_notice_status;r->scan_notice_pending=0;IOLockUnlock(r->lock);
++    scan=r->scan_notice_pending;scan_status=r->scan_notice_status;r->scan_notice_pending=0;
++    power_notice=r->power_notice_pending;r->power_notice_pending=0;IOLockUnlock(r->lock);
++    if(power_notice)gn_event(1,NULL,0);
 +    if(scan)gn_event(10,&scan_status,sizeof(scan_status));
 +    if(link && r->interface) {
 +        (void)ifnet_set_flags(r->interface,up?IFF_RUNNING:0,IFF_RUNNING);
@@ -3351,6 +3412,7 @@ new file mode 100644
 +        gwq_w32(body+4,(uint32_t)(int32_t)rssi);
 +        gwq_w16(body+10,(uint16_t)noise);gwq_w32(body+20,reason);
 +        gn_event(4,body,sizeof(body));
++        gn_event(2,NULL,0);gn_event(3,NULL,0);
 +    }
 +    if(notice) {
 +        /* 20H392 __dispatchAsyncAssocEvent reads three 44-byte optional
@@ -3377,10 +3439,10 @@ new file mode 100644
 +        mbuf_adj(m,14);(void)ifnet_input(r->interface,m,NULL);
 +    }
 +}
-+static int gn_query(giulia_wifi_runtime *r,const struct gwi_request &q,void *output,size_t *bytes,int *handled) {
++static int gn_query(houji_wifi_runtime *r,const struct gwi_request &q,void *output,size_t *bytes,struct gwi_cursor *cursor,int *handled) {
 +    *handled=0;
 +    if(!r->network_available)return GWI_UNSUPPORTED;
-+    if(q.set && (q.type==GWN_ASSOCIATE || q.type==GWN_DISASSOCIATE)) {
++    if(q.set && (q.type==GWN_ASSOCIATE || q.type==GWN_DISASSOCIATE || q.type==GWI_DEAUTH)) {
 +        *handled=1;size_t capacity=*bytes;*bytes=0;
 +        if((capacity && !output) || capacity>GWI_SET_CAPACITY || (capacity && capacity<q.bytes))return GWI_ARGUMENT;
 +        if(!r->ready || !r->powered)return GWI_NOT_READY;
@@ -3401,21 +3463,31 @@ new file mode 100644
 +            if(peer)(void)gwn_station_request(&r->join_request,&join,peer);
 +            gwn_clear(&join,sizeof(join));
 +        } else {
-+            unsigned reason=0;int error=gwn_disassociate_decode(&q,&reason);if(error)return error;
++            unsigned reason=3;
++            if(q.type==GWN_DISASSOCIATE){int error=gwn_disassociate_decode(&q,&reason);if(error)return error;}
 +            r->disconnect_pending=reason?reason:3;
 +            gn_forget_profile(r);
 +            (void)gt_port(r,r->dp.peer_id,0);gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
 +        }
 +        if(capacity && q.bytes){gwq_copy(output,q.data,q.bytes);*bytes=q.bytes;}return GWI_OK;
 +    }
-+    if(q.set && q.type==GWI_SCAN_REQUEST) {
++    if(q.set && (q.type==GWI_SCAN_REQUEST || q.type==GWI_SCAN_REQUEST_MULTIPLE)) {
 +        *handled=1;size_t capacity=*bytes;*bytes=0;
 +        if((capacity && !output) || capacity>GWI_SET_CAPACITY || (capacity && capacity<q.bytes))return GWI_ARGUMENT;
 +        if(!r->ready || !r->powered)return GWI_NOT_READY;
++        struct gww_scan_request scan;unsigned cached=0;
++        int error=gwn_scan_decode(&q,&scan,&cached);if(error)return error;
++        if(cached && r->wmi.bss_count && !r->scan_pending && !r->wmi.scanning) {
++            if(cursor){cursor->index=0;cursor->generation=r->wmi.scan_id;}
++            if(capacity){gwq_copy(output,q.data,q.bytes);*bytes=q.bytes;}
++            return GWI_OK;
++        }
 +        if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
 +           (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN))return GWI_BUSY;
-+        struct gww_scan_request scan;int error=gwn_scan_decode(&q,&scan);if(error)return error;
 +        r->scan_request=scan;r->scan_pending=1;
++        if(cursor){cursor->index=0;cursor->generation=r->wmi.scan_id;}
++        IOLog("HOUJI WIFI: scan queued type=%#x active=%u cached=%u ssids=%u freqs=%u\n",
++            q.type,scan.active,cached,scan.ssid_count,scan.frequency_count);
 +        if(capacity){gwq_copy(output,q.data,q.bytes);*bytes=q.bytes;}return GWI_OK;
 +    }
 +    unsigned phase=r->join_pending?2:r->station.phase==GWT_AUTH_WAIT?2:
@@ -3427,10 +3499,10 @@ new file mode 100644
 +        r->dp.tx_rate.kbps,r->dp.tx_rate.valid};
 +    return gwn_get(&view,&q,output,bytes,handled);
 +}
-diff --git a/iokit/Kernel/arm/giulia_wifi_pci.h b/iokit/Kernel/arm/giulia_wifi_pci.h
+diff --git a/iokit/Kernel/arm/houji_wifi_pci.h b/iokit/Kernel/arm/houji_wifi_pci.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_pci.h
++++ b/iokit/Kernel/arm/houji_wifi_pci.h
 @@ -0,0 +1,307 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 PCI configuration and BAR0 ownership. Enumeration leaves DMA off;
@@ -3438,8 +3510,8 @@ new file mode 100644
 + * PCI fields: Linux v6.12 include/uapi/linux/pci_regs.h.
 + * The caller owns SM8650 PCIe0 and supplies its captured memory window.
 + */
-+#ifndef GIULIA_WIFI_PCI_H
-+#define GIULIA_WIFI_PCI_H
++#ifndef HOUJI_WIFI_PCI_H
++#define HOUJI_WIFI_PCI_H
 +
 +enum gwp_space { GWP_ENDPOINT, GWP_ROOT, GWP_ATU, GWP_PARF };
 +enum gwp_error {
@@ -3739,10 +3811,10 @@ new file mode 100644
 +    return 0;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_pmf.h b/iokit/Kernel/arm/giulia_wifi_pmf.h
+diff --git a/iokit/Kernel/arm/houji_wifi_pmf.h b/iokit/Kernel/arm/houji_wifi_pmf.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_pmf.h
++++ b/iokit/Kernel/arm/houji_wifi_pmf.h
 @@ -0,0 +1,139 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * PMF for one CCMP-128 station: BIP-CMAC-128 IGTK, replay checks and SA Query.
@@ -3751,9 +3823,9 @@ new file mode 100644
 + * successful RX has plaintext with the Protected flag, IV and MIC retained.
 + * This module never labels unverified software plaintext as protected RX.
 + */
-+#ifndef GIULIA_WIFI_PMF_H
-+#define GIULIA_WIFI_PMF_H
-+#include "giulia_sha256.h"
++#ifndef HOUJI_WIFI_PMF_H
++#define HOUJI_WIFI_PMF_H
++#include "houji_sha256.h"
 +#define GPM_FRAME_MAX 1024u
 +enum {GPM_OK,GPM_DROP,GPM_ARGUMENT,GPM_CRYPTO,GPM_TIMEOUT,GPM_KEY};
 +struct gpm_ops {
@@ -3883,16 +3955,16 @@ new file mode 100644
 +    *bytes=used;return GPM_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_pmf_crypto.h b/iokit/Kernel/arm/giulia_wifi_pmf_crypto.h
+diff --git a/iokit/Kernel/arm/houji_wifi_pmf_crypto.h b/iokit/Kernel/arm/houji_wifi_pmf_crypto.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_pmf_crypto.h
++++ b/iokit/Kernel/arm/houji_wifi_pmf_crypto.h
 @@ -0,0 +1,33 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * RFC 4493 AES-CMAC-128 over XNU's existing AES provider (BearSSL backend).
 + */
-+#ifndef GIULIA_WIFI_PMF_CRYPTO_H
-+#define GIULIA_WIFI_PMF_CRYPTO_H
++#ifndef HOUJI_WIFI_PMF_CRYPTO_H
++#define HOUJI_WIFI_PMF_CRYPTO_H
 +#ifndef GPM_CRYPTO_HOST
 +#include <libkern/crypto/aes.h>
 +#endif
@@ -3921,10 +3993,10 @@ new file mode 100644
 +    gpm_crypto_zero(iv,16);gpm_crypto_zero(block,16);gpm_crypto_zero(chain,16);return error;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_pmu.h b/iokit/Kernel/arm/giulia_wifi_pmu.h
+diff --git a/iokit/Kernel/arm/houji_wifi_pmu.h b/iokit/Kernel/arm/houji_wifi_pmu.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_pmu.h
++++ b/iokit/Kernel/arm/houji_wifi_pmu.h
 @@ -0,0 +1,135 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Ace 5 CAP PMU -> AOP WLAN PDC voltage commands. Pure validation/formatting;
@@ -3934,8 +4006,8 @@ new file mode 100644
 + * cnss_utils/wlan_firmware_service_v01.{c,h}; captured Ace 5 board DTS.
 + * Sleep settings use CAP retention values, not the ACTIVE minimum constraints.
 + */
-+#ifndef GIULIA_WIFI_PMU_H
-+#define GIULIA_WIFI_PMU_H
++#ifndef HOUJI_WIFI_PMU_H
++#define HOUJI_WIFI_PMU_H
 +#define QPP_COMMAND_BYTES 64u
 +#define QPP_MAX_COMMANDS 10u
 +enum qpp_rail { QPP_S2C,QPP_S4I,QPP_S3C,QPP_S1C,QPP_S6C,QPP_RAILS };
@@ -4061,10 +4133,10 @@ new file mode 100644
 +    plan.valid=1;*out=plan;return QPP_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_qmi.h b/iokit/Kernel/arm/giulia_wifi_qmi.h
+diff --git a/iokit/Kernel/arm/houji_wifi_qmi.h b/iokit/Kernel/arm/houji_wifi_qmi.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_qmi.h
++++ b/iokit/Kernel/arm/houji_wifi_qmi.h
 @@ -0,0 +1,467 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 WLANFW over QRTR/IPCR. Protocol provenance: Linux v6.12
@@ -4073,8 +4145,8 @@ new file mode 100644
 + * No memory supplied by the device is mapped. All advertised DMA allocations
 + * remain owned until MHI has stopped and PCIe transactions have drained.
 + */
-+#ifndef GIULIA_WIFI_QMI_H
-+#define GIULIA_WIFI_QMI_H
++#ifndef HOUJI_WIFI_QMI_H
++#define HOUJI_WIFI_QMI_H
 +#define GWQ_PACKET 8192u
 +#define GWQ_CTRL 0xfffffffeu
 +#define GWQ_SEGMENTS 52u
@@ -4521,7 +4593,7 @@ new file mode 100644
 +    const uint8_t *pipes,unsigned npipes,const uint8_t *services,unsigned nservices) {
 +    if(!s->provisioned || !s->fw_ready || s->configured || !pipes || !services || !npipes || npipes>12 || !nservices || nservices>24)
 +        return gwq_fail(s,GWQ_STATE);
-+    size_t n=0;const char version[]="Giulia-XNU-1";
++    size_t n=0;const char version[]="Houji-XNU-1";
 +    gwq_tlv(s->request,sizeof(s->request),&n,0x10,version,sizeof(version)-1);
 +    uint8_t table[1+24*20];table[0]=(uint8_t)npipes;gwq_copy(table+1,pipes,npipes*20);
 +    gwq_tlv(s->request,sizeof(s->request),&n,0x11,table,1+npipes*20);
@@ -4533,19 +4605,19 @@ new file mode 100644
 +    if(gwq_request(s,io,0x22,n))return (int)s->error;s->configured=1;return 0;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_regulatory.h b/iokit/Kernel/arm/giulia_wifi_regulatory.h
+diff --git a/iokit/Kernel/arm/houji_wifi_regulatory.h b/iokit/Kernel/arm/houji_wifi_regulatory.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_regulatory.h
++++ b/iokit/Kernel/arm/houji_wifi_regulatory.h
 @@ -0,0 +1,114 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Firmware regulatory rules: Linux v6.12 ath12k/wmi.{h,c}; legacy layout
 + * retained in ath11k/wmi.h. This table grants no permission without a valid
 + * firmware event for the configured CN domain. Only 20 MHz 2.4/5 GHz is used.
 + */
-+#ifndef GIULIA_WIFI_REGULATORY_H
-+#define GIULIA_WIFI_REGULATORY_H
-+#include "giulia_wifi_qmi.h"
++#ifndef HOUJI_WIFI_REGULATORY_H
++#define HOUJI_WIFI_REGULATORY_H
++#include "houji_wifi_qmi.h"
 +#define GWREG_RULES 20u
 +struct gwreg_rule {unsigned start,end,bandwidth,power,gain,flags;};
 +struct gwreg_state {
@@ -4652,18 +4724,18 @@ new file mode 100644
 +    if(!allowed)return 0;*power=p;*gain=g;return 1;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_rsn.h b/iokit/Kernel/arm/giulia_wifi_rsn.h
+diff --git a/iokit/Kernel/arm/houji_wifi_rsn.h b/iokit/Kernel/arm/houji_wifi_rsn.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_rsn.h
++++ b/iokit/Kernel/arm/houji_wifi_rsn.h
 @@ -0,0 +1,297 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * PSK/SAE CCMP-128 station RSN. Serialized on the Wi-Fi worker, including
 + * receive/tick/reset. All wire frames are EAPOL (without Ethernet headers).
 + * The platform must copy a successful send and expose actual FW key ACKs.
 + */
-+#ifndef GIULIA_WIFI_RSN_H
-+#define GIULIA_WIFI_RSN_H
++#ifndef HOUJI_WIFI_RSN_H
++#define HOUJI_WIFI_RSN_H
 +#define GWR_FRAME_MAX 1024u
 +enum {GWR_IDLE,GWR_WAIT_M1,GWR_WAIT_M3,GWR_PTK_WAIT,GWR_GTK_WAIT,GWR_WAIT_GROUP,
 +      GWR_RUN,GWR_GROUP_WAIT,GWR_FAILED};
@@ -4954,18 +5026,18 @@ new file mode 100644
 +    gwr_copy(s->gtk[index],s->pending_gtk,16);s->gtk_valid|=1u<<index;s->gtk_index=index;return gwr_finish(s);
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_rsn_crypto.h b/iokit/Kernel/arm/giulia_wifi_rsn_crypto.h
+diff --git a/iokit/Kernel/arm/houji_wifi_rsn_crypto.h b/iokit/Kernel/arm/houji_wifi_rsn_crypto.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_rsn_crypto.h
++++ b/iokit/Kernel/arm/houji_wifi_rsn_crypto.h
 @@ -0,0 +1,56 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * HMAC-SHA1 and RFC 3394 key unwrap over the existing XNU crypto provider.
 + * SWEET patches 0020/0032 back these APIs with BearSSL; g_crypto_funcs is
 + * intentionally not used. Host tests supply the same API via OpenSSL.
 + */
-+#ifndef GIULIA_WIFI_RSN_CRYPTO_H
-+#define GIULIA_WIFI_RSN_CRYPTO_H
++#ifndef HOUJI_WIFI_RSN_CRYPTO_H
++#define HOUJI_WIFI_RSN_CRYPTO_H
 +#ifndef GWR_CRYPTO_HOST
 +#include <libkern/crypto/sha1.h>
 +#include <libkern/crypto/aes.h>
@@ -5015,19 +5087,19 @@ new file mode 100644
 +    gwr_crypto_zero(decoded,sizeof(decoded));return result;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_sae.h b/iokit/Kernel/arm/giulia_wifi_sae.h
+diff --git a/iokit/Kernel/arm/houji_wifi_sae.h b/iokit/Kernel/arm/houji_wifi_sae.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_sae.h
++++ b/iokit/Kernel/arm/houji_wifi_sae.h
 @@ -0,0 +1,109 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Bounded SAE group 19 station, H&P or H2E. Serialized worker only: receive
 + * authenticated-management bodies here after leaving device RX dispatch.
 + * PMK/PMKID are usable only in GSA_ACCEPTED. clear on disassociation.
 + */
-+#ifndef GIULIA_WIFI_SAE_H
-+#define GIULIA_WIFI_SAE_H
-+#include "giulia_wifi_sae_crypto.h"
++#ifndef HOUJI_WIFI_SAE_H
++#define HOUJI_WIFI_SAE_H
++#include "houji_wifi_sae_crypto.h"
 +#define GSA_AUTH_MAX 360u
 +enum {GSA_IDLE,GSA_READY,GSA_COMMITTED,GSA_CONFIRMED,GSA_ACCEPTED,GSA_FAILED};
 +enum {GSA_OK,GSA_DROP,GSA_ARGUMENT,GSA_CRYPTO,GSA_TRANSPORT,GSA_TIMEOUT,GSA_REJECTED};
@@ -5129,17 +5201,17 @@ new file mode 100644
 +    if(s->pending)return gsa_flush(s);if(now>=s->retry_at){if(s->retries>=5)return gsa_fail(s,GSA_TIMEOUT);s->retries++;return gsa_flush(s);}return GSA_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_sae_crypto.h b/iokit/Kernel/arm/giulia_wifi_sae_crypto.h
+diff --git a/iokit/Kernel/arm/houji_wifi_sae_crypto.h b/iokit/Kernel/arm/houji_wifi_sae_crypto.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_sae_crypto.h
++++ b/iokit/Kernel/arm/houji_wifi_sae_crypto.h
 @@ -0,0 +1,21 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * SAE group 19 over the pinned BearSSL constant-time P-256/i31 provider.
 + * All scalar/coordinate encodings are 32-byte big endian; points are SEC1
 + * uncompressed (04 || x || y). No allocator or g_crypto_funcs dependency. */
-+#ifndef GIULIA_WIFI_SAE_CRYPTO_H
-+#define GIULIA_WIFI_SAE_CRYPTO_H
++#ifndef HOUJI_WIFI_SAE_CRYPTO_H
++#define HOUJI_WIFI_SAE_CRYPTO_H
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
@@ -5155,18 +5227,18 @@ new file mode 100644
 +}
 +#endif
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_security.h b/iokit/Kernel/arm/giulia_wifi_security.h
+diff --git a/iokit/Kernel/arm/houji_wifi_security.h b/iokit/Kernel/arm/houji_wifi_security.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_security.h
++++ b/iokit/Kernel/arm/houji_wifi_security.h
 @@ -0,0 +1,15 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Bounded CPU-owned management queue. WMI RX copies; the worker authenticates
 + * only after its device descriptor is retired. Never store device pointers. */
-+#ifndef GIULIA_WIFI_SECURITY_H
-+#define GIULIA_WIFI_SECURITY_H
-+#include "giulia_wifi_sae.h"
-+#include "giulia_wifi_pmf.h"
++#ifndef HOUJI_WIFI_SECURITY_H
++#define HOUJI_WIFI_SECURITY_H
++#include "houji_wifi_sae.h"
++#include "houji_wifi_pmf.h"
 +#define GNS_QUEUE_COUNT 8u
 +struct gns_packet {unsigned kind,frequency,status;size_t bytes;uint8_t data[GWT_MGMT_MAX];};
 +struct gns_state {
@@ -5175,17 +5247,17 @@ new file mode 100644
 +    struct gns_packet packets[GNS_QUEUE_COUNT];
 +};
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_security_impl.h b/iokit/Kernel/arm/giulia_wifi_security_impl.h
+diff --git a/iokit/Kernel/arm/houji_wifi_security_impl.h b/iokit/Kernel/arm/houji_wifi_security_impl.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_security_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_security_impl.h
 @@ -0,0 +1,84 @@
 +/* Included by the network bridge before station callbacks are registered. */
 +static int gns_random(void *,uint8_t *out,size_t bytes) {
 +    if(!out || !bytes || bytes>64)return 1;read_random(out,(unsigned)bytes);return 0;
 +}
-+static void gns_clear(giulia_wifi_runtime *r) {gwn_clear(&r->security,sizeof(r->security));}
-+static int gns_enqueue(giulia_wifi_runtime *r,unsigned kind,const uint8_t *p,size_t bytes,unsigned status,unsigned frequency) {
++static void gns_clear(houji_wifi_runtime *r) {gwn_clear(&r->security,sizeof(r->security));}
++static int gns_enqueue(houji_wifi_runtime *r,unsigned kind,const uint8_t *p,size_t bytes,unsigned status,unsigned frequency) {
 +    struct gns_state *s=&r->security;
 +    if(!p || !bytes || bytes>GWT_MGMT_MAX || s->count>=GNS_QUEUE_COUNT ||
 +       !r->powered || r->disconnect_pending || __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
@@ -5193,12 +5265,12 @@ new file mode 100644
 +    q->bytes=bytes;gwq_copy(q->data,p,bytes);s->head=(s->head+1)%GNS_QUEUE_COUNT;s->count++;return 0;
 +}
 +static int gns_auth_send(void *v,const uint8_t *p,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->station.tx_pending || r->mgmt_cookie)return 1;
 +    int error=gwt_auth_send(&r->station,p,bytes);return error==GWT_BUSY?1:error?-1:0;
 +}
 +static int gns_auth_start(void *v) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    struct gsa_ops ops={r,gns_random,gns_auth_send,gw_now};
 +    int error=gsa_init(&r->security.sae,&ops,r->mac,r->station.request.bss.bssid,
 +        r->join.password,r->join.password_bytes,r->join.ssid,r->join.ssid_bytes,r->station.request.h2e);
@@ -5206,27 +5278,27 @@ new file mode 100644
 +    return error?error:gsa_start(&r->security.sae);
 +}
 +static void gns_auth_rx(void *v,const uint8_t *p,size_t bytes) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(bytes>=6 && bytes<=GSA_AUTH_MAX)(void)gns_enqueue(r,1,p,bytes,0,r->station.request.bss.frequency);
 +}
 +static int gns_mgmt_rx(void *v,const uint8_t *p,size_t bytes,unsigned status,unsigned frequency,uint8_t *,size_t *used) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;if(used)*used=0;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;if(used)*used=0;
 +    if(frequency==r->station.request.bss.frequency && bytes>=24)(void)gns_enqueue(r,0,p,bytes,status,frequency);
 +    return 1; /* Deferred frames cannot also reach the unprotected parser. */
 +}
 +static int gns_mgmt_tx(void *v,const uint8_t *p,size_t bytes,uint8_t *out,size_t *used) {
-+    return gpm_protect(&((giulia_wifi_runtime *)v)->security.pmf,p,bytes,out,used);
++    return gpm_protect(&((houji_wifi_runtime *)v)->security.pmf,p,bytes,out,used);
 +}
-+static int gns_protected_ready(void *v) {return !gpm_ready(&((giulia_wifi_runtime *)v)->security.pmf);}
++static int gns_protected_ready(void *v) {return !gpm_ready(&((houji_wifi_runtime *)v)->security.pmf);}
 +static int gns_igtk(void *v,unsigned index,uint64_t ipn,const uint8_t key[16]) {
-+    return gpm_install_igtk(&((giulia_wifi_runtime *)v)->security.pmf,index,ipn,key);
++    return gpm_install_igtk(&((houji_wifi_runtime *)v)->security.pmf,index,ipn,key);
 +}
-+static int gns_prepare(giulia_wifi_runtime *r) {
++static int gns_prepare(houji_wifi_runtime *r) {
 +    gns_clear(r);if(!r->join_request.pmf)return 0;
 +    struct gpm_ops ops={r,gpm_crypto_cmac,gns_random,gw_now};
 +    return gpm_init(&r->security.pmf,&ops,r->mac,r->join_request.bss.bssid);
 +}
-+static void gns_tick(giulia_wifi_runtime *r) {
++static void gns_tick(houji_wifi_runtime *r) {
 +    struct gns_state *s=&r->security;
 +    if(r->station.phase==GWT_IDLE || r->station.phase==GWT_FAILED){gns_clear(r);return;}
 +    if(r->station.phase==GWT_STOPPING || r->disconnect_pending || !r->powered) {
@@ -5264,18 +5336,18 @@ new file mode 100644
 +        }
 +    }
 +}
-diff --git a/iokit/Kernel/arm/giulia_wifi_session_impl.h b/iokit/Kernel/arm/giulia_wifi_session_impl.h
+diff --git a/iokit/Kernel/arm/houji_wifi_session_impl.h b/iokit/Kernel/arm/houji_wifi_session_impl.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_session_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
 @@ -0,0 +1,150 @@
 +/* Worker-only connection scheduling. A live profile is a volatile session
 + * credential, never a disk store. Explicit leave/power-off erases it. */
-+static void gn_forget_profile(giulia_wifi_runtime *r) {
++static void gn_forget_profile(houji_wifi_runtime *r) {
 +    gwn_clear(&r->profile,sizeof(r->profile));r->profile_valid=r->profile_connected=0;
 +    r->retry_count=0;r->retry_at=r->next_roam_scan=0;
 +}
-+static const struct gww_bss *gn_choose(giulia_wifi_runtime *r,const struct gwn_join *join) {
++static const struct gww_bss *gn_choose(houji_wifi_runtime *r,const struct gwn_join *join) {
 +    if(r->wmi.bss_count>GWW_BSS_MAX)return NULL;
 +    const struct gww_bss *peer=NULL;uint64_t now=gw_now(r);
 +    for(unsigned i=0;i<r->wmi.bss_count;i++) {
@@ -5289,7 +5361,7 @@ new file mode 100644
 +    }
 +    return peer;
 +}
-+static void gn_join_failed(giulia_wifi_runtime *r,unsigned result,unsigned status) {
++static void gn_join_failed(houji_wifi_runtime *r,unsigned result,unsigned status) {
 +    r->join_pending=0;r->join_deadline=0;r->net_result=result;r->net_status=status;r->assoc_notice=1;
 +    gwn_clear(&r->join,sizeof(r->join));
 +    if(r->profile_valid && r->profile_connected && r->retry_count<3) {
@@ -5301,13 +5373,13 @@ new file mode 100644
 +    q->ssids[0].length=(uint8_t)join->ssid_bytes;gwq_copy(q->ssids[0].bytes,join->ssid,join->ssid_bytes);
 +    if(join->has_bssid){q->bssid_count=1;gwq_copy(q->bssids[0],join->bssid,6);}
 +}
-+static int gn_begin_scan(giulia_wifi_runtime *r,unsigned kind,struct gww_scan_request *q) {
++static int gn_begin_scan(houji_wifi_runtime *r,unsigned kind,struct gww_scan_request *q) {
 +    q->connected=r->station.phase==GWT_RUN;q->home_frequency=q->connected?r->station.request.bss.frequency:0;
 +    int error=gww_scan_begin(&r->wmi,&r->wio,q);
 +    if(!error){r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;}
 +    return error;
 +}
-+static void gn_consider_roam(giulia_wifi_runtime *r) {
++static void gn_consider_roam(houji_wifi_runtime *r) {
 +    if(!r->profile_valid || !r->profile_connected || r->profile.has_bssid || !r->dp.authorized || r->station.phase!=GWT_RUN || r->join_pending)return;
 +    for(unsigned i=0;i<r->wmi.bss_count && i<GWW_BSS_MAX;i++) {
 +        const struct gww_bss *b=&r->wmi.bss[i];
@@ -5328,7 +5400,7 @@ new file mode 100644
 +    }
 +    gwn_clear(&desired,sizeof(desired));
 +}
-+static void gn_session_tick(giulia_wifi_runtime *r) {
++static void gn_session_tick(houji_wifi_runtime *r) {
 +    uint64_t now=gw_now(r);
 +    if(r->disconnect_pending) {
 +        /* Cancelling a queued/scanning join can leave the station IDLE, so
@@ -5419,10 +5491,10 @@ new file mode 100644
 +        }
 +    }
 +}
-diff --git a/iokit/Kernel/arm/giulia_wifi_smmu.h b/iokit/Kernel/arm/giulia_wifi_smmu.h
+diff --git a/iokit/Kernel/arm/houji_wifi_smmu.h b/iokit/Kernel/arm/houji_wifi_smmu.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_smmu.h
++++ b/iokit/Kernel/arm/houji_wifi_smmu.h
 @@ -0,0 +1,175 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * SM8650 stage-1 DMA isolation for PCIe0 SID 0x1401. The only mappings are
@@ -5430,8 +5502,8 @@ new file mode 100644
 + * and never DMA-mapped. No global SMMU configuration or other stream changes.
 + * Register/PTE definitions follow Linux v6.12 arm-smmu.h/io-pgtable-arm.c.
 + */
-+#ifndef GIULIA_WIFI_SMMU_H
-+#define GIULIA_WIFI_SMMU_H
++#ifndef HOUJI_WIFI_SMMU_H
++#define HOUJI_WIFI_SMMU_H
 +enum gws_error {GWS_OK,GWS_ARGUMENT,GWS_NOT_QUIESCENT,GWS_GEOMETRY,GWS_SHARED_STREAM,
 +    GWS_NO_CONTEXT,GWS_NO_STREAM,GWS_BUSY,GWS_WRITE_FAILED,GWS_TLB_TIMEOUT,GWS_RESTORE_FAILED};
 +struct gws_io {
@@ -5599,10 +5671,10 @@ new file mode 100644
 +    return GWS_OK;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_station.h b/iokit/Kernel/arm/giulia_wifi_station.h
+diff --git a/iokit/Kernel/arm/houji_wifi_station.h b/iokit/Kernel/arm/houji_wifi_station.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_station.h
++++ b/iokit/Kernel/arm/houji_wifi_station.h
 @@ -0,0 +1,508 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 station control: Linux v6.12 ath12k wmi.h/wmi.c/mac.c/hw.c.
@@ -5612,10 +5684,10 @@ new file mode 100644
 + * All calls are serialized by the platform worker. Event callbacks record
 + * progress only; gwt_tick sends commands outside the RX dispatch stack.
 + */
-+#ifndef GIULIA_WIFI_STATION_H
-+#define GIULIA_WIFI_STATION_H
-+#include "giulia_wifi_wmi.h"
-+#include "giulia_sha256.h"
++#ifndef HOUJI_WIFI_STATION_H
++#define HOUJI_WIFI_STATION_H
++#include "houji_wifi_wmi.h"
++#include "houji_sha256.h"
 +enum { GWT_OPEN,GWT_WPA2_CCMP,GWT_WPA3_SAE };
 +#define GWT_MGMT_MAX 1024u
 +#define GWT_ASSOC_MAX 192u
@@ -6112,21 +6184,21 @@ new file mode 100644
 +    gwt_zero(s,sizeof(*s));s->wmi=wmi;s->io=io;s->ops=ops;s->security_ops=security_ops;s->cookie=cookie;gwt_phase(s,GWT_IDLE);
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/giulia_wifi_wmi.h b/iokit/Kernel/arm/giulia_wifi_wmi.h
+diff --git a/iokit/Kernel/arm/houji_wifi_wmi.h b/iokit/Kernel/arm/houji_wifi_wmi.h
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/giulia_wifi_wmi.h
-@@ -0,0 +1,519 @@
++++ b/iokit/Kernel/arm/houji_wifi_wmi.h
+@@ -0,0 +1,520 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * HTC and WMI TLV transport for WCN7850. Wire definitions and
 + * resource defaults: Linux v6.12 ath12k/{htc.h,htc.c,wmi.h,wmi.c,hw.h}.
 + * Results originate only in received beacon/probe-response management frames.
 + * Station control and data services attach through optional event/HTC hooks.
 + */
-+#ifndef GIULIA_WIFI_WMI_H
-+#define GIULIA_WIFI_WMI_H
-+#include "giulia_wifi_qmi.h"
-+#include "giulia_wifi_regulatory.h"
++#ifndef HOUJI_WIFI_WMI_H
++#define HOUJI_WIFI_WMI_H
++#include "houji_wifi_qmi.h"
++#include "houji_wifi_regulatory.h"
 +#define GWW_BSS_MAX 64u
 +#define GWW_IE_MAX 1024u
 +static const uint16_t gww_scan_frequencies[]={2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,2467,2472,
@@ -6390,7 +6462,7 @@ new file mode 100644
 +            if(s->htc_ready)return gww_fail(s,GWW_STATE);
 +            s->credit_total=gwq_u16(p+2);s->credit_size=gwq_u16(p+4);
 +            if(!s->credit_total || !s->credit_size || !p[6])return gww_fail(s,GWW_CREDITS);
-+            IOLog("GIULIA WMI: ready credit_total=%u credit_size=%u endpoints=%u\n",
++            IOLog("HOUJI WMI: ready credit_total=%u credit_size=%u endpoints=%u\n",
 +                s->credit_total,s->credit_size,p[6]);
 +            s->credits=s->credit_total;s->htc_ready=1;
 +        } else if(msg==3) {
@@ -6571,6 +6643,7 @@ new file mode 100644
 +    unsigned channels=0;
 +    for(unsigned i=0;i<q.frequency_count;i++)
 +        if(!q.active || gwreg_channel(&s->regulatory,q.frequencies[i],&power,&gain))q.frequencies[channels++]=q.frequencies[i];
++    if(!channels && q.active){q.active=0;channels=q.frequency_count;}
 +    if(!channels)return GWW_STATE;q.frequency_count=channels;
 +    /* Firmware constructs real probe requests. A wildcard BSSID must be all
 +     * ones; zero would put an invalid receiver/address on the wire. */
@@ -6636,28 +6709,28 @@ new file mode 100644
 +    (void)gww_fail(s,GWW_TIMEOUT);gww_complete(s,io,GWW_TIMEOUT);
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/GiuliaPlatformQmp.cpp b/iokit/Kernel/arm/GiuliaPlatformQmp.cpp
+diff --git a/iokit/Kernel/arm/HoujiPlatformQmp.cpp b/iokit/Kernel/arm/HoujiPlatformQmp.cpp
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/GiuliaPlatformQmp.cpp
++++ b/iokit/Kernel/arm/HoujiPlatformQmp.cpp
 @@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Firmware handoff policy shared by every AOP mailbox client.
 + * No dependency on the GPU service or its lifecycle.
 + */
 +#include <pexpert/arm64/board_config.h>
-+#include "giulia_wifi_firmware_pin.h"
++#include "houji_wifi_firmware_pin.h"
 +#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(GW_FIRMWARE_PACK_HOUJI)
 +#include <IOKit/IODeviceTreeSupport.h>
 +#include <libkern/c++/OSData.h>
-+#include "giulia_platform_power.h"
-+#include "giulia_platform_resources.h"
++#include "houji_platform_power.h"
++#include "houji_platform_resources.h"
 +
-+extern "C" int giulia_platform_qmp_available(void)
++extern "C" int houji_platform_qmp_available(void)
 +{
 +    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
 +    if(!chosen)return 0;
-+    OSObject *property=chosen->getProperty("giulia-gpu-power");
++    OSObject *property=chosen->getProperty("houji-gpu-power");
 +    OSData *data=OSDynamicCast(OSData,property);
 +    int available=!property || (data && data->getBytesNoCopy() &&
 +        data->getLength()==sizeof(struct gpp_report) &&
@@ -6665,10 +6738,10 @@ new file mode 100644
 +    chosen->release();return available;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/GiuliaPlatformResources.cpp b/iokit/Kernel/arm/GiuliaPlatformResources.cpp
+diff --git a/iokit/Kernel/arm/HoujiPlatformResources.cpp b/iokit/Kernel/arm/HoujiPlatformResources.cpp
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/GiuliaPlatformResources.cpp
++++ b/iokit/Kernel/arm/HoujiPlatformResources.cpp
 @@ -0,0 +1,155 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * The single kernel resource ledger. initialize() is process-context only.
@@ -6676,7 +6749,7 @@ new file mode 100644
 + * lock around bounded ledger work. No hardware/provider call holds the lock.
 + */
 +#include <pexpert/arm64/board_config.h>
-+#include "giulia_wifi_firmware_pin.h"
++#include "houji_wifi_firmware_pin.h"
 +#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(GW_FIRMWARE_PACK_HOUJI)
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
@@ -6686,7 +6759,7 @@ new file mode 100644
 +#ifndef UINT64_MAX
 +#define UINT64_MAX (~(uint64_t)0)
 +#endif
-+#include "giulia_platform_resources.h"
++#include "houji_platform_resources.h"
 +
 +static struct gpr_broker platformResources;
 +static IOSimpleLock *platformResourcesLock;
@@ -6709,8 +6782,8 @@ new file mode 100644
 +    return GPR_OK;
 +}
 +
-+extern "C" const char *giulia_platform_resources_identity(void)
-+{ return "GIULIA PLATFORM: resource broker ABI=1;"; }
++extern "C" const char *houji_platform_resources_identity(void)
++{ return "HOUJI PLATFORM: resource broker ABI=1;"; }
 +
 +#define GPR_LOCKED(expression,failure) \
 +    IOSimpleLock *lock=platformLock(); \
@@ -6825,21 +6898,22 @@ new file mode 100644
 +    IOSimpleLockUnlockEnableInterrupt(lock,irqState);return result;
 +}
 +#endif
-diff --git a/iokit/Kernel/arm/GiuliaWiFi.cpp b/iokit/Kernel/arm/GiuliaWiFi.cpp
+diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
 --- /dev/null
-+++ b/iokit/Kernel/arm/GiuliaWiFi.cpp
-@@ -0,0 +1,1040 @@
++++ b/iokit/Kernel/arm/HoujiWiFi.cpp
+@@ -0,0 +1,1147 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
-+ * Ace 5 WCN7850 station transport and iOS16 IO80211 compatibility service.
++ * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
 + * The worker serializes all device access. User clients queue requests and
 + * read snapshots; they cannot name MMIO/DMA addresses or upload firmware.
 + */
 +#include <pexpert/arm64/board_config.h>
-+#include "giulia_wifi_firmware_pin.h"
++#include "houji_wifi_firmware_pin.h"
 +#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(GW_FIRMWARE_PACK_HOUJI)
 +#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/IOUserClient.h>
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOKitKeys.h>
@@ -6855,6 +6929,7 @@ new file mode 100644
 +extern "C" {
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <libkern/copyio.h>
 +#include <sys/kern_event.h>
 +#include <sys/sockio.h>
 +#include <sys/kpi_mbuf.h>
@@ -6868,32 +6943,32 @@ new file mode 100644
 +#include <sys/random.h>
 +extern unsigned long gPhysBase,gPhysSize,gVirtBase;
 +}
-+#include "giulia_wifi_pci.h"
-+#include "giulia_wifi_link.h"
-+#include "giulia_wifi_smmu.h"
-+#include "giulia_wifi_mhi.h"
-+#include "giulia_wifi_ce.h"
-+#include "giulia_wifi_apple.h"
-+#include "giulia_wifi_firmware.h"
-+#include "giulia_platform_qmp.h"
-+#include "giulia_wifi_pmu.h"
-+#include "giulia_wifi_mapping.h"
-+#include "giulia_wifi_network.h"
++#include "houji_wifi_pci.h"
++#include "houji_wifi_link.h"
++#include "houji_wifi_smmu.h"
++#include "houji_wifi_mhi.h"
++#include "houji_wifi_ce.h"
++#include "houji_wifi_apple.h"
++#include "houji_wifi_firmware.h"
++#include "houji_platform_qmp.h"
++#include "houji_wifi_pmu.h"
++#include "houji_wifi_mapping.h"
++#include "houji_wifi_network.h"
 +#if defined(GW_FIRMWARE_PACK_HOUJI) && !defined(HOUJI_DP_RINGS)
 +#define HOUJI_DP_RINGS 1
 +#endif
-+#include "giulia_wifi_dp.h"
-+#include "giulia_wifi_station.h"
-+#include "giulia_wifi_rsn.h"
-+#include "giulia_wifi_rsn_crypto.h"
-+#include "giulia_wifi_security.h"
-+#include "giulia_wifi_pmf_crypto.h"
++#include "houji_wifi_dp.h"
++#include "houji_wifi_station.h"
++#include "houji_wifi_rsn.h"
++#include "houji_wifi_rsn_crypto.h"
++#include "houji_wifi_security.h"
++#include "houji_wifi_pmf_crypto.h"
 +
-+#ifndef GIULIA_PLATFORM_BROKER_ENABLED
-+#define GIULIA_PLATFORM_BROKER_ENABLED 1
++#ifndef HOUJI_PLATFORM_BROKER_ENABLED
++#define HOUJI_PLATFORM_BROKER_ENABLED 1
 +#endif
-+#if GIULIA_PLATFORM_BROKER_ENABLED
-+#include "giulia_platform_resources.h"
++#if HOUJI_PLATFORM_BROKER_ENABLED
++#include "houji_platform_resources.h"
 +#endif
 +
 +#define GW_ARENA_BYTES GWMAP_ARENA_BYTES
@@ -6902,7 +6977,7 @@ new file mode 100644
 +#define GW_ALLOC_START GWMAP_ALLOC_START
 +class IO80211Controller;
 +class IO80211Interface;
-+struct giulia_wifi_runtime {
++struct houji_wifi_runtime {
 +    IO80211Controller *owner;IOLock *lock;
 +    vm_offset_t root,config,parf,smmu,bar;
 +    vm_offset_t link_maps[GWL_REGIONS];
@@ -6922,7 +6997,8 @@ new file mode 100644
 +    struct gwn_join join,profile;struct gwt_request join_request;
 +    struct gww_scan_request scan_request;
 +    unsigned profile_valid,profile_connected,retry_count,scan_kind,scan_wait,reclaim_pending,join_automatic;
-+    unsigned scan_notice_pending,scan_notice_status;uint32_t scan_notice_id;
++    unsigned scan_notice_pending,scan_notice_status,power_notice_pending;uint32_t scan_notice_id;
++    struct gwi_cursor ioctl_cursor;
 +    uint32_t join_scan_id;uint64_t retry_at,next_roam_scan,join_deadline;
 +    struct gwn_queue tx_queue,rx_queue,eapol_queue;
 +    unsigned network_available,join_pending,disconnect_pending,rsn_started,link_pending,assoc_notice;
@@ -6943,31 +7019,53 @@ new file mode 100644
 +static struct {
 +    vm_offset_t ram,ipcc;
 +    const void *lease;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    const void *platform_lease;
 +    struct gpr_token platform_token;
 +#endif
-+    giulia_wifi_runtime *owner;
++    houji_wifi_runtime *owner;
 +    struct qpt_state state;
 +} gw_qmp;
 +static unsigned gw_terminal_go,gw_terminal_waiting;
-+extern "C" int giulia_wifi_terminal(const char *command) {
++extern "C" int houji_wifi_terminal(const char *command) {
 +    if(strcmp(command,"wifi.start") && strcmp(command,"wifi.status"))return 0;
-+    int enabled=0;PE_parse_boot_argn("giulia_debug",&enabled,sizeof(enabled));
-+    if(enabled!=1){IOLog("GIULIA WIFI: terminal control requires giulia_debug=1\n");return 1;}
++    int enabled=0;PE_parse_boot_argn("houji_debug",&enabled,sizeof(enabled));
++    if(enabled!=1){IOLog("HOUJI WIFI: terminal control requires houji_debug=1\n");return 1;}
 +    if(!strcmp(command,"wifi.start"))__atomic_store_n(&gw_terminal_go,1u,__ATOMIC_RELEASE);
-+    IOLog("GIULIA WIFI: terminal command=%s start_requested=%u waiting=%u\n",command,
++    IOLog("HOUJI WIFI: terminal command=%s start_requested=%u waiting=%u\n",command,
 +        __atomic_load_n(&gw_terminal_go,__ATOMIC_ACQUIRE),__atomic_load_n(&gw_terminal_waiting,__ATOMIC_ACQUIRE));
 +    return 1;
 +}
 +class IONetworkController : public IOService { OSDeclareDefaultStructors(IONetworkController); };
 +OSDefineMetaClassAndStructors(IONetworkController,IOService);
-+class IO80211Interface : public IOService { OSDeclareDefaultStructors(IO80211Interface); };
-+OSDefineMetaClassAndStructors(IO80211Interface,IOService);
++class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
++OSDefineMetaClassAndStructors(IONetworkInterface,IOService);
++class IO80211Interface : public IONetworkInterface { OSDeclareDefaultStructors(IO80211Interface); };
++OSDefineMetaClassAndStructors(IO80211Interface,IONetworkInterface);
++class IONetworkStackUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IONetworkStackUserClient);
++public:
++    bool initWithTask(task_t t,void *security,UInt32 type) APPLE_KEXT_OVERRIDE {
++        if(!IOUserClient::initWithTask(t,security,type))return false;
++        IOLog("HOUJI WIFI: IONetworkStack opened type=%u\n",(unsigned)type);
++        return true;
++    }
++    IOReturn setProperties(OSObject *) APPLE_KEXT_OVERRIDE {
++        static unsigned logged;
++        if(++logged<=16)IOLog("HOUJI WIFI: IONetworkStackUserClient setProperties #%u\n",logged);
++        return kIOReturnSuccess;
++    }
++    IOReturn clientClose(void) APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
++};
++OSDefineMetaClassAndStructors(IONetworkStackUserClient,IOUserClient);
++class IONetworkStack : public IOService {
++    OSDeclareDefaultStructors(IONetworkStack);
++};
++OSDefineMetaClassAndStructors(IONetworkStack,IOService);
 +class IO80211Controller : public IONetworkController {
 +    OSDeclareDefaultStructors(IO80211Controller);
 +public:
-+    struct giulia_wifi_runtime *r;
++    struct houji_wifi_runtime *r;
 +    bool start(IOService *) APPLE_KEXT_OVERRIDE;
 +    void stop(IOService *) APPLE_KEXT_OVERRIDE;
 +    void free(void) APPLE_KEXT_OVERRIDE;
@@ -6975,23 +7073,23 @@ new file mode 100644
 +    bool publishInterface();
 +};
 +OSDefineMetaClassAndStructors(IO80211Controller,IONetworkController);
-+static vm_offset_t gw_map_region(giulia_wifi_runtime *r,unsigned id) {
++static vm_offset_t gw_map_region(houji_wifi_runtime *r,unsigned id) {
 +    uint64_t physical=0;size_t bytes=0;
 +    if(!r || !gwmap_resource(id,r->pci.bar_base,r->pci.bar_bytes,&physical,&bytes))return 0;
 +    if(r->mmio_maps[id]) {
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +        if(id==GWMAP_IPCC && !gpr_global_legacy_ipcc_owns(1u,r))return 0;
 +#endif
 +        return r->mmio_maps[id]->getVirtualAddress();
 +    }
 +    /* The lease covers the complete mapping lifetime, including the interval
 +     * before QMP open and after its successful close. */
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(id==GWMAP_IPCC && !gpr_global_legacy_ipcc_claim(1u,r))return 0;
 +#endif
 +    IOMemoryDescriptor *memory=IOMemoryDescriptor::withPhysicalAddress(physical,bytes,kIODirectionInOut);
 +    if(!memory) {
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +        if(id==GWMAP_IPCC)(void)gpr_global_legacy_ipcc_release(1u,r);
 +#endif
 +        return 0;
@@ -7000,28 +7098,28 @@ new file mode 100644
 +    uintptr_t address=mapping?(uintptr_t)mapping->getVirtualAddress():0;
 +    if(!mapping || mapping->getLength()<bytes || !address || bytes>UINTPTR_MAX-address) {
 +        OSSafeReleaseNULL(mapping);memory->release();
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +        if(id==GWMAP_IPCC)(void)gpr_global_legacy_ipcc_release(1u,r);
 +#endif
 +        return 0;
 +    }
 +    r->mmio_memory[id]=memory;r->mmio_maps[id]=mapping;return (vm_offset_t)address;
 +}
-+static void gw_unmap_regions(giulia_wifi_runtime *r) {
++static void gw_unmap_regions(houji_wifi_runtime *r) {
 +    if(r->quarantine || r->mhi.quarantined || r->translation.quarantined)return;
 +    for(unsigned i=GWMAP_REGIONS;i>0;i--) {
 +        unsigned id=i-1;
 +        /* A pending/uncertain mailbox still refers to these exact mappings. */
 +        if(r->qmp_retained && (id==GWMAP_QMP || id==GWMAP_IPCC))continue;
 +        OSSafeReleaseNULL(r->mmio_maps[id]);OSSafeReleaseNULL(r->mmio_memory[id]);
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +        if(id==GWMAP_IPCC)(void)gpr_global_legacy_ipcc_release(1u,r);
 +#endif
 +    }
 +    r->root=r->config=r->parf=r->smmu=r->bar=0;
 +    for(unsigned i=0;i<GWL_REGIONS;i++)r->link_maps[i]=0;
 +}
-+static vm_offset_t gw_register(giulia_wifi_runtime *r,unsigned id,size_t offset) {
++static vm_offset_t gw_register(houji_wifi_runtime *r,unsigned id,size_t offset) {
 +    uint64_t physical=0;size_t bytes=0;uintptr_t address=0;
 +    if(!r || !gwmap_resource(id,r->pci.bar_base,r->pci.bar_bytes,&physical,&bytes) ||
 +       !r->mmio_maps[id] || !gwmap_access((uintptr_t)r->mmio_maps[id]->getVirtualAddress(),bytes,offset,4,&address)) {
@@ -7035,129 +7133,129 @@ new file mode 100644
 +static void gw32(vm_offset_t base,unsigned offset,uint32_t n) {
 +    *(volatile uint32_t *)(base+offset)=n;__asm__ volatile("dsb oshst" ::: "memory");
 +}
-+static uint32_t gw_read_region(giulia_wifi_runtime *r,unsigned id,size_t offset) {
++static uint32_t gw_read_region(houji_wifi_runtime *r,unsigned id,size_t offset) {
 +    vm_offset_t address=gw_register(r,id,offset);return address?gr32(address,0):0xffffffffu;
 +}
-+static void gw_write_region(giulia_wifi_runtime *r,unsigned id,size_t offset,uint32_t value) {
++static void gw_write_region(houji_wifi_runtime *r,unsigned id,size_t offset,uint32_t value) {
 +    vm_offset_t address=gw_register(r,id,offset);if(address)gw32(address,0,value);
 +}
 +static void gw_delay(void *,unsigned us) {if(us>=1000)IOSleep((us+999)/1000);else if(us)IODelay(us);}
 +static uint64_t gw_now(void *) {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
 +static uint32_t gl_read(void *v,unsigned region,unsigned offset) {
-+    return gw_read_region((giulia_wifi_runtime *)v,region,offset);
++    return gw_read_region((houji_wifi_runtime *)v,region,offset);
 +}
 +static void gl_write(void *v,unsigned region,unsigned offset,uint32_t value) {
-+    gw_write_region((giulia_wifi_runtime *)v,region,offset,value);
++    gw_write_region((houji_wifi_runtime *)v,region,offset,value);
 +}
 +static void gl_log(void *v,const char *name,uint64_t address,uint32_t value,uint32_t mask,uint32_t expected) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    const char *result=!mask?"sample":value==0xffffffffu?"invalid":(value&mask)==expected?"pass":"FAIL";
-+    IOLog("GIULIA XNU PCIE: +%llu ms step=%u %s %s addr=0x%llx value=0x%x mask=0x%x expected=0x%x\n",
++    IOLog("HOUJI XNU PCIE: +%llu ms step=%u %s %s addr=0x%llx value=0x%x mask=0x%x expected=0x%x\n",
 +        (unsigned long long)(gw_now(NULL)-r->link_started),r->link_state.stage,name,result,
 +        (unsigned long long)address,value,mask,expected);
 +}
-+static int gw_xnu_link(giulia_wifi_runtime *r) {
-+    IOLog("GIULIA WIFI: XNU PCIe link worker starting after ExitBootServices; handoff=prepared\n");
++static int gw_xnu_link(houji_wifi_runtime *r) {
++    IOLog("HOUJI WIFI: XNU PCIe link worker starting after ExitBootServices; handoff=prepared\n");
 +    r->link_started=gw_now(NULL);
 +    for(unsigned i=0;i<GWL_REGIONS;i++) {
 +        r->link_maps[i]=gw_map_region(r,i);
-+        if(!r->link_maps[i]){IOLog("GIULIA XNU PCIE: mapping failed region=%u pa=0x%llx\n",i,(unsigned long long)gwl_bases[i]);return GWL_ARGUMENT;}
++        if(!r->link_maps[i]){IOLog("HOUJI XNU PCIE: mapping failed region=%u pa=0x%llx\n",i,(unsigned long long)gwl_bases[i]);return GWL_ARGUMENT;}
 +    }
 +    r->root=r->link_maps[GWL_ROOT];r->config=r->link_maps[GWL_CFG];r->parf=r->link_maps[GWL_PARF];
 +    struct gwl_io io={r,gl_read,gl_write,gw_delay,gl_log};
 +    int error=gwl_train(&io,&r->link_state);
-+    IOLog("GIULIA XNU PCIE: result=%d stage=%u polls=%u elapsed_ms=%llu elbi=0x%x link=0x%x endpoint=0x%x resources=retained error_name=%s\n",
++    IOLog("HOUJI XNU PCIE: result=%d stage=%u polls=%u elapsed_ms=%llu elbi=0x%x link=0x%x endpoint=0x%x resources=retained error_name=%s\n",
 +        error,r->link_state.stage,r->link_state.polls,(unsigned long long)(gw_now(NULL)-r->link_started),
 +        r->link_state.elbi,r->link_state.link,r->link_state.device,gwl_error_name((unsigned)error));
 +    return error;
 +}
 +static uint32_t gp_read(void *v,unsigned space,unsigned offset) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    unsigned id=space==GWP_ENDPOINT?GWMAP_CFG:space==GWP_ROOT||space==GWP_ATU?GWMAP_ROOT:GWMAP_PARF;
 +    if(space>GWP_PARF){r->mapping_error=1;return 0xffffffffu;}
 +    uint32_t value=gw_read_region(r,id,(size_t)offset+(space==GWP_ATU?0x1000u:0u));
 +    if((r->stage==2 || r->stage==3) && r->pci_trace++<256)
-+        IOLog("GIULIA PCI: read space=%u offset=0x%x value=0x%x operation=%s\n",space,offset,value,r->operation);
++        IOLog("HOUJI PCI: read space=%u offset=0x%x value=0x%x operation=%s\n",space,offset,value,r->operation);
 +    return value;
 +}
 +static void gp_write(void *v,unsigned space,unsigned offset,uint32_t n) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    unsigned id=space==GWP_ENDPOINT?GWMAP_CFG:space==GWP_ROOT||space==GWP_ATU?GWMAP_ROOT:GWMAP_PARF;
 +    if(space>GWP_PARF){r->mapping_error=1;return;}
 +    gw_write_region(r,id,(size_t)offset+(space==GWP_ATU?0x1000u:0u),n);
 +    if((r->stage==2 || r->stage==3) && r->pci_trace++<256)
-+        IOLog("GIULIA PCI: write space=%u offset=0x%x value=0x%x operation=%s\n",space,offset,n,r->operation);
++        IOLog("HOUJI PCI: write space=%u offset=0x%x value=0x%x operation=%s\n",space,offset,n,r->operation);
 +}
 +static uint32_t gs_read(void *v,unsigned offset){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;uint32_t value=gw_read_region(r,GWMAP_SMMU,offset);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;uint32_t value=gw_read_region(r,GWMAP_SMMU,offset);
 +    if(!r->smmu_seen || offset!=r->smmu_last_offset || value!=r->smmu_last_value)
-+        IOLog("GIULIA SMMU: read pa=0x%x value=0x%x operation=%s error=%u cb=%u\n",
++        IOLog("HOUJI SMMU: read pa=0x%x value=0x%x operation=%s error=%u cb=%u\n",
 +            0x15000000+offset,value,r->operation,r->translation.error,r->translation.cb);
 +    r->smmu_seen=1;r->smmu_last_offset=offset;r->smmu_last_value=value;return value;
 +}
 +static void gs_write(void *v,unsigned offset,uint32_t n){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-+    IOLog("GIULIA SMMU: write-request pa=0x%x value=0x%x operation=%s error=%u cb=%u failed_reg=0x%x actual=0x%x expected=0x%x\n",
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++    IOLog("HOUJI SMMU: write-request pa=0x%x value=0x%x operation=%s error=%u cb=%u failed_reg=0x%x actual=0x%x expected=0x%x\n",
 +        0x15000000+offset,n,r->operation,r->translation.error,r->translation.cb,
 +        r->translation.check_offset,r->translation.check_value,r->translation.check_expected);
 +    if(r->debug_wait)IOSleep(10); /* Let the attached USB worker drain the pre-store record. */
 +    gw_write_region(r,GWMAP_SMMU,offset,n);
 +}
-+static int gs_idle(void *v){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;uint32_t n=gw_read_region(r,GWMAP_CFG,4);return n!=0xffffffffu&&!(n&4);}
-+static int gs_owned(void *v,uint64_t pa,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static int gs_idle(void *v){houji_wifi_runtime *r=(houji_wifi_runtime *)v;uint32_t n=gw_read_region(r,GWMAP_CFG,4);return n!=0xffffffffu&&!(n&4);}
++static int gs_owned(void *v,uint64_t pa,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    return (pa==r->arena_pa&&n==GW_ARENA_BYTES)||(pa==r->table_pa&&n==0x4000);}
 +/* CPU mappings for the arena/tables inhibit caching. The SMMU page walker
 + * reads the same physical allocation. Barriers also constrain compiler loads. */
 +static void gs_clean(void *,void *,size_t){__asm__ volatile("dsb sy" ::: "memory");}
-+static int gm_ready(void *v,uint64_t pa,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static int gm_ready(void *v,uint64_t pa,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    size_t offset=0;return !r->mapping_error && gwmap_dma_from_iova(&r->dma,pa,n,&offset) &&
 +        r->sid.changed && r->msi.changed && gws_live(&r->sio,&r->translation);}
-+static void gw_dma_snapshot(giulia_wifi_runtime *r,const char *checkpoint) {
++static void gw_dma_snapshot(houji_wifi_runtime *r,const char *checkpoint) {
 +    if(!r->translation.active)return;
 +    unsigned cb=gws_cb(r->translation.cb);
-+    IOLog("GIULIA DMA: checkpoint=%s cb=%u fsr=0x%x far_hi=0x%x far_lo=0x%x fsynr0=0x%x fsynr1=0x%x cb_sid=0x%x\n",
++    IOLog("HOUJI DMA: checkpoint=%s cb=%u fsr=0x%x far_hi=0x%x far_lo=0x%x fsynr0=0x%x fsynr1=0x%x cb_sid=0x%x\n",
 +        checkpoint,r->translation.cb,gw_read_region(r,GWMAP_SMMU,cb+0x58),gw_read_region(r,GWMAP_SMMU,cb+0x64),
 +        gw_read_region(r,GWMAP_SMMU,cb+0x60),gw_read_region(r,GWMAP_SMMU,cb+0x68),gw_read_region(r,GWMAP_SMMU,cb+0x6c),
 +        gw_read_region(r,GWMAP_SMMU,0x1400+4*r->translation.cb));
-+    IOLog("GIULIA DMA: checkpoint=%s root_command=0x%x aer_uncorrectable=0x%x aer_correctable=0x%x tlp=0x%x,0x%x,0x%x,0x%x\n",
++    IOLog("HOUJI DMA: checkpoint=%s root_command=0x%x aer_uncorrectable=0x%x aer_correctable=0x%x tlp=0x%x,0x%x,0x%x,0x%x\n",
 +        checkpoint,gw_read_region(r,GWMAP_ROOT,4),gw_read_region(r,GWMAP_ROOT,0x104),gw_read_region(r,GWMAP_ROOT,0x110),
 +        gw_read_region(r,GWMAP_ROOT,0x11c),gw_read_region(r,GWMAP_ROOT,0x120),gw_read_region(r,GWMAP_ROOT,0x124),gw_read_region(r,GWMAP_ROOT,0x128));
 +}
-+static int gm_master(void *v,int on){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static int gm_master(void *v,int on){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    int ready=!on||gm_ready(v,GW_IOVA,GW_ARENA_BYTES);
-+    IOLog("GIULIA MHI: bus-master request=%d dma_ready=%d iova=0x%llx arena_pa=0x%llx\n",on,ready,
++    IOLog("HOUJI MHI: bus-master request=%d dma_ready=%d iova=0x%llx arena_pa=0x%llx\n",on,ready,
 +        (unsigned long long)GW_IOVA,(unsigned long long)r->arena_pa);
 +    if(on)gw_dma_snapshot(r,"before-master");
 +    int ok=gwp_master(&r->pio,&r->pci,on,ready);
-+    IOLog("GIULIA MHI: bus-master request=%d result=%d command=0x%x root_command=0x%x\n",
++    IOLog("HOUJI MHI: bus-master request=%d result=%d command=0x%x root_command=0x%x\n",
 +        on,ok,gw_read_region(r,GWMAP_CFG,4),gw_read_region(r,GWMAP_ROOT,4));return ok;}
 +static uint32_t gm_read(void *v,uint32_t o){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(o>GWMAP_BAR_DIRECT_BYTES-4){r->mapping_error=1;return 0xffffffffu;}
 +    uint32_t value=gw_read_region(r,GWMAP_BAR,o);
 +    if(r->stage==4 && (!r->mhi_seen || o!=r->mhi_last_offset || value!=r->mhi_last_value))
-+        IOLog("GIULIA MHI: read offset=0x%x value=0x%x stage=%u operation=%s\n",o,value,r->mhi.stage,r->operation);
++        IOLog("HOUJI MHI: read offset=0x%x value=0x%x stage=%u operation=%s\n",o,value,r->mhi.stage,r->operation);
 +    r->mhi_seen=1;r->mhi_last_offset=o;r->mhi_last_value=value;return value;
 +}
 +static void gm_write(void *v,uint32_t o,uint32_t n){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(o>GWMAP_BAR_DIRECT_BYTES-4){r->mapping_error=1;return;}
-+    if(r->stage==4)IOLog("GIULIA MHI: write-request offset=0x%x value=0x%x stage=%u operation=%s\n",o,n,r->mhi.stage,r->operation);
++    if(r->stage==4)IOLog("HOUJI MHI: write-request offset=0x%x value=0x%x stage=%u operation=%s\n",o,n,r->mhi.stage,r->operation);
 +    if(r->stage==4 && r->debug_wait)IOSleep(10);
 +    gw_write_region(r,GWMAP_BAR,o,n);
 +}
 +static void gm_sync(void *v,size_t offset,size_t bytes,int to_device){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    size_t absolute=0;
 +    if(!gwmap_dma_slice_offset(GWMAP_DMA_MHI,offset,bytes,&absolute) ||
 +       !gwmap_dma_at(&r->dma,absolute,bytes,NULL,NULL,NULL)){r->mapping_error=1;return;}
 +    __asm__ volatile("dsb sy" ::: "memory");
 +    if(r->stage==4 && bytes>=GWM_FIRMWARE)
-+        IOLog("GIULIA MHI: DMA byte-access preparation complete offset=0x%lx bytes=0x%lx to_device=%d\n",
++        IOLog("HOUJI MHI: DMA byte-access preparation complete offset=0x%lx bytes=0x%lx to_device=%d\n",
 +            (unsigned long)offset,(unsigned long)bytes,to_device);
 +}
 +static void gc_sync(void *v,size_t offset,size_t bytes,int to_device) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;size_t absolute=0;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;size_t absolute=0;
 +    if(!gwmap_dma_slice_offset(GWMAP_DMA_CE,offset,bytes,&absolute) ||
 +       !gwmap_dma_at(&r->dma,absolute,bytes,NULL,NULL,NULL)){r->mapping_error=1;return;}
 +    uintptr_t first=((uintptr_t)r->memory+GW_CE_OFFSET+offset)&~(uintptr_t)63;
@@ -7168,10 +7266,10 @@ new file mode 100644
 +    }
 +    __asm__ volatile("dsb sy" ::: "memory");
 +}
-+static int gm_verify(void *v,const void *data,size_t n,unsigned major){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;struct gwf_asset a;
++static int gm_verify(void *v,const void *data,size_t n,unsigned major){houji_wifi_runtime *r=(houji_wifi_runtime *)v;struct gwf_asset a;
 +    return gwf_main(&r->firmware,major,&a)&&a.bytes==n&&a.data==data;}
-+static void gm_receive(void *v,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;(void)gwq_receive(&r->qmi,&r->qio,p,n);}
-+static int gq_send(void *v,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static void gm_receive(void *v,const void *p,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;(void)gwq_receive(&r->qmi,&r->qio,p,n);}
++static int gq_send(void *v,const void *p,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->mapping_error || __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
 +    /* May run from the RX callback to acknowledge QRTR. Do not reenter MHI
 +     * polling before its current event has been retired. */
@@ -7181,50 +7279,50 @@ new file mode 100644
 +        if(bytes<=n-39 && (message==0x36 || message==0x3c)) {
 +            const uint8_t *field=gwq_field(wire+39,bytes,1,&z);
 +            if(message==0x36 && field && z && field[0]<=GWQ_SEGMENTS && z==1u+17u*field[0]) {
-+                IOLog("GIULIA QMI: memory-response count=%u\n",field[0]);
++                IOLog("HOUJI QMI: memory-response count=%u\n",field[0]);
 +                for(unsigned i=0;i<field[0];i++) {
 +                    const uint8_t *entry=field+1+17*i;
-+                    IOLog("GIULIA QMI: memory-response index=%u type=%u bytes=%u iova=0x%llx\n",
++                    IOLog("HOUJI QMI: memory-response index=%u type=%u bytes=%u iova=0x%llx\n",
 +                        i,gwq_u32(entry+12),gwq_u32(entry+8),(unsigned long long)gwq_u64(entry));
 +                }
 +            } else if(message==0x3c && field && z==8) {
 +                uint64_t address=gwq_u64(field);
 +                const uint8_t *length=gwq_field(wire+39,bytes,2,&z);
-+                if(length && z==4)IOLog("GIULIA QMI: M3-info iova=0x%llx bytes=%u\n",
++                if(length && z==4)IOLog("HOUJI QMI: M3-info iova=0x%llx bytes=%u\n",
 +                    (unsigned long long)address,gwq_u32(length));
 +            }
 +        }
 +    }
 +    return gwm_send(&r->mio,&r->mhi,p,n)!=GWM_OK;}
-+static int gq_pump(void *v,unsigned us){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static int gq_pump(void *v,unsigned us){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->mapping_error || __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
 +    int e=gwm_poll(&r->mio,&r->mhi,128);gw_delay(v,us);return e || r->qmi.error || r->mapping_error;}
-+static int gq_allocate(void *v,size_t n,uint64_t *pa,void **va){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static int gq_allocate(void *v,size_t n,uint64_t *pa,void **va){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    uintptr_t cpu=0;uint64_t physical=0,iova=0;
 +    if(!pa || !va || !gwmap_dma_allocate(&r->dma,n,0x4000,&cpu,&physical,&iova)) {
-+        IOLog("GIULIA QMI: allocation failed bytes=0x%lx offset=0x%lx arena=0x%x\n",
++        IOLog("HOUJI QMI: allocation failed bytes=0x%lx offset=0x%lx arena=0x%x\n",
 +            (unsigned long)n,(unsigned long)r->dma.allocated,(unsigned)GW_ARENA_BYTES);return 1;
 +    }
 +    *pa=iova;*va=(void *)cpu;return 0;}
 +static void gq_clean(void *v,const void *p,size_t bytes){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;size_t offset=0;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;size_t offset=0;
 +    if(!gwmap_dma_from_cpu(&r->dma,(uintptr_t)p,bytes,&offset) || offset<GW_ALLOC_START ||
 +       offset>r->dma.allocated || bytes>r->dma.allocated-offset){r->mapping_error=1;return;}
 +    __asm__ volatile("dsb sy" ::: "memory");}
 +static int gq_asset(void *v,unsigned kind,unsigned major,uint32_t chip,uint32_t board,const void **data,size_t *n){
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;struct gwf_asset a;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;struct gwf_asset a;
 +    int ok=kind==GWQ_REGDB?gwf_get(&r->firmware,"kiwi/regdb.bin",&a):kind==GWQ_BOARD?gwf_board(&r->firmware,chip,board,&a):gwf_phy(&r->firmware,major,&a);
 +    if(!ok)return 1;*data=a.data;*n=a.bytes;return 0;}
 +static uint32_t gqp_read(void *v,uint32_t offset) {
-+    return gw_read_region((giulia_wifi_runtime *)v,GWMAP_QMP,offset);
++    return gw_read_region((houji_wifi_runtime *)v,GWMAP_QMP,offset);
 +}
 +static void gqp_write(void *v,uint32_t offset,uint32_t value) {
-+    gw_write_region((giulia_wifi_runtime *)v,GWMAP_QMP,offset,value);
++    gw_write_region((houji_wifi_runtime *)v,GWMAP_QMP,offset,value);
 +}
 +static void gqp_barrier(void *){__asm__ volatile("dsb sy" ::: "memory");}
 +static void gqp_kick(void *v) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-+    IOLog("GIULIA QMP: doorbell pa=0x%x value=0 phase=%u pending=%u\n",
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++    IOLog("HOUJI QMP: doorbell pa=0x%x value=0 phase=%u pending=%u\n",
 +        QPT_DOORBELL_PA,gw_qmp.state.phase,gw_qmp.state.pending);
 +    if(r->debug_wait)IOSleep(10);
 +    gw_write_region(r,GWMAP_IPCC,0x0c,0); /* APSS IPCC_SEND_ID; never read RECV_ID. */
@@ -7232,12 +7330,12 @@ new file mode 100644
 +static uint64_t gqp_now(void *){return gw_now(NULL)*1000u;}
 +static int gqp_claim(void *v,const void *owner) {
 +    (void)v;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(!gpr_global_legacy_ipcc_owns(1u,v))return 0;
 +#endif
 +    const void *expected=NULL;
 +    if(!__atomic_compare_exchange_n(&gw_qmp.lease,&expected,owner,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return 0;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    const struct gpr_key key={GPR_QMP,0,0,0,UINT64_C(0x0c300000),UINT64_C(0x400)};
 +    if(gpr_global_claim(&key,v,1,0,0,&gw_qmp.platform_token)!=GPR_OK) {
 +        expected=owner;(void)__atomic_compare_exchange_n(&gw_qmp.lease,&expected,(const void *)NULL,
@@ -7250,10 +7348,10 @@ new file mode 100644
 +static int gqp_owns(void *v,const void *owner)
 +{
 +    (void)v;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(!gpr_global_legacy_ipcc_owns(1u,v))return 0;
 +#endif
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(__atomic_load_n(&gw_qmp.platform_lease,__ATOMIC_ACQUIRE)!=owner ||
 +       !gpr_global_owns(&gw_qmp.platform_token,v,1))return 0;
 +#endif
@@ -7261,29 +7359,29 @@ new file mode 100644
 +}
 +static void gqp_release(void *v,const void *owner) {
 +    (void)v;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(__atomic_load_n(&gw_qmp.platform_lease,__ATOMIC_ACQUIRE)!=owner)return;
 +    if(gpr_global_release(&gw_qmp.platform_token,v,1)!=GPR_OK) {
-+        ((giulia_wifi_runtime *)v)->quarantine=1;return;
++        ((houji_wifi_runtime *)v)->quarantine=1;return;
 +    }
 +    __atomic_store_n(&gw_qmp.platform_lease,(const void *)NULL,__ATOMIC_RELEASE);
 +#endif
 +    const void *expected=owner;
 +    (void)__atomic_compare_exchange_n(&gw_qmp.lease,&expected,(const void *)NULL,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 +}
-+static struct qpt_io gqp_io(giulia_wifi_runtime *r)
++static struct qpt_io gqp_io(houji_wifi_runtime *r)
 +{return (struct qpt_io){r,QPT_MSGRAM_BYTES,gqp_read,gqp_write,gqp_barrier,gqp_kick,gqp_now,gw_delay,gqp_claim,gqp_owns,gqp_release};}
-+static void gqp_drop_owner(giulia_wifi_runtime *r) {
++static void gqp_drop_owner(houji_wifi_runtime *r) {
 +    /* Clear aliases before publishing availability to the next provider. */
 +    gw_qmp.ram=gw_qmp.ipcc=0;
-+    giulia_wifi_runtime *expected=r;
-+    (void)__atomic_compare_exchange_n(&gw_qmp.owner,&expected,(giulia_wifi_runtime *)NULL,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    houji_wifi_runtime *expected=r;
++    (void)__atomic_compare_exchange_n(&gw_qmp.owner,&expected,(houji_wifi_runtime *)NULL,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
 +}
 +static int gq_power(void *v,const struct gwq_pmu_param *params,unsigned count) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
-+    if(!giulia_platform_qmp_available()) {
-+        IOLog("GIULIA QMP: GPU firmware handoff retains uncertain channel; refusing WLAN QMP reuse\n");
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++#if HOUJI_PLATFORM_BROKER_ENABLED
++    if(!houji_platform_qmp_available()) {
++        IOLog("HOUJI QMP: GPU firmware handoff retains uncertain channel; refusing WLAN QMP reuse\n");
 +        return QPT_OWNER_LOST;
 +    }
 +#endif
@@ -7296,36 +7394,36 @@ new file mode 100644
 +        entries[i].sleep_valid=params[i].sleep_valid;entries[i].sleep_mv=params[i].sleep_mv;
 +    }
 +    int error=qpp_make(entries,count,&plan);
-+    IOLog("GIULIA QMP: PMU plan result=%d count=%u commands=%u bad_entry=%u bad_rail=%u\n",
++    IOLog("HOUJI QMP: PMU plan result=%d count=%u commands=%u bad_entry=%u bad_rail=%u\n",
 +        error,count,plan.command_count,plan.bad_entry,plan.bad_rail);
 +    if(error)return 100+error;
 +    if(!plan.command_count)return 0;
-+    giulia_wifi_runtime *expected=NULL;
++    houji_wifi_runtime *expected=NULL;
 +    if(!__atomic_compare_exchange_n(&gw_qmp.owner,&expected,r,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return QPT_BUSY;
 +    gw_qmp.ram=gw_map_region(r,GWMAP_QMP);
 +    gw_qmp.ipcc=gw_map_region(r,GWMAP_IPCC);
 +    if(!gw_qmp.ram || !gw_qmp.ipcc) {gqp_drop_owner(r);return -3;}
 +    struct qpt_io io=gqp_io(r);
 +    error=qpt_open(&io,&gw_qmp.state);
-+    IOLog("GIULIA QMP: open result=%d phase=%u offset=0x%x size=0x%x last_reg=0x%x value=0x%x\n",
++    IOLog("HOUJI QMP: open result=%d phase=%u offset=0x%x size=0x%x last_reg=0x%x value=0x%x\n",
 +        error,gw_qmp.state.phase,gw_qmp.state.offset,gw_qmp.state.size,gw_qmp.state.last_offset,gw_qmp.state.last_value);
 +    if(error) {if(!gw_qmp.state.leased && !gw_qmp.state.owned)gqp_drop_owner(r);return error;}
 +    for(unsigned i=0;i<plan.command_count;i++) {
 +        const struct qpp_command *command=qpp_get_command(&plan,i);
 +        if(!command)return -4;
-+        IOLog("GIULIA QMP: send index=%u pdc=%s resource=%s parameter=%s mv=%u bytes=%u\n",
++        IOLog("HOUJI QMP: send index=%u pdc=%s resource=%s parameter=%s mv=%u bytes=%u\n",
 +            i,qpp_pdc(command->rail),qpp_resource(command->rail),command->sleep?"dwnval":"upval",command->mv,QPP_COMMAND_BYTES);
 +        error=qpt_send(&io,&gw_qmp.state,command->words,QPP_COMMAND_BYTES);
-+        IOLog("GIULIA QMP: send index=%u result=%d pending=%u phase=%u elapsed_us=%llu last_reg=0x%x value=0x%x\n",
++        IOLog("HOUJI QMP: send index=%u result=%d pending=%u phase=%u elapsed_us=%llu last_reg=0x%x value=0x%x\n",
 +            i,error,gw_qmp.state.pending,gw_qmp.state.phase,(unsigned long long)gw_qmp.state.wait_elapsed_us,
 +            gw_qmp.state.last_offset,gw_qmp.state.last_value);
 +        if(error)return error;
 +    }
-+    IOLog("GIULIA QMP: PMU commands consumed=%u; voltage readback not provided by QMP\n",plan.command_count);
++    IOLog("HOUJI QMP: PMU commands consumed=%u; voltage readback not provided by QMP\n",plan.command_count);
 +    /* The voltage vote survives channel close. Release the acknowledged
 +     * mailbox session now so modem/audio can use AOP while Wi-Fi stays up. */
 +    error=qpt_close(&io,&gw_qmp.state);
-+    IOLog("GIULIA QMP: PMU session close result=%d phase=%u pending=%u\n",
++    IOLog("HOUJI QMP: PMU session close result=%d phase=%u pending=%u\n",
 +        error,gw_qmp.state.phase,gw_qmp.state.pending);
 +    if(error || __atomic_load_n(&gw_qmp.lease,__ATOMIC_ACQUIRE)) {
 +        r->qmp_retained=1;return error?error:QPT_OWNER_LOST;
@@ -7333,21 +7431,21 @@ new file mode 100644
 +    gqp_drop_owner(r);
 +    return 0;
 +}
-+static void gw_qmp_stop(giulia_wifi_runtime *r) {
++static void gw_qmp_stop(houji_wifi_runtime *r) {
 +    if(__atomic_load_n(&gw_qmp.owner,__ATOMIC_ACQUIRE)!=r)return;
 +    if(!gw_qmp.state.owned && !gw_qmp.state.leased) {gqp_drop_owner(r);return;}
 +    if(gw_qmp.state.pending || gw_qmp.state.phase!=QPT_READY) {
 +        r->qmp_retained=1;
-+        IOLog("GIULIA QMP: retaining uncertain channel and owner phase=%u pending=%u\n",gw_qmp.state.phase,gw_qmp.state.pending);return;
++        IOLog("HOUJI QMP: retaining uncertain channel and owner phase=%u pending=%u\n",gw_qmp.state.phase,gw_qmp.state.pending);return;
 +    }
 +    struct qpt_io io=gqp_io(r);int error=qpt_close(&io,&gw_qmp.state);
-+    IOLog("GIULIA QMP: close result=%d phase=%u pending=%u\n",error,gw_qmp.state.phase,gw_qmp.state.pending);
++    IOLog("HOUJI QMP: close result=%d phase=%u pending=%u\n",error,gw_qmp.state.phase,gw_qmp.state.pending);
 +    if(!error && !__atomic_load_n(&gw_qmp.lease,__ATOMIC_ACQUIRE))gqp_drop_owner(r);
 +    else r->qmp_retained=1;
 +}
 +/* Serialized dynamic BAR window. Preserve the independent static windows.
 + * The endpoint's MHI registers stay in BAR's low fixed aperture. */
-+static unsigned gc_offset(giulia_wifi_runtime *r,uint32_t offset) {
++static unsigned gc_offset(houji_wifi_runtime *r,uint32_t offset) {
 +    uint32_t mapped=0,desired=0,window=0;
 +    if(!gwmap_window(offset,4,r->pci.bar_bytes,0,&mapped,&desired)){r->mapping_error=1;return 0xffffffffu;}
 +    if(offset<0x80000)return mapped;
@@ -7358,21 +7456,21 @@ new file mode 100644
 +    if(gw_read_region(r,GWMAP_BAR,GWMAP_BAR_WINDOW_REG)!=desired){r->mapping_error=1;return 0xffffffffu;}
 +    return mapped;
 +}
-+static uint32_t gc_read(void *v,uint32_t offset){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;unsigned o=gc_offset(r,offset);
++static uint32_t gc_read(void *v,uint32_t offset){houji_wifi_runtime *r=(houji_wifi_runtime *)v;unsigned o=gc_offset(r,offset);
 +    return o==0xffffffffu?o:gw_read_region(r,GWMAP_BAR,o);}
-+static void gc_write(void *v,uint32_t offset,uint32_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;unsigned o=gc_offset(r,offset);if(o!=0xffffffffu)gw_write_region(r,GWMAP_BAR,o,n);}
-+static int gc_receive(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;return gww_receive(&r->wmi,&r->wio,pipe,p,n);}
-+static int gw_send(void *v,unsigned pipe,const void *p,size_t n){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;int e=gwc_send(&r->ce,&r->cio,pipe,p,n);return e==GWC_FULL?2:e?1:0;}
-+static int gw_pump(void *v,unsigned us){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static void gc_write(void *v,uint32_t offset,uint32_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;unsigned o=gc_offset(r,offset);if(o!=0xffffffffu)gw_write_region(r,GWMAP_BAR,o,n);}
++static int gc_receive(void *v,unsigned pipe,const void *p,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gww_receive(&r->wmi,&r->wio,pipe,p,n);}
++static int gw_send(void *v,unsigned pipe,const void *p,size_t n){houji_wifi_runtime *r=(houji_wifi_runtime *)v;int e=gwc_send(&r->ce,&r->cio,pipe,p,n);return e==GWC_FULL?2:e?1:0;}
++static int gw_pump(void *v,unsigned us){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    if(r->mapping_error)return 1;
 +    int e=gwm_poll(&r->mio,&r->mhi,128);if(!e)e=gwc_poll(&r->ce,&r->cio);
 +    if(!e && r->dp.active)e=gwd_poll(&r->dp,&r->dio,64);
 +    gw_delay(v,us);return e||r->qmi.error||r->wmi.error||r->mapping_error;}
-+static void gw_notice(void *v,unsigned status,uint32_t id){giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;
++static void gw_notice(void *v,unsigned status,uint32_t id){houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    /* WMI dispatch owns the runtime lock. Defer BSD notification until the
 +     * worker has retired the RX descriptor and released that lock. */
 +    r->scan_notice_pending=1;r->scan_notice_status=status;r->scan_notice_id=id;
-+    IOLog("GIULIA WIFI: scan id=%u status=%u BSS=%u\n",id,status,r->wmi.bss_count);
++    IOLog("HOUJI WIFI: scan id=%u status=%u BSS=%u\n",id,status,r->wmi.bss_count);
 +}
 +static int gw_handoff(void) {
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
@@ -7382,20 +7480,20 @@ new file mode 100644
 +    const uint8_t *bytes=report?(const uint8_t *)report->getBytesNoCopy():NULL;
 +    unsigned mode=bytes?gwl_report_handoff(bytes,report->getLength(),0,0x3ffu):0;
 +    if(bytes && report->getLength()==168 && bytes[0]==5 && !mode) {
-+        IOLog("GIULIA WIFI: accepting v5 ADT report without legacy stage gate\n");
++        IOLog("HOUJI WIFI: accepting v5 ADT report without legacy stage gate\n");
 +        mode=2;
 +    }
 +    chosen->release();
 +    return (int)mode;
 +#else
 +    char text[225]={0},pending[225]={0};
-+    bool normal=PE_parse_boot_argn("giulia_wifi5",text,sizeof(text));
-+    bool prepared=PE_parse_boot_argn("giulia_wifip",pending,sizeof(pending));
++    bool normal=PE_parse_boot_argn("houji_wifi5",text,sizeof(text));
++    bool prepared=PE_parse_boot_argn("houji_wifip",pending,sizeof(pending));
 +    if(normal && prepared)return 0;
 +    return prepared?(int)gwl_handoff(pending,1):normal?(int)gwl_handoff(text,0):0;
 +#endif
 +}
-+static bool gw_firmware(giulia_wifi_runtime *r) {
++static bool gw_firmware(houji_wifi_runtime *r) {
 +    const struct mach_header_64 *h=&_mh_execute_header;
 +    if(h->magic!=MH_MAGIC_64 || h->ncmds>128 || h->sizeofcmds>0x10000)return false;
 +    const uint8_t *p=(const uint8_t *)(h+1);size_t left=h->sizeofcmds;struct segment_command_64 firmware;bzero(&firmware,sizeof(firmware));bool found=false;
@@ -7426,9 +7524,9 @@ new file mode 100644
 +    if(!r->firmware_map || !r->firmware_map->getVirtualAddress() || r->firmware_map->getLength()<firmware.filesize)return false;
 +    const void *data=(const void *)r->firmware_map->getVirtualAddress();
 +    if(!gwf_open(&r->firmware,data,firmware.filesize,gw_firmware_pack_sha256))return false;
-+    IOLog("GIULIA WIFI: firmware pack mapped read-only and digest verified\n");return true;
++    IOLog("HOUJI WIFI: firmware pack mapped read-only and digest verified\n");return true;
 +}
-+static bool gw_allocate(giulia_wifi_runtime *r) {
++static bool gw_allocate(houji_wifi_runtime *r) {
 +    /* Physical addresses below feed our own SMMU, never an implicit mapper. */
 +    const IOOptionBits options=kIODirectionInOut|kIOMemoryHostPhysicallyContiguous|kIOMemoryMapperNone|kIOMapInhibitCache;
 +    r->arena=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,options,GW_ARENA_BYTES,0x200000);
@@ -7444,8 +7542,8 @@ new file mode 100644
 +    return gwmap_dma_init(&r->dma,(uintptr_t)r->memory,r->arena_pa,GW_IOVA,GW_ARENA_BYTES) &&
 +        gwmap_dma_tables_valid(&r->dma,(uintptr_t)r->tables->getBytesNoCopy(),r->table_pa,0x4000);
 +}
-+#include "giulia_wifi_network_impl.h"
-+static int gw_bringup(giulia_wifi_runtime *r) {
++#include "houji_wifi_network_impl.h"
++static int gw_bringup(houji_wifi_runtime *r) {
 +    r->error_domain="XNU_PCIE";r->operation="link-training";
 +    if(r->handoff_mode==2) {r->stage=9;int e=gw_xnu_link(r);if(e)return e;}
 +    r->error_domain="WIFI_SETUP";r->operation="firmware-map";
@@ -7462,7 +7560,7 @@ new file mode 100644
 +    if(!(gw_read_region(r,GWMAP_ROOT,0x80)&(1u<<29)) || !(gw_read_region(r,GWMAP_ROOT,0xf28)&(1u<<10)))return 3;
 +    r->error_domain="PCI_ENUM";r->operation="pci-enumerate";
 +    int e=gwp_enumerate(&r->pio,&r->pci,0x60300000,0x3d00000);
-+    IOLog("GIULIA PCI: enumerate result=%d name=%s cap_reason=%s cap_offset=0x%x cap_value=0x%x cap_count=%u pcie=0x%x msi=0x%x msi_control=0x%x bar=0x%llx bytes=0x%llx ready=%u restore_failed=%u\n",
++    IOLog("HOUJI PCI: enumerate result=%d name=%s cap_reason=%s cap_offset=0x%x cap_value=0x%x cap_count=%u pcie=0x%x msi=0x%x msi_control=0x%x bar=0x%llx bytes=0x%llx ready=%u restore_failed=%u\n",
 +        e,gwp_error_name((unsigned)e),r->pci.cap_reason?r->pci.cap_reason:"not-reached",
 +        r->pci.cap_offset,r->pci.cap_value,r->pci.cap_count,r->pci.pcie_cap,r->pci.msi_cap,r->pci.msi_control,
 +        (unsigned long long)r->pci.bar_base,(unsigned long long)r->pci.bar_bytes,r->pci.ready,r->pci.restore_failed);
@@ -7471,30 +7569,30 @@ new file mode 100644
 +    if(r->pci.bar_bytes<0x100000)return GWP_BAD_BAR;
 +    r->error_domain="WIFI_SETUP";r->operation="bar-mmio-map";
 +    r->bar=gw_map_region(r,GWMAP_BAR);if(!r->bar)return 4;
-+    IOLog("GIULIA PCI: BAR mapped pa=0x%llx bytes=0x%llx; endpoint DMA remains disabled\n",
++    IOLog("HOUJI PCI: BAR mapped pa=0x%llx bytes=0x%llx; endpoint DMA remains disabled\n",
 +        (unsigned long long)r->pci.bar_base,(unsigned long long)r->pci.bar_bytes);
 +    /* Reserve contiguous RAM before userspace fragments it while a debugger
 +     * connects. SID/SMMU publication and device DMA still wait for wifi.start. */
 +    r->operation="dma-arena-allocation";
 +    r->stage=3;if(!gw_allocate(r))return 5;
-+    IOLog("GIULIA WIFI: DMA allocations arena_pa=0x%llx tables_pa=0x%llx bytes=0x%x\n",
++    IOLog("HOUJI WIFI: DMA allocations arena_pa=0x%llx tables_pa=0x%llx bytes=0x%x\n",
 +        (unsigned long long)r->arena_pa,(unsigned long long)r->table_pa,(unsigned)GW_ARENA_BYTES);
-+    int wait=0;PE_parse_boot_argn("giulia_wifi_wait",&wait,sizeof(wait));
++    int wait=0;PE_parse_boot_argn("houji_wifi_wait",&wait,sizeof(wait));
 +    if(wait==1) {
 +        r->operation="await-terminal-start";r->debug_wait=1;
 +        __atomic_store_n(&gw_terminal_waiting,1u,__ATOMIC_RELEASE);
-+        IOLog("GIULIA WIFI: awaiting wifi.start before DMA setup\n");
++        IOLog("HOUJI WIFI: awaiting wifi.start before DMA setup\n");
 +        while(!__atomic_load_n(&gw_terminal_go,__ATOMIC_ACQUIRE) &&
 +              !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))IOSleep(25);
 +        __atomic_store_n(&gw_terminal_waiting,0u,__ATOMIC_RELEASE);
 +        if(__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 10;
-+        IOLog("GIULIA WIFI: terminal released DMA setup\n");
++        IOLog("HOUJI WIFI: terminal released DMA setup\n");
 +    }
 +    r->operation="requester-sid-claim";
 +    if(!gwp_sid_claim(&r->pio,&r->sid))return 6;
 +    r->error_domain="SMMU";r->operation="smmu-take";
 +    e=gws_take(&r->sio,&r->translation,(uint64_t *)r->tables->getBytesNoCopy(),r->table_pa,r->arena_pa,GW_IOVA,GW_ARENA_BYTES);
-+    IOLog("GIULIA SMMU: result=%d cb=%u slot=%u active=%u quarantined=%u failed_reg=0x%x actual=0x%x expected=0x%x\n",
++    IOLog("HOUJI SMMU: result=%d cb=%u slot=%u active=%u quarantined=%u failed_reg=0x%x actual=0x%x expected=0x%x\n",
 +        e,r->translation.cb,r->translation.slot,r->translation.active,r->translation.quarantined,
 +        r->translation.check_offset,r->translation.check_value,r->translation.check_expected);
 +    if(e)return e;
@@ -7506,51 +7604,51 @@ new file mode 100644
 +    r->wio=(struct gww_io){r,gw_send,gw_pump,gw_now,gw_notice};
 +    r->stage=4;r->error_domain="MHI";r->operation="mhi-probe";
 +    e=gwm_probe(&r->mio,&r->mhi);
-+    IOLog("GIULIA MHI: probe result=%d soc=0x%x major=%u bhi=0x%x bhie=0x%x ee=%u\n",
++    IOLog("HOUJI MHI: probe result=%d soc=0x%x major=%u bhi=0x%x bhie=0x%x ee=%u\n",
 +        e,r->mhi.soc,r->mhi.major,r->mhi.bhi,r->mhi.bhie,r->mhi.ee);
 +    if(e)return e;
 +    r->error_domain="WIFI_SETUP";r->operation="firmware-select";
 +    struct gwf_asset firmware;if(!gwf_main(&r->firmware,r->mhi.major,&firmware))return 8;
 +    r->error_domain="MHI";r->operation="mhi-boot";
 +    e=gwm_boot(&r->mio,&r->mhi,firmware.data,firmware.bytes,(uint32_t)mach_absolute_time());
-+    IOLog("GIULIA MHI: boot result=%d stage=%u bhi_status=0x%x bhie_status=0x%x ee=%u bus_master=%u quarantined=%u\n",
++    IOLog("HOUJI MHI: boot result=%d stage=%u bhi_status=0x%x bhie_status=0x%x ee=%u bus_master=%u quarantined=%u\n",
 +        e,r->mhi.stage,r->mhi.bhi_status,r->mhi.bhie_status,r->mhi.ee,r->mhi.bus_master,r->mhi.quarantined);
 +    if(e)return e;
 +    r->operation="mhi-start-channels";
-+    IOLog("GIULIA MHI: firmware mission entered_ms=%llu\n",(unsigned long long)gw_now(NULL));
++    IOLog("HOUJI MHI: firmware mission entered_ms=%llu\n",(unsigned long long)gw_now(NULL));
 +    e=gwm_start_channels(&r->mio,&r->mhi);if(e)return e;
 +    r->error_domain="QMI";r->operation="qmi-initialize";
 +    uint64_t qmi_started=gw_now(NULL);
-+    IOLog("GIULIA QMI: host features=0x%llx qdss_configuration_supplied=0\n",
++    IOLog("HOUJI QMI: host features=0x%llx qdss_configuration_supplied=0\n",
 +        (unsigned long long)GWQ_HOST_FEATURE_QDSS_CFG_MISS);
 +    r->stage=5;e=gwq_initialize(&r->qmi,&r->qio,r->mhi.major);
-+    IOLog("GIULIA QMI: initialize result=%d last_message=0x%x remote_error=%u node=0x%x port=0x%x memory_ready=%u provisioned=%u fw_ready=%u\n",
++    IOLog("HOUJI QMI: initialize result=%d last_message=0x%x remote_error=%u node=0x%x port=0x%x memory_ready=%u provisioned=%u fw_ready=%u\n",
 +        e,r->qmi.last_message,r->qmi.remote_error,r->qmi.node,r->qmi.port,
 +        r->qmi.mem_ready,r->qmi.provisioned,r->qmi.fw_ready);
-+    IOLog("GIULIA QMI: identity cap_bytes=%u chip_present=%u chip_bytes=%u chip=0x%x family=0x%x board_present=%u board_bytes=%u board=0x%x board_default=%u soc=0x%x firmware=0x%x\n",
++    IOLog("HOUJI QMI: identity cap_bytes=%u chip_present=%u chip_bytes=%u chip=0x%x family=0x%x board_present=%u board_bytes=%u board=0x%x board_default=%u soc=0x%x firmware=0x%x\n",
 +        r->qmi.cap_response_bytes,r->qmi.chip_info_present,r->qmi.chip_info_bytes,r->qmi.chip,r->qmi.chip_family,
 +        r->qmi.board_info_present,r->qmi.board_info_bytes,r->qmi.board,r->qmi.board_default,
 +        r->qmi.soc,r->qmi.firmware);
-+    IOLog("GIULIA QMI: PMU present=%u bytes=%u count=%u valid=%u bad_entry=%u\n",
++    IOLog("HOUJI QMI: PMU present=%u bytes=%u count=%u valid=%u bad_entry=%u\n",
 +        r->qmi.pmu_present,r->qmi.pmu_bytes,r->qmi.pmu_count,r->qmi.pmu_valid,r->qmi.pmu_bad_entry);
 +    if(r->qmi.pmu_valid)for(unsigned i=0;i<r->qmi.pmu_count && i<16;i++)
-+        IOLog("GIULIA QMI: PMU index=%u pin=%s wake_valid=%u wake_mv=%u sleep_valid=%u sleep_mv=%u\n",
++        IOLog("HOUJI QMI: PMU index=%u pin=%s wake_valid=%u wake_mv=%u sleep_valid=%u sleep_mv=%u\n",
 +            i,r->qmi.pmu[i].pin_name,r->qmi.pmu[i].wake_valid,r->qmi.pmu[i].wake_mv,
 +            r->qmi.pmu[i].sleep_valid,r->qmi.pmu[i].sleep_mv);
-+    IOLog("GIULIA QMI: indications count=%u last=0x%x unknown=%u last_unknown=0x%x mask=0x%llx elapsed_ms=%llu mhi_status=0x%x ee=0x%x\n",
++    IOLog("HOUJI QMI: indications count=%u last=0x%x unknown=%u last_unknown=0x%x mask=0x%llx elapsed_ms=%llu mhi_status=0x%x ee=0x%x\n",
 +        r->qmi.indication_count,r->qmi.last_indication,r->qmi.unknown_indications,r->qmi.last_unknown_indication,
 +        (unsigned long long)r->qmi.indication_mask,(unsigned long long)(gw_now(NULL)-qmi_started),
 +        gw_read_region(r,GWMAP_BAR,0x48),gw_read_region(r,GWMAP_BAR,r->mhi.bhi+0x28));
-+    IOLog("GIULIA QMI: timing timeout_phase=%u start_ms=%llu elapsed_ms=%llu host_cap_ms=%llu memory_ready_ms=%llu cap_ms=%llu m3_ms=%llu fw_ready_ms=%llu rpc_elapsed_ms=%llu\n",
++    IOLog("HOUJI QMI: timing timeout_phase=%u start_ms=%llu elapsed_ms=%llu host_cap_ms=%llu memory_ready_ms=%llu cap_ms=%llu m3_ms=%llu fw_ready_ms=%llu rpc_elapsed_ms=%llu\n",
 +        r->qmi.timeout_phase,(unsigned long long)r->qmi.mission_started_ms,(unsigned long long)r->qmi.elapsed_ms,
 +        (unsigned long long)r->qmi.host_cap_ms,(unsigned long long)r->qmi.memory_ready_ms,(unsigned long long)r->qmi.cap_ms,
 +        (unsigned long long)r->qmi.m3_ms,(unsigned long long)r->qmi.fw_ready_ms,(unsigned long long)r->qmi.rpc_elapsed_ms);
-+    IOLog("GIULIA QMI: platform configured=%u result=%d completed_ms=%llu filtered=%u last_src=0x%x:0x%x last_dst=0x%x:0x%x\n",
++    IOLog("HOUJI QMI: platform configured=%u result=%d completed_ms=%llu filtered=%u last_src=0x%x:0x%x last_dst=0x%x:0x%x\n",
 +        r->qmi.pmu_configured,r->qmi.platform_error,(unsigned long long)r->qmi.pmu_config_ms,
 +        r->qmi.filtered_data_packets,r->qmi.filtered_src_node,r->qmi.filtered_src_port,r->qmi.filtered_dst_node,r->qmi.filtered_dst_port);
 +    gw_dma_snapshot(r,"after-qmi-initialize");
 +    if(e)return e;
-+    IOLog("GIULIA QMI: requested_memory count=%u bytes=%llu failed_index=%u failed_type=%u\n",
++    IOLog("HOUJI QMI: requested_memory count=%u bytes=%llu failed_index=%u failed_type=%u\n",
 +        r->qmi.mem_request_count,(unsigned long long)r->qmi.mem_requested_bytes,
 +        r->qmi.mem_failure_index,r->qmi.mem_failure_type);
 +    r->error_domain="CE";r->operation="ce-initialize";
@@ -7577,7 +7675,7 @@ new file mode 100644
 +#endif
 +    r->stage=8;return 0;
 +}
-+static void gw_shutdown(giulia_wifi_runtime *r) {
++static void gw_shutdown(houji_wifi_runtime *r) {
 +    r->ready=0;r->powered=0;r->scan_pending=0;
 +    gn_disable(r);
 +    /* DMA uses copies in the owned arena, never this original pack mapping. */
@@ -7596,18 +7694,18 @@ new file mode 100644
 +    if(!r->quarantine){OSSafeReleaseNULL(r->arena);OSSafeReleaseNULL(r->tables);r->memory=NULL;
 +        bzero(&r->dma,sizeof(r->dma));gw_unmap_regions(r);}
 +}
-+static void gw_unpublish(giulia_wifi_runtime *r) {
++static void gw_unpublish(houji_wifi_runtime *r) {
 +    if(r->service){r->service->terminate();r->service->detach(r->owner);OSSafeReleaseNULL(r->service);}
 +    /* ifnet_detach is asynchronous. gn_detached owns the matching release. */
 +    if(r->interface)(void)ifnet_detach(r->interface);
 +}
 +static void gw_worker(void *v,wait_result_t) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)v;r->error=(unsigned)gw_bringup(r);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)v;r->error=(unsigned)gw_bringup(r);
 +    if(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)){
 +        r->error_domain="WIFI_SETUP";r->operation="publish-interface";
 +        IOLockLock(r->lock);r->ready=1;r->powered=1;IOLockUnlock(r->lock);
 +        if(!r->owner->publishInterface())r->error=9;}
-+    if(!r->error && r->service)IOLog("GIULIA WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; not yet associated\n");
++    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; not yet associated\n");
 +    while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +        r->error_domain="TRANSPORT";r->operation="transport-poll";
 +        IOLockLock(r->lock);
@@ -7615,31 +7713,31 @@ new file mode 100644
 +        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);IOLockUnlock(r->lock);
 +        gn_deliver(r);IOSleep(5);
 +    }
-+    if(r->error)IOLog("GIULIA WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
++    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
 +        r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
 +        (unsigned long long)r->pci.bar_base,(unsigned long long)r->pci.bar_bytes);
 +    IOLockLock(r->lock);gw_shutdown(r);IOLockUnlock(r->lock);
 +    gn_deliver(r);
 +    gw_unpublish(r);
 +    if(r->stage==9)
-+        IOLog("GIULIA WIFI: stopped stage=9 error_domain=XNU_PCIE error_code=%u error_name=%s quarantine=%u\n",
++        IOLog("HOUJI WIFI: stopped stage=9 error_domain=XNU_PCIE error_code=%u error_name=%s quarantine=%u\n",
 +            r->error,gwl_error_name(r->error),r->quarantine);
-+    else IOLog("GIULIA WIFI: stopped stage=%u error=%u MHI=%u QMI=%u CE=%u WMI=%u quarantine=%u\n",
++    else IOLog("HOUJI WIFI: stopped stage=%u error=%u MHI=%u QMI=%u CE=%u WMI=%u quarantine=%u\n",
 +        r->stage,r->error,r->mhi.error,r->qmi.error,r->ce.error,r->wmi.error,r->quarantine);
-+    r->owner->setProperty("GiuliaWiFiError",r->error,32);r->owner->setProperty("GiuliaWiFiStage",r->stage,32);
-+    r->owner->setProperty("GiuliaWiFiMappingError",r->mapping_error,32);
++    r->owner->setProperty("HoujiWiFiError",r->error,32);r->owner->setProperty("HoujiWiFiStage",r->stage,32);
++    r->owner->setProperty("HoujiWiFiMappingError",r->mapping_error,32);
 +    IO80211Controller *owner=r->owner;
 +    __atomic_store_n(&r->worker_running,0u,__ATOMIC_RELEASE);
 +    owner->release();thread_terminate(current_thread());
 +}
 +bool IO80211Controller::start(IOService *provider) {
 +    r=NULL;if(!IONetworkController::start(provider))return false;
-+#if GIULIA_PLATFORM_BROKER_ENABLED
++#if HOUJI_PLATFORM_BROKER_ENABLED
 +    if(gpr_global_initialize()!=GPR_OK)return false;
 +#endif
 +    unsigned handoff=(unsigned)gw_handoff();
-+    if(!handoff){IOLog("GIULIA WIFI: no valid enumerated/prepared handoff; PCIe resource ownership unavailable\n");return false;}
-+    r=(giulia_wifi_runtime *)IOMallocZero(sizeof(*r));if(!r)return false;r->owner=this;r->lock=IOLockAlloc();if(!r->lock)return false;
++    if(!handoff){IOLog("HOUJI WIFI: no valid enumerated/prepared handoff; PCIe resource ownership unavailable\n");return false;}
++    r=(houji_wifi_runtime *)IOMallocZero(sizeof(*r));if(!r)return false;r->owner=this;r->lock=IOLockAlloc();if(!r->lock)return false;
 +    r->handoff_mode=handoff;
 +    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(!chosen)return false;
 +    OSData *mac=OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0"));
@@ -7666,12 +7764,12 @@ new file mode 100644
 +    IONetworkController::free();
 +}
 +static void gn_detached(ifnet_t interface) {
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)ifnet_softc(interface);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);
 +    r->interface=NULL;ifnet_release(interface);r->owner->release();
 +}
 +static errno_t gn_output(ifnet_t interface,mbuf_t packet) {
 +    if(!packet)return EINVAL;
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)ifnet_softc(interface);size_t bytes=mbuf_pkthdr_len(packet);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);size_t bytes=mbuf_pkthdr_len(packet);
 +    errno_t error=ENETDOWN;uint8_t frame[GWN_FRAME_BYTES];
 +    if(!r || bytes<14 || bytes>sizeof(frame))error=EMSGSIZE;
 +    else if(mbuf_copydata(packet,0,bytes,frame))error=EINVAL;
@@ -7688,7 +7786,7 @@ new file mode 100644
 +}
 +static errno_t gn_ioctl(ifnet_t interface,unsigned long command,void *data) {
 +    if(!interface)return ENXIO;
-+    giulia_wifi_runtime *r=(giulia_wifi_runtime *)ifnet_softc(interface);
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);
 +    if(!r || !r->lock)return ENXIO;
 +    /* ether_ioctl is an EOPNOTSUPP stub in this XNU version. The driver
 +     * must implement the address/MTU/multicast callbacks used by IP setup. */
@@ -7723,6 +7821,57 @@ new file mode 100644
 +        }
 +        return 0;
 +    }
++    if(command==GWI_GET || command==GWI_SET) {
++        if(!data || !r->owner)return EINVAL;
++        struct gwi_apple80211req {
++            char req_if_name[16];
++            uint32_t req_type,req_val,req_len,req_pad;
++            user_addr_t req_data;
++        };
++        static_assert(sizeof(struct gwi_apple80211req)==40,"apple80211req layout");
++        struct gwi_apple80211req *req=(struct gwi_apple80211req *)data;
++        unsigned is_set=(command==GWI_SET);
++        if(req->req_len>GWI_SET_CAPACITY)return EINVAL;
++        uint8_t *kbuf=NULL;size_t kbuf_bytes=0;uint8_t scalar_out[4]={0};
++        if(req->req_len) {
++            if(!req->req_data)return EINVAL;
++            kbuf_bytes=(size_t)req->req_len;
++            kbuf=(uint8_t *)IOMallocZero(kbuf_bytes);
++            if(!kbuf)return ENOMEM;
++            if(copyin(req->req_data,kbuf,kbuf_bytes)!=0){gwn_clear(kbuf,kbuf_bytes);IOFree(kbuf,kbuf_bytes);return EFAULT;}
++        }
++        struct gwi_request q;
++        q.set=is_set;q.type=req->req_type;q.value=req->req_val;
++        unsigned scalar_get=(!is_set && gwi_scalar(q.type));
++        q.data=(scalar_get || !kbuf_bytes)?NULL:kbuf;
++        q.bytes=scalar_get?0:kbuf_bytes;
++        void *out_ptr=is_set?NULL:(scalar_get?(void *)scalar_out:(void *)kbuf);
++        size_t used=is_set?0:(scalar_get?4u:kbuf_bytes);
++        IOReturn kr=r->owner->query(q,out_ptr,&used,&r->ioctl_cursor);
++        static unsigned ioctl_logged;
++        if(++ioctl_logged<=64)printf("HOUJI IOCTL: set=%u type=%#x len=%u val=%#x -> kr=%#x used=%zu\n",
++            is_set,req->req_type,req->req_len,req->req_val,(unsigned)kr,used);
++        errno_t err=0;
++        if(kr==kIOReturnSuccess && !is_set) {
++            if(scalar_get) {
++                if(!kbuf_bytes || !req->req_data)req->req_val=gwq_u32(scalar_out);
++                else if(kbuf_bytes>=4 && copyout(scalar_out,req->req_data,4)!=0)err=EFAULT;
++            } else if(used && req->req_data) {
++                size_t to_copy=used<kbuf_bytes?used:kbuf_bytes;
++                if(copyout(kbuf,req->req_data,to_copy)!=0)err=EFAULT;
++                else req->req_len=(uint32_t)used;
++            }
++        } else if(kr!=kIOReturnSuccess) {
++            if(kr==(IOReturn)0xe0820446u)err=EIO;
++            else if(kr==kIOReturnBadArgument)err=EINVAL;
++            else if(kr==kIOReturnUnsupported)err=EOPNOTSUPP;
++            else if(kr==kIOReturnNotReady)err=ENOENT;
++            else if(kr==kIOReturnBusy)err=EBUSY;
++            else err=EIO;
++        }
++        if(kbuf){gwn_clear(kbuf,kbuf_bytes);IOFree(kbuf,kbuf_bytes);}
++        return err;
++    }
 +    return EOPNOTSUPP;
 +}
 +bool IO80211Controller::publishInterface() {
@@ -7738,18 +7887,41 @@ new file mode 100644
 +    (void)ifnet_set_lladdr(r->interface,r->mac,6);(void)ifnet_set_mtu(r->interface,1500);
 +    (void)ifnet_set_addrlen(r->interface,6);(void)ifnet_set_hdrlen(r->interface,14);
 +    (void)ifnet_set_flags(r->interface,IFF_BROADCAST|IFF_SIMPLEX|IFF_MULTICAST,0xffff);
-+    setProperty(kIOUserClientClassKey,"GiuliaWiFiUserClient");setProperty("IOInterfaceName","en0");setProperty("IOBSDName","en0");
++    static bool gw_netstack_published=false;
++    if(!gw_netstack_published) {
++        IOService *platform=IOService::getPlatform();
++        if(platform) {
++            IONetworkStack *stack=new IONetworkStack;
++            if(stack) {
++                if(stack->init() && stack->attach(platform)) {
++                    stack->setName("IONetworkStack");
++                    stack->setProperty(kIOUserClientClassKey,"IONetworkStackUserClient");
++                    if(stack->start(platform)){
++                        stack->registerService();gw_netstack_published=true;
++                        IOLog("HOUJI WIFI: IONetworkStack service published\n");
++                    } else stack->detach(platform);
++                }
++                stack->release();
++            }
++        }
++    }
++    setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");setProperty("IOInterfaceName","en0");setProperty("IOBSDName","en0");
++    setProperty("BSD Name","en0");setProperty("IOInterfaceNamePrefix","en");
++    setProperty("IOBuiltin",true);setProperty("IOPrimaryInterface",true);
 +    setProperty("IOMACAddress",r->mac,6);setProperty("IOInterfaceUnit",0ULL,32);setProperty("IOInterfaceType",IFT_ETHER,32);
-+    setProperty("IO80211InterfaceRole","Infrastructure");setProperty("IO80211CountryCode","CN");setProperty("GiuliaPassiveScan",true);
-+    setProperty("GiuliaStationTransport",r->network_available!=0);
++    setProperty("IO80211InterfaceRole","Infrastructure");setProperty("IO80211CountryCode","CN");setProperty("HoujiPassiveScan",true);
++    setProperty("HoujiStationTransport",r->network_available!=0);
 +    IO80211Interface *interface=new IO80211Interface;
 +    if(!interface)return false;
 +    if(!interface->init() || !interface->attach(this)){interface->release();return false;}
 +    if(!interface->start(this)){interface->detach(this);interface->release();return false;}
 +    r->service=interface;
-+    interface->setProperty("IOBSDName","en0");interface->setProperty("IOInterfaceName","en0");interface->setProperty("IOInterfaceUnit",0ULL,32);
++    interface->setProperty("BSD Name","en0");interface->setProperty("IOBSDName","en0");
++    interface->setProperty("IOInterfaceName","en0");interface->setProperty("IOInterfaceNamePrefix","en");
++    interface->setProperty("IOInterfaceType",IFT_ETHER,32);interface->setProperty("IOInterfaceUnit",0ULL,32);
++    interface->setProperty("IOBuiltin",true);interface->setProperty("IOPrimaryInterface",true);
 +    interface->setProperty("IOMACAddress",r->mac,6);interface->setProperty("IO80211InterfaceRole","Infrastructure");
-+    interface->setProperty(kIOUserClientClassKey,"GiuliaWiFiUserClient");interface->registerService();registerService();return true;
++    interface->setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");interface->registerService();registerService();return true;
 +}
 +IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_t *bytes,struct gwi_cursor *cursor) {
 +    if(!bytes)return kIOReturnBadArgument;
@@ -7759,14 +7931,17 @@ new file mode 100644
 +    int handled=0,status=GWI_NOT_READY;
 +    if(!r->ready)*bytes=0;
 +    else {
-+        status=gn_query(r,q,output,bytes,&handled);
++        status=gn_query(r,q,output,bytes,cursor,&handled);
 +        if(!handled){struct gwi_state state={r->ready,r->powered,r->scan_pending,&r->wmi};
 +            status=gwi_query(&state,&q,output,bytes,cursor,gw_now(NULL));
 +            if(status==GWI_OK){r->powered=state.powered;r->scan_pending=state.scan_pending;
-+                if(q.set && q.type==GWI_POWER && !r->powered && r->network_available) {
-+                    r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
-+                    gn_forget_profile(r);
-+                    gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
++                if(q.set && q.type==GWI_POWER) {
++                    r->power_notice_pending=1;
++                    if(!r->powered && r->network_available) {
++                        r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
++                        gn_forget_profile(r);
++                        gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
++                    }
 +                }}}
 +    }
 +    IOLockUnlock(r->lock);
@@ -7784,8 +7959,8 @@ new file mode 100644
 +    if(p){gwn_clear(p,bytes);IOFree(p,bytes);}
 +}
 +static unsigned gw_uc_calls;
-+class GiuliaWiFiUserClient : public IOUserClient {
-+    OSDeclareDefaultStructors(GiuliaWiFiUserClient);
++class HoujiWiFiUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(HoujiWiFiUserClient);
 +    struct gwi_cursor cursor;
 +    IOLock *request_lock;
 +    IOReturn performRequest(uint32_t,IOExternalMethodArguments *);
@@ -7795,24 +7970,24 @@ new file mode 100644
 +    IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 +    IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *) APPLE_KEXT_OVERRIDE;
 +};
-+OSDefineMetaClassAndStructors(GiuliaWiFiUserClient,IOUserClient);
-+bool GiuliaWiFiUserClient::initWithTask(task_t t,void *security,UInt32 type) {
++OSDefineMetaClassAndStructors(HoujiWiFiUserClient,IOUserClient);
++bool HoujiWiFiUserClient::initWithTask(task_t t,void *security,UInt32 type) {
 +    request_lock=NULL;bzero(&cursor,sizeof(cursor));
 +    if(type!=0 || !IOUserClient::initWithTask(t,security,type))return false;
 +    request_lock=IOLockAlloc();return request_lock!=NULL;
 +}
-+void GiuliaWiFiUserClient::free(void) {
++void HoujiWiFiUserClient::free(void) {
 +    if(request_lock){IOLockFree(request_lock);request_lock=NULL;}
 +    IOUserClient::free();
 +}
-+IOReturn GiuliaWiFiUserClient::clientClose(void){terminate();return kIOReturnSuccess;}
-+IOReturn GiuliaWiFiUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) {
++IOReturn HoujiWiFiUserClient::clientClose(void){terminate();return kIOReturnSuccess;}
++IOReturn HoujiWiFiUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) {
 +    if(!request_lock){if(a)a->structureOutputSize=0;return kIOReturnNotReady;}
 +    IOLockLock(request_lock);
 +    IOReturn result=performRequest(selector,a);
 +    IOLockUnlock(request_lock);return result;
 +}
-+IOReturn GiuliaWiFiUserClient::performRequest(uint32_t selector,IOExternalMethodArguments *a) {
++IOReturn HoujiWiFiUserClient::performRequest(uint32_t selector,IOExternalMethodArguments *a) {
 +    if(!a)return kIOReturnBadArgument;
 +    size_t direct_capacity=a->structureOutputSize;
 +    a->structureOutputSize=0;
@@ -7822,11 +7997,14 @@ new file mode 100644
 +        *(uint8_t *)a->structureOutput=selector==1?1:0;a->structureOutputSize=1;
 +        return kIOReturnSuccess; /* verified PF_SYSTEM notification fallback */
 +    }
-+    if(selector!=0)return kIOReturnUnsupported;
 +    size_t n=a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize;
 +    size_t out=a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity;
-+    unsigned trace=(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls);if(trace<=128)printf("GIULIA UC: enter selector=%u in=%zu out=%zu\n",selector,n,out);
-+    if((n!=GWI_GET_BYTES&&n!=GWI_SET_BYTES) || out>GWI_SET_CAPACITY ||
++    unsigned trace=(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls);
++    if(trace<=256)printf("HOUJI UC: enter selector=%u in=%zu out=%zu\n",selector,n,out);
++    if(selector!=0 && selector!=6)return kIOReturnUnsupported;
++    size_t max_out=(n==GWI_GET_BYTES)?GWI_GET_CAPACITY:GWI_SET_CAPACITY;
++    if((selector==0 && n!=GWI_GET_BYTES && n!=GWI_SET_BYTES) ||
++       (selector==6 && n!=GWI_SET_BYTES) || out>max_out ||
 +       (!a->structureInputDescriptor && !a->structureInput) ||
 +       (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
 +    uint8_t *owned_input=NULL;const uint8_t *input=(const uint8_t *)a->structureInput;
@@ -7840,9 +8018,11 @@ new file mode 100644
 +        a->structureInputDescriptor->complete(kIODirectionIn);
 +        input=owned_input;
 +    }
-+    struct gwi_request q;if(!gwi_decode(input,n,&q) || (!q.set && out>GWI_GET_CAPACITY)){
++    struct gwi_request q;if(!gwi_decode(input,n,&q)){
++        if(trace<=256)printf("HOUJI UC: decode fail sel=%u in=%zu cmd=%#x len=%u\n",
++            selector,n,gwq_u32(input),gwq_u32(input+4));
 +        if(owned_input)gw_free_request(owned_input,n);return kIOReturnBadArgument;}
-+    if(trace<=128)printf("GIULIA UC: set=%u type=%#x value=%#x bytes=%zu\n",q.set,q.type,q.value,q.bytes);
++    if(trace<=256)printf("HOUJI UC: set=%u type=%#x value=%#x bytes=%zu\n",q.set,q.type,q.value,q.bytes);
 +    IO80211Controller *provider=OSDynamicCast(IO80211Controller,getProvider());
 +    if(!provider && getProvider())provider=OSDynamicCast(IO80211Controller,getProvider()->getProvider());
 +    if(!provider){if(owned_input)gw_free_request(owned_input,n);return kIOReturnNotReady;}
@@ -7857,7 +8037,7 @@ new file mode 100644
 +    }
 +    struct gwi_cursor next_cursor=cursor;
 +    size_t used=out;IOReturn result=provider->query(q,buffer,&used,&next_cursor);
-+    if(trace<=128)printf("GIULIA UC: ret=%#x used=%zu\n",(unsigned)result,used);
++    if(trace<=256)printf("HOUJI UC: ret=%#x used=%zu\n",(unsigned)result,used);
 +    if(result==kIOReturnSuccess && used>out)result=kIOReturnBadArgument;
 +    if(result==kIOReturnSuccess && used) {
 +        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
@@ -7870,10 +8050,10 @@ new file mode 100644
 +    if(owned_output)gw_free_request(owned_output,out);if(owned_input)gw_free_request(owned_input,n);return result;
 +}
 +#endif
-diff --git a/libkern/crypto/giulia_wifi_sae_crypto.c b/libkern/crypto/giulia_wifi_sae_crypto.c
+diff --git a/libkern/crypto/houji_wifi_sae_crypto.c b/libkern/crypto/houji_wifi_sae_crypto.c
 new file mode 100644
 --- /dev/null
-+++ b/libkern/crypto/giulia_wifi_sae_crypto.c
++++ b/libkern/crypto/houji_wifi_sae_crypto.c
 @@ -0,0 +1,83 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * IEEE 802.11 SAE group 19 H&P and H2E. H&P always evaluates 40 candidates;
@@ -7881,7 +8061,7 @@ new file mode 100644
 + * use fixed-size constant-time operations. H2E is SSWU with Z=-10.
 + * Algorithms cross-checked against hostap sae.c (BSD), not copied from GPL.
 + */
-+#include "giulia_wifi_sae_crypto.h"
++#include "houji_wifi_sae_crypto.h"
 +#include "inner.h"
 +
 +static void sc_zero(void *p,size_t n){volatile uint8_t *b=p;while(n--)*b++=0;}
@@ -7958,17 +8138,17 @@ new file mode 100644
 +    static const uint8_t one[1]={1};uint8_t point[65];int result=-1;if(!gsa_crypto_scalar(rand)||!gsa_crypto_scalar(peer_scalar))return -1;
 +    memcpy(point,pwe,65);if(br_ec_p256_m31.muladd(point,peer_element,65,peer_scalar,32,one,1,23)&&br_ec_p256_m31.mul(point,65,rand,32,23)){memcpy(k,point+1,32);result=0;}sc_zero(point,65);if(result)sc_zero(k,32);return result;
 +}
-diff --git a/libkern/crypto/giulia_wifi_sae_crypto.h b/libkern/crypto/giulia_wifi_sae_crypto.h
+diff --git a/libkern/crypto/houji_wifi_sae_crypto.h b/libkern/crypto/houji_wifi_sae_crypto.h
 new file mode 100644
 --- /dev/null
-+++ b/libkern/crypto/giulia_wifi_sae_crypto.h
++++ b/libkern/crypto/houji_wifi_sae_crypto.h
 @@ -0,0 +1,23 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * SAE group 19 over the pinned BearSSL constant-time P-256/i31 provider.
 + * All scalar/coordinate encodings are 32-byte big endian; points are SEC1
 + * uncompressed (04 || x || y). No allocator or g_crypto_funcs dependency. */
-+#ifndef GIULIA_WIFI_SAE_CRYPTO_H
-+#define GIULIA_WIFI_SAE_CRYPTO_H
++#ifndef HOUJI_WIFI_SAE_CRYPTO_H
++#define HOUJI_WIFI_SAE_CRYPTO_H
 +#include <stddef.h>
 +#include <stdint.h>
 +#ifdef __cplusplus
