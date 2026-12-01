@@ -944,7 +944,7 @@ jobs:
           for marker in (
               b"'IOClass'         = IO80211Controller;",
               b"houji-wifi-pcie",
-              b"GIULIA WIFI: PCIe/MHI/QMI/WMI ready;",
+              b"HOUJI WIFI: PCIe/MHI/QMI/WMI ready;",
               bytes.fromhex("9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
           ):
               if marker not in kernel:
