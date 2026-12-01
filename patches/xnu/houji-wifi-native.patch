@@ -6118,7 +6118,7 @@ diff --git a/iokit/Kernel/arm/giulia_wifi_wmi.h b/iokit/Kernel/arm/giulia_wifi_w
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/giulia_wifi_wmi.h
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,519 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * HTC and WMI TLV transport for WCN7850. Wire definitions and
 + * resource defaults: Linux v6.12 ath12k/{htc.h,htc.c,wmi.h,wmi.c,hw.h}.
@@ -6831,7 +6831,7 @@ diff --git a/iokit/Kernel/arm/GiuliaWiFi.cpp b/iokit/Kernel/arm/GiuliaWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/GiuliaWiFi.cpp
-@@ -0,0 +1,1013 @@
+@@ -0,0 +1,1024 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Ace 5 WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
