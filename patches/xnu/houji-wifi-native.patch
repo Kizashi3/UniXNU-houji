@@ -6982,7 +6982,7 @@ diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1169 @@
+@@ -0,0 +1,1170 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -7984,6 +7984,7 @@ new file mode 100644
 +    (void)ifnet_set_addrlen(r->interface,6);(void)ifnet_set_hdrlen(r->interface,14);
 +    (void)ifnet_set_flags(r->interface,IFF_BROADCAST|IFF_SIMPLEX|IFF_MULTICAST,0xffff);
 +    bpfattach(r->interface,HOUJI_DLT_EN10MB,14u);
++    IOLog("HOUJI WIFI: BPF attached on en0\n");
 +    static bool gw_netstack_published=false;
 +    if(!gw_netstack_published) {
 +        IOService *platform=IOService::getPlatform();
