@@ -755,7 +755,7 @@ diff --git a/iokit/Kernel/arm/giulia_wifi_apple.h b/iokit/Kernel/arm/giulia_wifi
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/giulia_wifi_apple.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,213 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * iOS 16.7.16 / 20H392 arm64 IO80211.framework proxy wire ABI, observed in
 + * Apple80211ScanAsync, Apple80211Scan and the IOConnectCallStructMethod calls.
@@ -782,7 +782,8 @@ new file mode 100644
 +    GWI_CAPABILITIES=12,GWI_STATE=13,GWI_PHY_MODE=14,GWI_OP_MODE=15,
 +    GWI_RSSI=16,GWI_NOISE=17,GWI_INT_MIT=18,GWI_POWER=19,GWI_ASSOCIATE_RESULT=21,
 +    GWI_DEVICE_NAME=23,GWI_CHANNELS=27,GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
-+    GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,GWI_CURRENT_NETWORK=103,
++    GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,
++    GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,
 +    GWI_ASSOCIATE_RESULT_EXTENDED=371
 +};
 +enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
@@ -861,13 +862,15 @@ new file mode 100644
 +    case GWI_DRIVER_VERSION:case GWI_HARDWARE_VERSION:return GWI_VERSION_BYTES;
 +    case GWI_COUNTRY:return 3;
 +    case GWI_RADIO_INFO:return 8;
++    case GWI_VIRTUAL_IF_ROLE:return 4;
++    case GWI_VIRTUAL_IF_PARENT:return 16;
 +    default:return 0;
 +    }
 +}
 +static inline int gwi_scalar(unsigned type) {
 +    return type==GWI_STATE || type==GWI_OP_MODE ||
 +        type==GWI_ASSOCIATE_RESULT || type==GWI_ASSOCIATION_STATUS || type==GWI_ASSOCIATE_RESULT_EXTENDED || type==GWI_POWERSAVE ||
-+        type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS;
++        type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS || type==GWI_VIRTUAL_IF_ROLE;
 +}
 +static inline void gwi_string(uint8_t *out,size_t bytes,const char *text) {
 +    size_t i=0;while(i+1<bytes && text[i]){out[i]=(uint8_t)text[i];i++;}
@@ -956,6 +959,11 @@ new file mode 100644
 +    case GWI_HARDWARE_VERSION:gwi_string(out,required,"Qualcomm WCN7850");break;
 +    case GWI_COUNTRY:out[0]='C';out[1]='N';break;
 +    case GWI_RADIO_INFO:gwq_w32(out,1);gwq_w32(out+4,s->wmi->chains);break;
++    /* en0 is the primary station interface, not a virtual interface. wifid
++     * queries both descriptors while binding; success with an empty role and
++     * parent tells IO80211 there is no virtual interface to enumerate. */
++    case GWI_VIRTUAL_IF_ROLE:break;
++    case GWI_VIRTUAL_IF_PARENT:break;
 +    default:return GWI_UNSUPPORTED;
 +    }
 +    *bytes=required;return GWI_OK;
