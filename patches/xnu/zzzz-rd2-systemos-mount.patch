@@ -1,0 +1,835 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8bba078..ffcbe53 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -94,6 +94,7 @@
+ #include <sys/namei.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
+ #include <sys/file_internal.h>
+ #include <sys/stat.h>
+ #include <sys/uio_internal.h>
+@@ -7138,6 +7139,798 @@ static const char * init_programs[] = {
+  * 3		2		NA		/usr/appleinternal/sbin/launchd.development
+  * 4		3		1		/sbin/launchd
+  */
++#include <sys/dirent.h>
++#include <sys/uio.h>
++#include <libkern/libkern.h>
++
++/*
++ * HOUJI-OWN-FIX: the merged root was written with owners disabled, so every inode
++ * carries uid/gid 99 and launchd rejects each plist with error 122.  Re-own the
++ * launchd trees before init execs.  vnode_lookup cannot run in the mount context,
++ * so the walk runs in a kernel thread and the caller waits for it.
++ */
++static int
++houji_own_is_plist(const char *path)
++{
++	const char *suffix = ".plist";
++	size_t n = 0, m = 0, i;
++
++	while (path[n] != '\0') {
++		n++;
++	}
++	while (suffix[m] != '\0') {
++		m++;
++	}
++	if (n < m) {
++		return 0;
++	}
++	for (i = 0; i < m; i++) {
++		if (path[n - m + i] != suffix[i]) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static volatile int houji_own_done;
++
++static void
++houji_own_one(const char *path, int isdir)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		struct vnode_attr va;
++		int dir = isdir;
++
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_type);
++		if (vnode_getattr(vp, &va, ctx) == 0 && va.va_type == VDIR) {
++			dir = 1;
++		}
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		if (dir) {
++			VATTR_WANTED(&va, va_mode);
++			VATTR_SET(&va, va_mode, 0755);
++		} else if (houji_own_is_plist(path)) {
++			VATTR_WANTED(&va, va_mode);
++			VATTR_SET(&va, va_mode, 0644);
++		}
++		{
++			int serr = vnode_setattr(vp, &va, ctx);
++
++			if (serr != 0) {
++				printf("HOUJI-OWN-FIX: setattr %s err=%d\n", path, serr);
++			}
++		}
++		vnode_put(vp);
++	}
++	vfs_context_rele(ctx);
++}
++
++static void
++houji_own_tree(const char *dir, int depth)
++{
++	char buf[1024];
++	uint64_t off = 0;
++	vfs_context_t ctx;
++	vnode_t dvp = NULLVP;
++
++	houji_own_one(dir, 1);
++	if (depth >= 4) {
++		return;
++	}
++	ctx = vfs_context_create(NULL);
++	if (vnode_lookup(dir, 0, &dvp, ctx) != 0) {
++		vfs_context_rele(ctx);
++		return;
++	}
++	for (;;) {
++		int eofflag = 0;
++		int numdirent = 0;
++		uint64_t used;
++		uint64_t pos;
++		uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++
++		if (uio == NULL) {
++			break;
++		}
++		uio_addiov(uio, (uintptr_t)buf, sizeof(buf));
++		if (vnode_readdir64(dvp, uio, 0, &eofflag, &numdirent, ctx) != 0) {
++			uio_free(uio);
++			break;
++		}
++		used = sizeof(buf) - uio_resid(uio);
++		off = (uint64_t)uio_offset(uio);
++		uio_free(uio);
++		if (used == 0) {
++			break;
++		}
++		for (pos = 0; pos + sizeof(struct dirent) <= used; ) {
++			struct dirent *de = (struct dirent *)(void *)(buf + pos);
++			char path[1024];
++
++			if (de->d_reclen == 0) {
++				break;
++			}
++			if (de->d_namlen != 0 &&
++			    !(de->d_name[0] == '.' && (de->d_namlen == 1 ||
++			    (de->d_name[1] == '.' && de->d_namlen == 2)))) {
++				snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
++				houji_own_one(path, de->d_type == DT_DIR);
++				if (de->d_type == DT_DIR) {
++					houji_own_tree(path, depth + 1);
++				}
++			}
++			pos += de->d_reclen;
++		}
++		if (eofflag) {
++			break;
++		}
++	}
++	vnode_put(dvp);
++	vfs_context_rele(ctx);
++}
++
++#include <sys/vnode_if.h>
++
++static void
++houji_install_mobileactivation_plist(void)
++{
++	static const char plist[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>Label</key><string>com.apple.mobileactivationd</string>"
++	    "<key>ProgramArguments</key><array>"
++	    "<string>/usr/libexec/mobileactivationd</string></array>"
++	    "<key>MachServices</key><dict>"
++	    "<key>com.apple.mobileactivationd</key><true/>"
++	    "<key>com.apple.mobileactivationd.lockdown</key><true/>"
++	    "</dict>"
++	    "<key>POSIXSpawnType</key><string>Adaptive</string>"
++	    "<key>UserName</key><string>mobile</string>"
++	    "<key>EnableTransactions</key><true/>"
++	    "<key>EnablePressuredExit</key><true/>"
++	    "</dict></plist>\n";
++	const char *path = "/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist";
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++	uio_t uio;
++	int error;
++
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		vnode_put(vp);
++		vfs_context_rele(ctx);
++		printf("HOUJI-ACTIVATION: plist already present\n");
++		return;
++	}
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, 0644, 0, &vp, ctx);
++	if (error != 0) {
++		vfs_context_rele(ctx);
++		printf("HOUJI-ACTIVATION: open err=%d\n", error);
++		return;
++	}
++	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		vnode_close(vp, FWRITE, ctx);
++		vfs_context_rele(ctx);
++		printf("HOUJI-ACTIVATION: uio alloc failed\n");
++		return;
++	}
++	uio_addiov(uio, (uintptr_t)plist, sizeof(plist) - 1);
++	error = VNOP_WRITE(vp, uio, 0, ctx);
++	uio_free(uio);
++	if (error == 0) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	vnode_close(vp, FWRITE, ctx);
++	houji_own_one(path, 0);
++	vfs_context_rele(ctx);
++	printf("HOUJI-ACTIVATION: plist install err=%d len=%u\n",
++	    error, (unsigned)(sizeof(plist) - 1));
++}
++
++/*
++ * HOUJI-DATA-TWEAK: the System volume is read-only and the merged root cannot
++ * be remounted, but /private/var is the writable Data volume.  Write the
++ * post-Setup preferences there before launchd starts.  The Data seed already
++ * contains the activation ark; replacing disabled.plist is what re-enables
++ * CommCenter, identityservicesd, locationd, and icon services for the Home
++ * Screen path, while keeping watchdogd and datamigrator out of the boot.
++ */
++#define HOUJI_PLIST_HEADER \
++	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
++	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" " \
++	"\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++
++static int
++houji_write_data_file(const char *path, const char *data, size_t len,
++    uid_t uid, gid_t gid, mode_t mode)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++	uio_t uio;
++	int error;
++
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, mode, 0, &vp, ctx);
++	if (error != 0) {
++		printf("HOUJI-DATA-TWEAK: open %s err=%d\n", path, error);
++		vfs_context_rele(ctx);
++		return error;
++	}
++	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		vnode_close(vp, FWRITE, ctx);
++		vfs_context_rele(ctx);
++		printf("HOUJI-DATA-TWEAK: uio alloc failed for %s\n", path);
++		return ENOMEM;
++	}
++	uio_addiov(uio, (uintptr_t)data, len);
++	error = VNOP_WRITE(vp, uio, 0, ctx);
++	uio_free(uio);
++	if (error == 0) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	vnode_close(vp, FWRITE, ctx);
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
++		struct vnode_attr va;
++
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_WANTED(&va, va_mode);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		VATTR_SET(&va, va_mode, mode);
++		if (vnode_setattr(vp, &va, ctx) != 0) {
++			printf("HOUJI-DATA-TWEAK: setattr %s failed\n", path);
++		}
++		vnode_put(vp);
++	}
++	printf("HOUJI-DATA-TWEAK: %s write=%d len=%u\n", path, error,
++	    (unsigned)len);
++	vfs_context_rele(ctx);
++	return error;
++}
++
++static void
++houji_apply_data_tweaks(void)
++{
++	static const char disabled_plist[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.watchdogd</key><true/>"
++	    "<key>com.apple.datamigrator</key><true/>"
++	    "</dict></plist>\n";
++	static const char purplebuddy[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>SetupDone</key><true/>"
++	    "<key>SetupFinishedAllSteps</key><true/>"
++	    "<key>SetupVersion</key><integer>11</integer>"
++	    "<key>daemonizeNeedsToRun</key><false/>"
++	    "</dict></plist>\n";
++	static const char mini_buddy[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>ShouldRunDiagnosticsMiniBuddy</key><false/>"
++	    "<key>ShouldRunHSA2MiniBuddy</key><false/>"
++	    "<key>ShouldRunKeychainSyncMiniBuddy</key><false/>"
++	    "<key>ShouldRunMesaMiniBuddy</key><false/>"
++	    "<key>ShouldRunPaymentMiniBuddy</key><false/>"
++	    "<key>ShouldRunStandardMiniBuddy</key><false/>"
++	    "<key>SilentICDPUpgrade</key><false/>"
++	    "</dict></plist>\n";
++	static const char managed[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>LockdownActivationIndicatesCloudConfigurationAvailable</key><false/>"
++	    "</dict></plist>\n";
++	static const char springboard[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>BKNoWatchdogs</key><true/>"
++	    "<key>FBLaunchWatchdogExceptions</key><dict>"
++	    "<key>com.apple.purplebuddy</key><real>100</real></dict>"
++	    "<key>MCForceShowCloudConfigurationUI</key><false/>"
++	    "<key>SBDisableAutoDim</key><true/>"
++	    "<key>SBDontDimOrLockOnAC</key><true/>"
++	    "<key>SBDontLockEver</key><true/>"
++	    "<key>SBDisableIdleSleep</key><true/>"
++	    "</dict></plist>\n";
++	static const char migration[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>LastSystemVersion</key><string>20H392</string>"
++	    "<key>DMUserDataDisposition</key><dict>"
++	    "<key>SyntheticDidUpgrade</key><false/>"
++	    "<key>buildVersion</key><string>20H392</string>"
++	    "</dict></dict></plist>\n";
++	static const char datamigration[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>LastSystemVersion</key><string>20H392</string>"
++	    "</dict></plist>\n";
++	static const char data_ark[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>-ActivationState</key><string>Activated</string>"
++	    "<key>-BrickState</key><false/>"
++	    "<key>-BuildVersion</key><string>20H392</string>"
++	    "<key>-ProductVersion</key><string>16.7.16</string>"
++	    "<key>-DataMigrationCompleted</key><true/>"
++	    "<key>-PreSydroDataMigrationCompleted</key><true/>"
++	    "</dict></plist>\n";
++	static const char container_meta[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>MCMMetadataIdentifier</key><string>com.apple.mobileactivationd</string>"
++	    "<key>MCMMetadataUUID</key><string>62339402-23CD-44D6-A850-53E6216F1EBC1</string>"
++	    "<key>MCMMetadataContentClass</key><integer>1</integer>"
++	    "<key>MCMMetadataSchemaVersion</key><integer>1</integer>"
++	    "</dict></plist>\n";
++	const char *prefs = "/private/var/mobile/Library/Preferences/";
++	char path[256];
++
++	houji_write_data_file(
++	    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
++	    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644);
++	snprintf(path, sizeof(path), "%scom.apple.purplebuddy.plist", prefs);
++	houji_write_data_file(path, purplebuddy, sizeof(purplebuddy) - 1,
++	    501, 501, 0600);
++	snprintf(path, sizeof(path), "%scom.apple.purplebuddy.notbackedup.plist",
++	    prefs);
++	houji_write_data_file(path, mini_buddy, sizeof(mini_buddy) - 1,
++	    501, 501, 0600);
++	snprintf(path, sizeof(path),
++	    "%scom.apple.managedconfiguration.notbackedup.plist", prefs);
++	houji_write_data_file(path, managed, sizeof(managed) - 1,
++	    501, 501, 0600);
++	snprintf(path, sizeof(path), "%scom.apple.springboard.plist", prefs);
++	houji_write_data_file(path, springboard, sizeof(springboard) - 1,
++	    501, 501, 0600);
++	snprintf(path, sizeof(path), "%scom.apple.migration.plist", prefs);
++	houji_write_data_file(path, migration, sizeof(migration) - 1,
++	    501, 501, 0600);
++	snprintf(path, sizeof(path), "%scom.apple.DataMigration.plist", prefs);
++	houji_write_data_file(path, datamigration, sizeof(datamigration) - 1,
++	    501, 501, 0600);
++	houji_write_data_file(
++	    "/private/var/containers/Data/System/"
++	    "62339402-23CD-44D6-A850-53E6216F1EBC1/Library/internal/data_ark.plist",
++	    data_ark, sizeof(data_ark) - 1, 501, 501, 0600);
++	houji_write_data_file(
++	    "/private/var/containers/Data/System/"
++	    "62339402-23CD-44D6-A850-53E6216F1EBC1/"
++	    ".com.apple.mobile_container_manager.metadata.plist",
++	    container_meta, sizeof(container_meta) - 1, 0, 0, 0644);
++	printf("HOUJI-DATA-TWEAK: post-Setup state applied\n");
++}
++
++static void
++houji_own_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	houji_install_mobileactivation_plist();
++	houji_apply_data_tweaks();
++	houji_own_tree("/System/Library/LaunchDaemons", 0);
++	houji_own_tree("/System/Library/LaunchAgents", 0);
++	printf("HOUJI-OWN-FIX: launchd trees re-owned\n");
++	__atomic_store_n(&houji_own_done, 1, __ATOMIC_RELEASE);
++	wakeup((void *)&houji_own_done);
++}
++
++static void
++houji_own_run(void)
++{
++	thread_t th = THREAD_NULL;
++	int spin;
++
++	if (kernel_thread_start(houji_own_thread, NULL, &th) != KERN_SUCCESS) {
++		return;
++	}
++	thread_deallocate(th);
++	for (spin = 0; spin < 600; spin++) {
++		if (__atomic_load_n(&houji_own_done, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++		tsleep((void *)&houji_own_done, PRIBIO, "houji-own", 5);
++	}
++	printf("HOUJI-OWN-FIX: done=%d\n", __atomic_load_n(&houji_own_done, __ATOMIC_ACQUIRE));
++}
++
++/*
++ * UniXNU: the SystemOS cryptex arrives as a second memory disk (md1). APFS mounts
++ * a volume, not the container, so try the volume device nodes first and log the
++ * errno of each attempt. Only mount(2) is used here; probing paths with
++ * vnode_lookup deadlocks in this context.
++ */
++static int
++houji_rd2_try_mount(proc_t p, user_addr_t scratch, const char *dev, const char *fstype,
++    const char *mtpath, uint64_t mount_flags)
++{
++	user64_addr_t spec = scratch + 0x160;
++	uint8_t payload[0x150] = {0};
++	uint16_t mode = 1;
++	uint32_t anonymous_owner = 99;
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = (int)mount_flags, .data = scratch + 0x200};
++	int32_t result = 0;
++	int error;
++
++	memcpy(payload, &spec, sizeof(spec));
++	memcpy(payload + 8, &mount_flags, sizeof(mount_flags));
++	memcpy(payload + 16, &mode, sizeof(mode));
++	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	if ((error = copyout(fstype, request.type, strlen(fstype) + 1)) != 0 ||
++	    (error = copyout(mtpath, request.path, strlen(mtpath) + 1)) != 0 ||
++	    (error = copyout(dev, spec, strlen(dev) + 1)) != 0 ||
++	    (error = copyout(payload, request.data, sizeof(payload))) != 0) {
++		return error;
++	}
++	error = mount(p, &request, &result);
++	if (error != 0) {
++		printf("HOUJI-RD2: mount %s on %s error %d\n", dev, mtpath, error);
++	} else {
++		printf("HOUJI-RD2: mounted %s on %s\n", dev, mtpath);
++	}
++	return error;
++}
++
++extern volatile int native_bindfs_boot_mount __attribute__((weak));
++struct mount *houji_usrlib_mount = NULL;
++
++static int
++houji_rd2_mkdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct mkdirat_args args;
++	int32_t retval = 0;
++	int error;
++
++	if ((error = copyout(path, scratch + 0x360, strlen(path) + 1)) != 0) {
++		return error;
++	}
++	args.fd = AT_FDCWD;
++	args.path = scratch + 0x360;
++	args.mode = 0755;
++	return mkdirat(p, &args, &retval);
++}
++
++static int
++houji_rd2_copy(vfs_context_t ctx, const char *src, const char *dst,
++    uint64_t *bytes_out, uint32_t *magic_out)
++{
++	static uint8_t houji_copy_buf[65536];
++	uint32_t houji_copy_magic = 0;
++	vnode_t svp = NULLVP, dvp = NULLVP;
++	off_t offset = 0;
++	int resid = 0;
++	int error;
++
++	error = vnode_lookup(src, 0, &svp, ctx);
++	if (error) {
++		return error;
++	}
++	error = vnode_open(dst, O_CREAT | O_TRUNC | O_WRONLY, 0644, 0, &dvp, ctx);
++	if (error) {
++		vnode_put(svp);
++		return error;
++	}
++	for (;;) {
++		int got;
++
++		resid = 0;
++		error = vn_rdwr(UIO_READ, svp, (caddr_t)houji_copy_buf, (int)sizeof(houji_copy_buf),
++		    offset, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (error) {
++			break;
++		}
++		got = (int)sizeof(houji_copy_buf) - resid;
++		if (got <= 0) {
++			break;
++		}
++		if (offset == 0 && got >= 4) {
++			memcpy(&houji_copy_magic, houji_copy_buf, sizeof(houji_copy_magic));
++		}
++		resid = 0;
++		error = vn_rdwr(UIO_WRITE, dvp, (caddr_t)houji_copy_buf, got, offset,
++		    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (error) {
++			break;
++		}
++		offset += got;
++	}
++	vnode_close(dvp, 0, ctx);
++	vnode_put(svp);
++	if (bytes_out) {
++		*bytes_out = (uint64_t)offset;
++	}
++	if (magic_out) {
++		*magic_out = houji_copy_magic;
++	}
++	return error;
++}
++
++static int
++houji_rd2_bind(proc_t p, user_addr_t scratch, const char *source, const char *point)
++{
++	struct mount_args request = {.type = scratch + 0x900, .path = scratch + 0x920,
++	    .flags = MNT_RDONLY, .data = scratch + 0xA00};
++	int32_t result = 0;
++	int error;
++
++	if ((error = copyout("bindfs", request.type, 7)) != 0 ||
++	    (error = copyout(point, request.path, strlen(point) + 1)) != 0 ||
++	    (error = copyout(source, request.data, strlen(source) + 1)) != 0) {
++		return error;
++	}
++	if (&native_bindfs_boot_mount) {
++		native_bindfs_boot_mount = 1;
++	}
++	error = mount(p, &request, &result);
++	if (&native_bindfs_boot_mount) {
++		native_bindfs_boot_mount = 0;
++	}
++	if (error == 0 && strcmp(point, "/usr/lib") == 0) {
++		vnode_t mv = NULLVP;
++
++		if (vnode_lookup("/usr/lib", 0, &mv, vfs_context_current()) == 0) {
++			houji_usrlib_mount = vnode_mount(mv);
++			vnode_put(mv);
++			printf("HOUJI-CRYPTEX: overlay mount recorded\n");
++		}
++	}
++	return error;
++}
++
++static int
++houji_rd2_stage_usrlib(proc_t p, user_addr_t scratch)
++{
++	vfs_context_t ctx = vfs_context_current();
++	int mk, e1, e2;
++
++	mk = houji_rd2_mkdir(p, scratch, "/private/var/usrlib");
++	if (mk != 0 && mk != EEXIST) {
++		printf("HOUJI-CRYPTEX: usrlib mkdir -> %d\n", mk);
++		return mk;
++	}
++	uint64_t dyld_bytes = 0, tramp_bytes = 0;
++	uint32_t dyld_magic = 0, tramp_magic = 0;
++
++	e1 = houji_rd2_copy(ctx, "/usr/lib/dyld", "/private/var/usrlib/dyld",
++	    &dyld_bytes, &dyld_magic);
++	e2 = houji_rd2_copy(ctx, "/private/preboot/usr/lib/libobjc-trampolines.dylib",
++	    "/private/var/usrlib/libobjc-trampolines.dylib", &tramp_bytes, &tramp_magic);
++	printf("HOUJI-CRYPTEX: copy dyld=%d bytes=%llu magic=%08x trampolines=%d bytes=%llu magic=%08x\n",
++	    e1, (unsigned long long)dyld_bytes, dyld_magic, e2,
++	    (unsigned long long)tramp_bytes, tramp_magic);
++	if (e1 != 0 || e2 != 0) {
++		return e1 ? e1 : e2;
++	}
++	/* Only a plausible Mach-O dyld may replace /usr/lib/dyld. */
++	if (dyld_bytes < 65536 || (dyld_magic != 0xfeedfacf && dyld_magic != 0xfeedface &&
++	    dyld_magic != 0xcafebabe && dyld_magic != 0xbebafeca)) {
++		printf("HOUJI-CRYPTEX: dyld copy rejected\n");
++		return -4096;
++	}
++	return 0;
++}
++
++extern struct vnode *rootvnode;
++
++static int
++houji_rd2_rootfix(proc_t p, user_addr_t scratch)
++{
++	vfs_context_t ctx = vfs_context_current();
++	uint64_t bytes = 0;
++	uint32_t magic = 0;
++	int error;
++
++	(void)p;
++	(void)scratch;
++	error = houji_rd2_copy(ctx,
++	    "/private/preboot/usr/lib/libobjc-trampolines.dylib",
++	    "/usr/lib/libobjc-trampolines.dylib", &bytes, &magic);
++	printf("HOUJI-ROOTFIX: copy bytes=%llu magic=%08x err=%d\n",
++	    (unsigned long long)bytes, magic, error);
++	return error;
++}
++
++static int
++houji_rd2_mount(proc_t p, user_addr_t scratch, user_addr_t *envp)
++{
++	static const char *const devices[] = {"/dev/md1s1", "/dev/md1s2", "/dev/md1"};
++	char rd2[64];
++	user64_addr_t environment_vector[3] = {scratch + 0x400, scratch + 0x480, USER_ADDR_NULL};
++	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
++	/*
++	 * HOUJI-CRYPTEX: /usr/lib lives on the SystemOS volume mounted at
++	 * /private/preboot; dyld resolves missing absolute paths through this
++	 * fallback (upstream XNU_OWNER_CRYPTEX_FILES sets the same variable).
++	 */
++	const char *fallback = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/usr/lib";
++	unsigned int index;
++	int error = EINVAL;
++
++	if (!PE_parse_boot_argn("rd2", rd2, (int)sizeof(rd2)) &&
++	    !PE_parse_boot_argn("ufs-md", rd2, (int)sizeof(rd2))) {
++		return 0;
++	}
++	printf("HOUJI-RD2: mount helper entered\n");
++	for (index = 0; index < sizeof(devices) / sizeof(devices[0]); index++) {
++		printf("HOUJI-RD2: trying %s\n", devices[index]);
++		error = houji_rd2_try_mount(p, scratch, devices[index], "apfs", "/private/preboot", MNT_RDONLY);
++		if (error == 0) {
++			break;
++		}
++	}
++	if (error != 0) {
++		/* HOUJI: single-window merged roots have no SystemOS device; keep going
++		 * so the Data mount below still runs. */
++		printf("HOUJI-RD2: no SystemOS device (%d), continuing ", error);
++		error = 0;
++	}
++	/*
++	 * HOUJI-DATA: the writable Data ramdisk (FAT, md2) goes to /private/var. Without it launchd
++	 * has nowhere to write state, and a missing or unformatted md2 only costs the mount attempt.
++	 */
++	{
++		/* HOUJI-UFS-DATA: the Data container in the flashed image is md3. */
++		int data_error = houji_rd2_try_mount(p, scratch, "/dev/md3", "apfs", "/private/var", 0);
++		if (data_error == 0) {
++			printf("HOUJI-DATA: mounted md3 UFS window on /private/var\n");
++		}
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++		extern int native_ram_block_volume_seed(const char *, dev_t *, char *, size_t,
++		    uint64_t *, uint64_t *, uint8_t *);
++		dev_t ramdev = NODEV;
++		char rampath[64] = {0};
++		uint64_t seedbase = 0, seedbytes = 0;
++		uint8_t seedsha[32] = {0};
++		if (data_error != 0 && native_ram_block_volume_seed("houji-data", &ramdev, rampath, sizeof(rampath),
++		    &seedbase, &seedbytes, seedsha)) {
++			printf("HOUJI-DATA: ram-block %s dev %d\n", rampath, (int)ramdev);
++			data_error = houji_rd2_try_mount(p, scratch, rampath, "apfs", "/private/var", 0);
++			if (data_error != 0) data_error = houji_rd2_try_mount(p, scratch, rampath, "hfs", "/private/var", 0);
++		} else {
++			printf("HOUJI-DATA: no ram-block device\n");
++		}
++#endif
++		if (data_error != 0) {
++			data_error = houji_rd2_try_mount(p, scratch, "", "hfs", "/private/var", 0);
++			if (data_error != 0) data_error = houji_rd2_try_mount(p, scratch, "/dev/md2", "apfs", "/private/var", 0);
++			if (data_error == 0) printf("HOUJI-DATA: mounted hfs on /private/var\n");
++			if (data_error != 0) {
++				printf("HOUJI-DATA: continuing without /private/var (%d)\n", data_error);
++			}
++		}
++	}
++	{
++		int launchd_bind = 0;
++		vnode_t probe_job = NULLVP;
++
++		PE_parse_boot_argn("houji-launchd-bind", &launchd_bind, sizeof(launchd_bind));
++		if (launchd_bind && vnode_lookup("/private/var/ngpu/launchd/com.houji.vktest.plist", 0,
++		    &probe_job, vfs_context_current()) == 0) {
++			vnode_put(probe_job);
++			printf("HOUJI-GPU: launchd bind -> %d\n",
++			    houji_rd2_bind(p, scratch, "/private/var/ngpu/launchd", "/System/Library/LaunchDaemons"));
++		} else if (launchd_bind) {
++			printf("HOUJI-GPU: launchd bind skipped, probe plist missing\n");
++		} else {
++			printf("HOUJI-GPU: launchd bind disabled\n");
++		}
++	}
++	{
++		vnode_t probe_ext = NULLVP;
++
++		if (vnode_lookup("/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Info.plist", 0,
++		    &probe_ext, vfs_context_current()) == 0) {
++			vnode_put(probe_ext);
++			printf("HOUJI-GPU: extensions bind -> %d\n",
++			    houji_rd2_bind(p, scratch, "/private/var/ngpu/addons", "/System/Library/Extensions"));
++		}
++	}
++	/*
++	 * HOUJI-CRYPTEX: optional staging of /usr/lib files (off by default).
++	 * Measured 2026-11-12 (run 286): a valid staged dyld (525212 bytes,
++	 * magic feedfacf) bound over /usr/lib still makes the kernel reject the
++	 * dylinker as BAD_MACHO, so this path is only enabled explicitly for
++	 * experiments. The merged-root image (plan A) must keep it off.
++	 */
++	{
++		int usrlib_bind = 0;
++
++		PE_parse_boot_argn("houji-usrlib-bind", &usrlib_bind, sizeof(usrlib_bind));
++		if (usrlib_bind) {
++			int stage_error = houji_rd2_stage_usrlib(p, scratch);
++
++			if (stage_error == 0) {
++				printf("HOUJI-CRYPTEX: bind usrlib -> %d\n",
++				    houji_rd2_bind(p, scratch, "/private/var/usrlib", "/usr/lib"));
++			} else {
++				printf("HOUJI-CRYPTEX: bind skipped (%d)\n", stage_error);
++			}
++		} else {
++			printf("HOUJI-CRYPTEX: usrlib bind disabled\n");
++		}
++	}
++	/*
++	 * HOUJI-ROOTFIX (off by default): the root is a RAM window mounted read-only
++	 * by policy. Try an MNT_UPDATE remount to rw; when it succeeds, copy the one
++	 * SystemOS library that dyld cannot find into the real /usr/lib path, which
++	 * keeps APFS and satisfies the sandbox without any mount or bind.
++	 */
++	{
++		int rootfix = 0;
++
++		PE_parse_boot_argn("houji-rootfix", &rootfix, sizeof(rootfix));
++		if (rootfix) {
++			mount_t rootfs = vnode_mount(rootvnode);
++			uint64_t rootflags = rootfs ? vfs_flags(rootfs) : 0;
++
++			printf("HOUJI-ROOTFIX: root flags=0x%llx ro=%d\n",
++			    (unsigned long long)rootflags,
++			    (rootflags & MNT_RDONLY) != 0);
++			if (rootflags & MNT_RDONLY) {
++				int uerr = houji_rd2_try_mount(p, scratch, "", "apfs", "/", MNT_UPDATE);
++
++				rootflags = rootfs ? vfs_flags(rootfs) : 0;
++				printf("HOUJI-ROOTFIX: remount err=%d flags=0x%llx ro=%d\n",
++				    uerr, (unsigned long long)rootflags,
++				    (rootflags & MNT_RDONLY) != 0);
++			}
++			if (!(rootflags & MNT_RDONLY)) {
++				printf("HOUJI-ROOTFIX: result=%d\n", houji_rd2_rootfix(p, scratch));
++			}
++		}
++	}
++	/*
++	 * HOUJI-OWN: the merged root is mounted with MNT_IGNORE_OWNERSHIP, so every
++	 * vnode reports uid/gid 99 and launchd rejects every plist with error 122.
++	 * The volume carries real ownership, so clear the flag on the root mount.
++	 */
++	{
++		mount_t rootfs = vnode_mount(rootvnode);
++
++		if (rootfs && (vfs_flags(rootfs) & MNT_RDONLY)) {
++			int uerr = houji_rd2_try_mount(p, scratch, "", "apfs", "/", MNT_UPDATE);
++			printf("HOUJI-OWN-FIX: remount err=%d flags=0x%x\n", uerr,
++			    rootfs ? vfs_flags(rootfs) : 0);
++		}
++		if (rootfs && (vfs_flags(rootfs) & MNT_IGNORE_OWNERSHIP)) {
++			vfs_clearflags(rootfs, MNT_IGNORE_OWNERSHIP);
++			printf("HOUJI-OWN: cleared MNT_IGNORE_OWNERSHIP, flags now 0x%x\n",
++			    vfs_flags(rootfs));
++		} else {
++			printf("HOUJI-OWN: root flags 0x%x (ignore-ownership not set)\n",
++			    rootfs ? vfs_flags(rootfs) : 0);
++		}
++		if (rootfs && (vfs_flags(rootfs) & MNT_RDONLY)) {
++			vfs_clearflags(rootfs, MNT_RDONLY);
++			printf("HOUJI-ROOTFIX: forced writable flags=0x%x\n",
++			    vfs_flags(rootfs));
++		}
++	}
++	houji_own_run();
++	/* HOUJI-FB: publish the display nub once the platform is up. */
++	{
++		extern void houji_fb_bootstrap(void);
++		houji_fb_bootstrap();
++	}
++	if ((error = copyout(environment, scratch + 0x400, strlen(environment) + 1)) != 0 ||
++	    (error = copyout(fallback, scratch + 0x480, strlen(fallback) + 1)) != 0 ||
++	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) {
++		return error;
++	}
++	{
++		extern void native_ufs_boot_progress(void);
++		native_ufs_boot_progress();
++	}
++	*envp = scratch + 0x500;
++	return 0;
++}
++
+ void
+ load_init_program(proc_t p)
+ {
+@@ -7183,6 +7966,23 @@ load_init_program(proc_t p)
+ 	}
+ #endif
+ 
++	{
++		user_addr_t rd2_envp = USER_ADDR_NULL;
++		if (houji_rd2_mount(p, (user_addr_t)scratch_addr, &rd2_envp) == 0) {
++			if (rd2_envp != USER_ADDR_NULL) {
++				init_envp = rd2_envp;
++			}
++		} else {
++			printf("HOUJI-RD2: continuing without the SystemOS mount\n");
++		}
++	}
++	{
++		extern void nx769j_gpu_start(void) __attribute__((weak));
++		if (nx769j_gpu_start != 0) {
++			nx769j_gpu_start();
++		}
++	}
++
+ 	error = ENOENT;
+ 	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);

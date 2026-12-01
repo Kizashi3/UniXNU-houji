@@ -1,0 +1,20 @@
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 4c1edf1..05c89b2 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1244,9 +1244,15 @@ vcputc_options(char c, __unused bool poll)
+ 	}
+ }
+ 
++/* HOUJI: set once the Sweet framebuffer presents its first GUI frame. */
++extern int houji_console_muted;
++
+ void
+ vcputc(char c)
+ {
++	if (houji_console_muted) {
++		return;
++	}
+ 	vcputc_options(c, false);
+ }
+ 
