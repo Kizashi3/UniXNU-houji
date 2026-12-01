@@ -3130,7 +3130,7 @@ diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,399 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
@@ -3148,6 +3148,10 @@ new file mode 100644
 +    if(!p || bytes<14 || bytes>GWN_FRAME_BYTES || !r->powered || r->disconnect_pending ||
 +       __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
 +    if(p[12]==0x88 && p[13]==0x8e) {
++        IOLog("HOUJI WIFI EAPOL-RX: bytes=%zu mac_ok=%u bssid_ok=%u sec=%u mapped=%u phase=%u q=%u info=0x%04x\n",
++            bytes,(unsigned)gwd_same(p,r->mac),(unsigned)gwd_same(p+6,r->station.request.bss.bssid),
++            r->station.request.security,r->station.peer_mapped,r->station.phase,r->eapol_queue.count,
++            bytes>=21?gwr_be16(p+19):0u);
 +        if(!r->station.request.security || !r->station.peer_mapped || !gwd_same(p,r->mac) || !gwd_same(p+6,r->station.request.bss.bssid))return 1;
 +        if(gwn_enqueue(&r->eapol_queue,p,bytes))return 0;
 +    } else if(r->dp.authorized && r->interface && ((p[0]&1) || gwd_same(p,r->mac))) {
@@ -3157,6 +3161,10 @@ new file mode 100644
 +}
 +static void gd_complete(void *v,uint32_t token,unsigned status) {
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;if(status)r->net_tx_errors++;
++    if(r->station.phase==GWT_KEY_WAIT || status) {
++        IOLog("HOUJI WIFI TX-COMP: tok=%u st=%u tx_p=%u bad=%u info0=0x%08x info1=0x%08x\n",
++            (unsigned)token,status,r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_first,(unsigned)r->dp.tx_info_second);
++    }
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +    if(token && token==r->m4_tx_token)r->m4_tx_completion=status+1;
 +#else
@@ -3213,6 +3221,14 @@ new file mode 100644
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
 +    IOLog("HOUJI WIFI NETWORK: phase=%u error=%u status=%u peer_mapped=%u authorized=%u\n",
 +        phase,error,r->station.status,r->station.peer_mapped,r->station.authorized);
++    if(phase==GWT_KEY_WAIT || phase==GWT_RUN || phase==GWT_STOPPING || phase==GWT_FAILED) {
++        IOLog("HOUJI WIFI DP-STAT: phase=%u rsn_ph=%u rsn_err=%u sae_ph=%u rx=%u drop=%u dmask=0x%x rxerr=%u rxerr_last=0x%x crypto=0x%x tx=%u bad=%u tx0=0x%08x tx1=0x%08x htt=0x%x ast=%u/%u\n",
++            phase,r->rsn.phase,r->rsn.error,r->security.sae.phase,
++            r->dp.rx_packets,r->dp.rx_dropped,r->dp.rx_drop_mask,
++            r->dp.rx_error_ring_packets,(unsigned)r->dp.rx_error_ring_last,(unsigned)r->dp.rx_crypto_reject,
++            r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_first,(unsigned)r->dp.tx_info_second,
++            r->dp.last_htt_type,r->dp.ast_index,r->dp.ast_hash);
++    }
 +    /* RUN can recur for the current AP during GTK rekey while a replacement
 +     * request is still selecting/scanning/leaving. Only the connection which
 +     * has actually entered the station state machine can complete its join.
@@ -3252,6 +3268,7 @@ new file mode 100644
 +        if(gw_pump(r,1000)){error=GWD_TRANSPORT;break;}
 +    }
 +    gwn_clear(frame,sizeof(frame));
++    unsigned m4c=0;
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +    if(!error && bytes>=99 && gwr_be16(eapol+5)==0x030a) {
 +        r->m4_tx_token=token;r->m4_tx_completion=0;
@@ -3260,16 +3277,20 @@ new file mode 100644
 +              !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +            if(gw_pump(r,1000))break;
 +        }
-+        error=r->m4_tx_completion==1?GWD_OK:GWD_TRANSPORT;
++        m4c=r->m4_tx_completion;
++        error=m4c==1?GWD_OK:GWD_TRANSPORT;
 +        r->m4_tx_token=0;
 +    }
 +#endif
++    IOLog("HOUJI WIFI EAPOL-TX: bytes=%zu info=0x%04x rc=%d m4c=%u dp_err=%u diag=0x%x tx_p=%u bad=%u\n",
++        bytes,bytes>=7?gwr_be16(eapol+5):0u,error,m4c,r->dp.error,r->dp.diag,r->dp.tx_packets,r->dp.tx_bad);
 +    return error;
 +}
 +static int gr_install(void *v,unsigned index,unsigned pairwise,uint64_t rsc,const uint8_t key[16]) {
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;struct gwt_key k;
 +    k.index=index;k.pairwise=pairwise;k.rsc=rsc;gwq_copy(k.data,key,16);
 +    int error=gwt_install_key(&r->station,&k);
++    IOLog("HOUJI WIFI KEY-INST: idx=%u pw=%u rc=%d\n",index,pairwise,error);
 +    if(!error && pairwise && r->station.request.pmf){gwq_copy(r->security.ptk,key,16);r->security.pending_ptk=1;}
 +    gwn_clear(&k,sizeof(k));return error;
 +}
@@ -3337,14 +3358,19 @@ new file mode 100644
 +    struct gwr_security security={};security.sae=r->station.request.security==GWT_WPA3_SAE;security.pmf=r->station.request.pmf;security.h2e=r->station.request.h2e;
 +    security.hmac_sha256=gsa_crypto_hmac;security.cmac=gpm_crypto_cmac;security.install_igtk=gns_igtk;
 +    int error=gwr_init_secure(&r->rsn,&ops,&security,r->join.pmk,r->mac,b->bssid,assoc_ie,assoc_bytes,ap_ie,ap_bytes);
-+    gwn_clear(association,sizeof(association));
-+    gwn_clear(&r->join,sizeof(r->join));
 +    if(!error) {
 +        r->rsn_started=1;
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +        r->rsn.send_m4_before_ptk=!security.sae;
 +#endif
 +    }
++    IOLog("HOUJI WIFI RSN-INIT: err=%d sae=%u pmf=%u h2e=%u assoc_rsn=%zu ap_rsn=%zu m4_first=%u ap0=%02x%02x%02x%02x ap1=%02x%02x%02x%02x ap2=%02x%02x%02x%02x\n",
++        error,(unsigned)security.sae,(unsigned)security.pmf,(unsigned)security.h2e,assoc_bytes,ap_bytes,error?0u:(unsigned)r->rsn.send_m4_before_ptk,
++        ap_bytes>16?(unsigned)ap_ie[16]:0u,ap_bytes>17?(unsigned)ap_ie[17]:0u,ap_bytes>18?(unsigned)ap_ie[18]:0u,ap_bytes>19?(unsigned)ap_ie[19]:0u,
++        ap_bytes>20?(unsigned)ap_ie[20]:0u,ap_bytes>21?(unsigned)ap_ie[21]:0u,ap_bytes>22?(unsigned)ap_ie[22]:0u,ap_bytes>23?(unsigned)ap_ie[23]:0u,
++        ap_bytes>24?(unsigned)ap_ie[24]:0u,ap_bytes>25?(unsigned)ap_ie[25]:0u,ap_bytes>26?(unsigned)ap_ie[26]:0u,ap_bytes>27?(unsigned)ap_ie[27]:0u);
++    gwn_clear(association,sizeof(association));
++    gwn_clear(&r->join,sizeof(r->join));
 +    return error;
 +}
 +#include "houji_wifi_session_impl.h"
@@ -3361,7 +3387,12 @@ new file mode 100644
 +    for(unsigned i=0;i<8 && r->eapol_queue.count && r->rsn_started &&
 +        (r->station.phase==GWT_KEY_WAIT || r->station.phase==GWT_RUN);i++) {
 +        const struct gwn_packet *p=gwn_front(&r->eapol_queue);
-+        (void)gwr_receive(&r->rsn,p->data+6,p->data+14,p->bytes-14);
++        const uint8_t *ef=p->data+14;size_t eb=p->bytes-14;
++        int rrc=gwr_receive(&r->rsn,p->data+6,ef,eb);
++        IOLog("HOUJI WIFI RSN-RX: bytes=%zu ver=%u type=%u desc=%u info=0x%04x klen=%u kdlen=%u rc=%d rsn_ph=%u rsn_err=%u\n",
++            eb,eb>0?ef[0]:0u,eb>1?ef[1]:0u,eb>4?ef[4]:0u,
++            eb>=7?gwr_be16(ef+5):0u,eb>=9?gwr_be16(ef+7):0u,eb>=99?gwr_be16(ef+97):0u,
++            rrc,r->rsn.phase,r->rsn.error);
 +        gwn_pop(&r->eapol_queue);
 +    }
 +    if(r->rsn_started && (r->station.phase==GWT_KEY_WAIT || r->station.phase==GWT_RUN)) {
@@ -5340,7 +5371,7 @@ diff --git a/iokit/Kernel/arm/houji_wifi_session_impl.h b/iokit/Kernel/arm/houji
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,156 @@
 +/* Worker-only connection scheduling. A live profile is a volatile session
 + * credential, never a disk store. Explicit leave/power-off erases it. */
 +static void gn_forget_profile(houji_wifi_runtime *r) {
@@ -5475,6 +5506,12 @@ new file mode 100644
 +            if(!r->join_automatic){
 +                gwn_clear(&r->profile,sizeof(r->profile));r->profile=r->join;r->profile_valid=1;r->profile_connected=0;
 +            }
++            IOLog("HOUJI WIFI JOIN: sec=%u pmf=%u h2e=%u freq=%u cap=0x%x rates=%u has_pmk=%u pw_len=%u rsn_in=%u ie=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
++                (unsigned)r->join_request.security,(unsigned)r->join_request.pmf,(unsigned)r->join_request.h2e,
++                (unsigned)r->join_request.bss.frequency,(unsigned)r->join_request.bss.capability,(unsigned)r->join_request.bss.rate_count,
++                (unsigned)r->join.has_pmk,(unsigned)r->join.password_bytes,(unsigned)r->join.rsn_bytes,(unsigned)r->join_request.bss.ie_bytes,
++                (unsigned)r->join_request.bss.bssid[0],(unsigned)r->join_request.bss.bssid[1],(unsigned)r->join_request.bss.bssid[2],
++                (unsigned)r->join_request.bss.bssid[3],(unsigned)r->join_request.bss.bssid[4],(unsigned)r->join_request.bss.bssid[5]);
 +            error=gns_prepare(r);if(!error)error=gwt_connect(&r->station,&r->join_request);
 +        }
 +        if(!r->join_request.security)gwn_clear(&r->join,sizeof(r->join));
