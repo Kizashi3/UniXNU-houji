@@ -6,7 +6,7 @@ index f9a166f..ce915c9 100644
  		assert(kr == KERN_SUCCESS);
  	}
  
-+#if DEVELOPMENT || DEBUG
++#if 0
 +	if (ip_kotype(port) == IKOT_TASK_CONTROL) {
 +		printf("HOUJI-SETPORT: task kobj id=%d kr=%d ret=%d\n",
 +		    request_msgh_id, kr,

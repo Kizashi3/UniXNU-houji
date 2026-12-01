@@ -58,7 +58,7 @@ void houjiBoostCpuEpssOnce()
 	volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(ml_io_map(0x17d91000ULL, 0x4000));
 	if (!base) return;
 	gEpssBase = base;
-	static const uint32_t targets[4] = {118, 154, 172, 164};
+	static const uint32_t targets[4] = {110, 148, 150, 148};
 	static const uint32_t counts[4] = {2, 2, 1, 3};
 	for (unsigned d = 0; d < 4; ++d) {
 		volatile uint32_t *dom = reinterpret_cast<volatile uint32_t *>(base + (d << 12));
@@ -198,12 +198,6 @@ publish()
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
 	gClock = commandClock();
 	progress(0xc1);
-	native_adreno_io_coherent = 1;
-	native_adreno_owned_coherent = 1;
-	native_adreno_walk_coherent[0] = 1;
-	__asm__ volatile("dsb ishst" ::: "memory");
-	IOLog("HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)\n");
-	houjiBoostCpuEpssOnce();
 	const IOReturn published = attached ? attached :
 	    native_adreno_publish(vm, &gSubmit, ring, &gClock, timer ? nullptr : &gTimer, &gInfo, ias, 40);
 	say("publish: submit %x timer %x ias %u va %llx -> %x", unsigned(attached), unsigned(timer), ias,
@@ -211,6 +205,12 @@ publish()
 	if (published) {
 		return false;
 	}
+	native_adreno_io_coherent = 1;
+	native_adreno_owned_coherent = 1;
+	native_adreno_walk_coherent[0] = 1;
+	__asm__ volatile("dsb ishst" ::: "memory");
+	IOLog("HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)\n");
+	houjiBoostCpuEpssOnce();
 	progress(0xc2);
 	AGXAccelerator *accelerator = new AGXAccelerator;
 	if (!accelerator || !accelerator->init()) {

@@ -6902,7 +6902,7 @@ diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1147 @@
+@@ -0,0 +1,1152 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -7991,6 +7991,7 @@ new file mode 100644
 +    if(!a)return kIOReturnBadArgument;
 +    size_t direct_capacity=a->structureOutputSize;
 +    a->structureOutputSize=0;
++    if(a->structureOutputDescriptor)a->structureOutputDescriptorSize=0;
 +    if(a->scalarInputCount || a->scalarOutputCount)return kIOReturnBadArgument;
 +    if(selector==1 || selector==5) {
 +        if(a->structureInputSize || a->structureInputDescriptor || direct_capacity!=1 || !a->structureOutput || a->structureOutputDescriptor)return kIOReturnBadArgument;
@@ -8009,13 +8010,13 @@ new file mode 100644
 +       (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
 +    uint8_t *owned_input=NULL;const uint8_t *input=(const uint8_t *)a->structureInput;
 +    if(a->structureInputDescriptor) {
-+        IOReturn prep=a->structureInputDescriptor->prepare(kIODirectionIn);
++        IOReturn prep=a->structureInputDescriptor->prepare(kIODirectionOut);
 +        if(prep!=kIOReturnSuccess)return prep;
 +        owned_input=(uint8_t *)IOMalloc(n);
-+        if(!owned_input){a->structureInputDescriptor->complete(kIODirectionIn);return kIOReturnNoMemory;}
++        if(!owned_input){a->structureInputDescriptor->complete(kIODirectionOut);return kIOReturnNoMemory;}
 +        if(a->structureInputDescriptor->readBytes(0,owned_input,n)!=n){
-+            a->structureInputDescriptor->complete(kIODirectionIn);gw_free_request(owned_input,n);return kIOReturnBadArgument;}
-+        a->structureInputDescriptor->complete(kIODirectionIn);
++            a->structureInputDescriptor->complete(kIODirectionOut);gw_free_request(owned_input,n);return kIOReturnBadArgument;}
++        a->structureInputDescriptor->complete(kIODirectionOut);
 +        input=owned_input;
 +    }
 +    struct gwi_request q;if(!gwi_decode(input,n,&q)){
@@ -8028,10 +8029,10 @@ new file mode 100644
 +    if(!provider){if(owned_input)gw_free_request(owned_input,n);return kIOReturnNotReady;}
 +    uint8_t *owned_output=NULL;uint8_t *buffer=(uint8_t *)a->structureOutput;
 +    if(a->structureOutputDescriptor) {
-+        IOReturn prep=a->structureOutputDescriptor->prepare(kIODirectionOut);
++        IOReturn prep=a->structureOutputDescriptor->prepare(kIODirectionIn);
 +        if(prep!=kIOReturnSuccess){if(owned_input)gw_free_request(owned_input,n);return prep;}
 +        owned_output=out?(uint8_t *)IOMallocZero(out):NULL;
-+        if(out&&!owned_output){a->structureOutputDescriptor->complete(kIODirectionOut);
++        if(out&&!owned_output){a->structureOutputDescriptor->complete(kIODirectionIn);
 +            if(owned_input)gw_free_request(owned_input,n);return kIOReturnNoMemory;}
 +        buffer=owned_output;
 +    }
@@ -8043,10 +8044,14 @@ new file mode 100644
 +        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
 +    }
 +    if(a->structureOutputDescriptor){
-+        IOReturn completion=a->structureOutputDescriptor->complete(kIODirectionOut);
++        IOReturn completion=a->structureOutputDescriptor->complete(kIODirectionIn);
 +        if(result==kIOReturnSuccess && completion!=kIOReturnSuccess)result=completion;
 +    }
-+    if(result==kIOReturnSuccess){cursor=next_cursor;a->structureOutputSize=(uint32_t)used;}
++    if(result==kIOReturnSuccess){
++        cursor=next_cursor;
++        if(a->structureOutputDescriptor)a->structureOutputDescriptorSize=(uint32_t)used;
++        else a->structureOutputSize=(uint32_t)used;
++    }
 +    if(owned_output)gw_free_request(owned_output,out);if(owned_input)gw_free_request(owned_input,n);return result;
 +}
 +#endif
@@ -29110,113 +29115,113 @@ diff --git a/libkern/crypto/houji_wifi_sae_ccopy.c b/libkern/crypto/houji_wifi_s
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ccopy.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/ccopy.c"
 diff --git a/libkern/crypto/houji_wifi_sae_dec32be.c b/libkern/crypto/houji_wifi_sae_dec32be.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_dec32be.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/dec32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_ec_p256_m31.c b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/ec/ec_p256_m31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_enc32be.c b/libkern/crypto/houji_wifi_sae_enc32be.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_enc32be.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/enc32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_add.c b/libkern/crypto/houji_wifi_sae_i31_add.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_add.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_add.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_bitlen.c b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_bitlen.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decmod.c b/libkern/crypto/houji_wifi_sae_i31_decmod.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decmod.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decmod.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decode.c b/libkern/crypto/houji_wifi_sae_i31_decode.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decode.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decred.c b/libkern/crypto/houji_wifi_sae_i31_decred.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decred.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decred.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_encode.c b/libkern/crypto/houji_wifi_sae_i31_encode.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_encode.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_encode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_modpow.c b/libkern/crypto/houji_wifi_sae_i31_modpow.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_modpow.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_modpow.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_montmul.c b/libkern/crypto/houji_wifi_sae_i31_montmul.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_montmul.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_montmul.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_muladd.c b/libkern/crypto/houji_wifi_sae_i31_muladd.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_muladd.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_muladd.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_ninv31.c b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_ninv31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_rshift.c b/libkern/crypto/houji_wifi_sae_i31_rshift.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_rshift.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_rshift.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_sub.c b/libkern/crypto/houji_wifi_sae_i31_sub.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_sub.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_sub.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_tmont.c b/libkern/crypto/houji_wifi_sae_i31_tmont.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_tmont.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_tmont.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i32_div32.c b/libkern/crypto/houji_wifi_sae_i32_div32.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i32_div32.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i32_div32.c"
 diff --git a/libkern/crypto/houji_wifi_sae_sha2small.c b/libkern/crypto/houji_wifi_sae_sha2small.c
 new file mode 100644
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_sha2small.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/hash/sha2small.c"

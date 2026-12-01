@@ -112,3 +112,20 @@ index 0bb45c5..19d11ee 100644
  
  /* should local (non-chroot) shared regions persist when no task uses them ? */
  int shared_region_persistence = 0;      /* no by default */
+diff --git a/osfmk/vm/vm_shared_region.h b/osfmk/vm/vm_shared_region.h
+index d6fe5c2..d6ef852 100644
+--- a/osfmk/vm/vm_shared_region.h
++++ b/osfmk/vm/vm_shared_region.h
+@@ -65,11 +65,7 @@ extern struct vm_shared_region *primary_system_shared_region;
+ #define SHARED_REGION_TRACE_INFO_LVL            2 /* trace all events */
+ #define SHARED_REGION_TRACE_DEBUG_LVL           3 /* extra traces for debug */
+ #define SHARED_REGION_TRACE(level, args)                \
+-	MACRO_BEGIN                                     \
+-	if (shared_region_trace_level >= level) {       \
+-	        printf args;                            \
+-	}                                               \
+-	MACRO_END
++	MACRO_BEGIN MACRO_END
+ #define SHARED_REGION_TRACE_NONE(args)
+ #define SHARED_REGION_TRACE_ERROR(args)                         \
+ 	MACRO_BEGIN                                             \
