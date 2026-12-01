@@ -35,6 +35,10 @@ DISABLED = (
     'com.apple.iconservices.iconservicesagent',
     'com.apple.mobileactivationd',
 )
+WATCHDOG_ONLY = (
+    'com.apple.watchdogd',
+    'com.apple.datamigrator',
+)
 MINI = (
     'ShouldRunDiagnosticsMiniBuddy',
     'ShouldRunHSA2MiniBuddy',
@@ -60,8 +64,9 @@ def merge_pref(root, name, values):
 
 
 def main():
-    args = [x for x in sys.argv[1:] if x != '--keep-services']
+    args = [x for x in sys.argv[1:] if x not in ('--keep-services', '--watchdog-only')]
     keep_services = '--keep-services' in sys.argv[1:]
+    watchdog_only = '--watchdog-only' in sys.argv[1:]
     if len(args) != 2:
         sys.exit(__doc__)
     src, dst = Path(args[0]).resolve(), Path(args[1]).resolve()
@@ -158,9 +163,10 @@ def main():
                 stale.unlink()
             print('services kept complete')
         else:
+            labels = WATCHDOG_ONLY if watchdog_only else DISABLED
             (db / 'disabled.plist').write_bytes(plistlib.dumps(
-                {label: True for label in DISABLED}, fmt=plistlib.FMT_BINARY))
-            print('disabled', list(DISABLED))
+                {label: True for label in labels}, fmt=plistlib.FMT_BINARY))
+            print('disabled', list(labels))
     finally:
         subprocess.run(['hdiutil', 'detach', device], check=True)
     data = dst.read_bytes()
