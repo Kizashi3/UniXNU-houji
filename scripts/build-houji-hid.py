@@ -13,7 +13,7 @@ record = json.loads(recipe.read_text().strip().rstrip(","))
 src_dir = ROOT / "drivers/HoujiHID"
 out = ROOT / "build/houji-hid"
 out.mkdir(parents=True, exist_ok=True)
-names = ["IOHIDEvent.cpp", "IOHIDEventServiceQueue.cpp", "IOHIDEventServiceUserClient.cpp", "SweetHID.cpp", "HoujiNativeTouch.cpp"]
+names = ["IOHIDEvent.cpp", "IOHIDEventServiceQueue.cpp", "IOHIDEventServiceUserClient.cpp", "SweetHID.cpp", "HoujiNativeTouch.cpp", "HoujiPmicButtons.cpp", "HoujiPanelPower.cpp"]
 def verify_native_vtable(source, manifest):
     image = source.read_bytes()
     if struct.unpack_from("<IIII", image) != (0xfeedfacf, 0x0100000c, 0, 1):
@@ -108,6 +108,10 @@ for name in names:
         subprocess.run(["xcrun", "clang", "-target", "arm64-apple-ios17.0", "-c",
                         src_dir / "iohiddevice-bindings.S", "-o", bindings], check=True)
         objects.append(str(bindings))
+        edge = out / "houji-edge-latch.o"
+        subprocess.run(["xcrun", "clang", "-target", "arm64-apple-ios17.0", "-c",
+                        src_dir / "houji-edge-latch.S", "-o", edge], check=True)
+        objects.append(str(edge))
         obj = late
     objects.append(str(obj))
 archive = out / "libHoujiHID.a"

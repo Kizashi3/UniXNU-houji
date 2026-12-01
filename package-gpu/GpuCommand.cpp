@@ -198,7 +198,7 @@ int ringAcquire(void *, volatile uint32_t *, size_t)
 uint64_t ringNow(void *) { return nowUs(); }
 int ringIdle(void *)
 {
-	IODelay(20);
+	IODelay(150);
 	return 0;
 }
 

@@ -13,6 +13,7 @@
 // Device facts for Turnip (NativeAdrenoAbiDeviceInfo): chip 0x43051401, GMEM 3 MiB at 16 MiB, UCHE trap base, UBWC 4.0 with
 // highest bank bit 16, swizzle levels 2 and 3, eight-channel macrotiles (a6xx_calc_ubwc_config, a740 family, Linux v6.16).
 #include <IOKit/IOLib.h>
+#include <mach/vm_types.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -33,6 +34,108 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit
 extern "C" IOReturn native_adreno_new_user_client(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **,
     unsigned);
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed);
+extern "C" {
+extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_walk_coherent[3];
+extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+void houji_phasegov_tick(void);
+uint32_t native_adreno_present_capture_fence(void);
+int native_adreno_present_begin_frame(uint32_t fence);
+void native_adreno_present_end(void);
+}
+
+namespace {
+volatile uint8_t *gEpssBase = nullptr;
+uint32_t gPhaseGovSaved = 0;
+uint32_t gPhaseGovTicks = 0;
+uint32_t gPhaseGovBaseIdx[3] = {0, 0, 0}; /* domains 1, 2, 3 */
+
+void houjiBoostCpuEpssOnce()
+{
+	if (gEpssBase) return;
+	volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(ml_io_map(0x17d91000ULL, 0x4000));
+	if (!base) return;
+	gEpssBase = base;
+	static const uint32_t targets[4] = {118, 154, 172, 164};
+	static const uint32_t counts[4] = {2, 2, 1, 3};
+	for (unsigned d = 0; d < 4; ++d) {
+		volatile uint32_t *dom = reinterpret_cast<volatile uint32_t *>(base + (d << 12));
+		if (!(dom[0] & 1u)) continue;
+		const uint32_t oldMult = dom[0x20 / 4] & 0xffu;
+		uint32_t prevMult = 0;
+		uint32_t bestIdx = 0;
+		for (unsigned i = 0; i < 40; ++i) {
+			const uint32_t entry = dom[0x100 / 4 + i];
+			if ((entry >> 30) == 0) break;
+			const uint32_t mult = entry & 0xffu;
+			if (mult <= prevMult) break;
+			prevMult = mult;
+			if (mult > targets[d]) break;
+			bestIdx = i;
+		}
+		const uint32_t votes = (dom[0xb0 / 4] & 1u) ? counts[d] : 1u;
+		for (unsigned c = 0; c < votes; ++c) {
+			dom[0x320 / 4 + c] = bestIdx;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		IODelay(500);
+		const uint32_t newMult = dom[0x20 / 4] & 0xffu;
+		IOLog("HOUJI-CPUF: d=%u old=%u new=%u idx=%u\n",
+		      d, oldMult * 19200u, newMult * 19200u, bestIdx);
+	}
+}
+} // namespace
+
+extern "C" void houji_phasegov_tick(void)
+{
+	volatile uint8_t *base = gEpssBase;
+	if (!base) return;
+	if (!gPhaseGovSaved) {
+		static const uint32_t offs[3] = {0x1320u, 0x2320u, 0x3320u};
+		for (unsigned i = 0; i < 3; ++i) {
+			const uint32_t idx = *reinterpret_cast<volatile uint32_t *>(base + offs[i]);
+			if (idx < 10u) return;
+			gPhaseGovBaseIdx[i] = idx;
+		}
+		gPhaseGovSaved = 1;
+	}
+	++gPhaseGovTicks;
+	const uint32_t drop = (gPhaseGovTicks >= 20u) ? 10u : 0u;
+	const uint32_t i1 = gPhaseGovBaseIdx[0] - drop;
+	const uint32_t i2 = gPhaseGovBaseIdx[1] - drop;
+	const uint32_t i3 = gPhaseGovBaseIdx[2] - drop;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x1320u) = i1;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x1324u) = i1;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x2320u) = i2;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x3320u) = i3;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x3324u) = i3;
+	*reinterpret_cast<volatile uint32_t *>(base + 0x3328u) = i3;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" uint32_t native_adreno_present_capture_fence(void)
+{
+	uint32_t submitted = 0, completed = 0;
+	if (!native_adreno_fences(&submitted, &completed)) return 0;
+	return submitted;
+}
+
+extern "C" int native_adreno_present_begin_frame(uint32_t fence)
+{
+	uint32_t submitted = 0, completed = 0;
+	if (!native_adreno_fences(&submitted, &completed) || fence == 0) return 1;
+	for (unsigned i = 0; i < 160 && (int32_t)(completed - fence) < 0; ++i) {
+		IODelay(100);
+		if (!native_adreno_fences(&submitted, &completed)) break;
+	}
+	return 1;
+}
+
+extern "C" void native_adreno_present_end(void)
+{
+}
 
 // Apple's base of every GPU accelerator, as iOS 16's Metal discovery matches it. Empty: Metal only reads its properties
 // and opens it; the opens are served by the subclass.
@@ -95,6 +198,12 @@ publish()
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
 	gClock = commandClock();
 	progress(0xc1);
+	native_adreno_io_coherent = 1;
+	native_adreno_owned_coherent = 1;
+	native_adreno_walk_coherent[0] = 1;
+	__asm__ volatile("dsb ishst" ::: "memory");
+	IOLog("HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)\n");
+	houjiBoostCpuEpssOnce();
 	const IOReturn published = attached ? attached :
 	    native_adreno_publish(vm, &gSubmit, ring, &gClock, timer ? nullptr : &gTimer, &gInfo, ias, 40);
 	say("publish: submit %x timer %x ias %u va %llx -> %x", unsigned(attached), unsigned(timer), ias,

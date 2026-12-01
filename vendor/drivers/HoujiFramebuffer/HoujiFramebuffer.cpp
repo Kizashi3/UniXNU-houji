@@ -1753,6 +1753,57 @@ houjiTouchBitTransfer(volatile uint8_t *tlmm, const uint8_t *tx, uint8_t *rx, un
 	houjiTouchBitDelay();
 }
 
+static void
+houjiTouchFastRead(volatile uint8_t *tlmm, uint8_t *rx, unsigned max_len)
+{
+	volatile uint32_t *cs   = (volatile uint32_t *)(tlmm + 0x1000ULL * 51 + 4);
+	volatile uint32_t *clk  = (volatile uint32_t *)(tlmm + 0x1000ULL * 50 + 4);
+	volatile uint32_t *mosi = (volatile uint32_t *)(tlmm + 0x1000ULL * 49 + 4);
+	volatile uint32_t *miso = (volatile uint32_t *)(tlmm + 0x1000ULL * 48 + 4);
+
+	/* SPI Mode 0: MOSI=0, CLK=0 before asserting CS LOW. */
+	*mosi = *mosi & ~2u;
+	uint32_t clk_lo = *clk & ~2u;
+	uint32_t clk_hi = clk_lo | 2u;
+	*clk = clk_lo;
+
+	/* Assert CS LOW + two hardware TLMM readbacks (~500 ns CS-to-CLK setup). */
+	*cs = *cs & ~2u;
+	(void)*cs;
+	(void)*cs;
+
+	unsigned target_len = 4;
+	bool hdr_checked = false;
+	for (unsigned idx = 0; idx < target_len; ) {
+		uint8_t in = 0;
+		for (unsigned b = 0; b < 8; b++) {
+			*clk = clk_hi;
+			(void)*clk;
+			uint32_t bit = *miso & 1u;
+			in = (uint8_t)(((unsigned)in << 1) | bit);
+			*clk = clk_lo;
+			(void)*clk;
+		}
+		rx[idx++] = in;
+		if (idx == target_len && !hdr_checked) {
+			hdr_checked = true;
+			if (rx[0] == 0xa5 && rx[1] != 0x00 && rx[1] != 0x02 && rx[1] != 0xff) {
+				unsigned payload_len = (unsigned)rx[2] | ((unsigned)rx[3] << 8);
+				if (payload_len > 0) {
+					unsigned total = payload_len + 8u;
+					if (total > max_len) {
+						total = max_len;
+					}
+					target_len = total;
+				}
+			}
+		}
+	}
+
+	*cs = *cs | 2u;
+	(void)*cs;
+}
+
 static int
 houjiTouchBitFrame(volatile uint8_t *tlmm, uint8_t *buf, unsigned size, const char *tag)
 {
@@ -1823,15 +1874,17 @@ houjiTouchBitBang(void)
 	unsigned idle = 0, touch = 0;
 	unsigned lastFinger = 0, lastX = 0, lastY = 0;
 	bool lastDown = false;
-	for (unsigned n = 0; n < 3500; n++) {
-		memset(frame, 0xcc, sizeof(frame));
-		houjiTouchBitTransfer(tlmm, nullptr, frame, sizeof(frame));
+	for (unsigned n = 0; ; n++) {
+		memset(frame, 0xcc, 128);
+		houjiTouchFastRead(tlmm, frame, sizeof(frame));
 		if (frame[0] == 0xa5) {
 			unsigned len = frame[2] | ((unsigned)frame[3] << 8);
 			if (frame[1] == 0x11) {
 				touch++;
 				unsigned active = len > 17 ? frame[4 + 17] : 0;
-				HOUJI_FB_LOG("touch v46: TOUCH%u len=%u active=%u", touch, len, active);
+				if (touch <= 4) {
+					HOUJI_FB_LOG("touch v46: TOUCH%u len=%u active=%u", touch, len, active);
+				}
 				if (useNativeTouch) {
 					houji_native_touch_report(frame, sizeof(frame));
 				} else if (len >= 27 && active > 0) {
@@ -1852,20 +1905,16 @@ houjiTouchBitBang(void)
 					HOUJI_FB_LOG("touch v46: HID up f=%u", lastFinger);
 					lastDown = false;
 				}
-				for (unsigned i = 0; i + 3 < len && i < 64; i += 4) {
-					HOUJI_FB_LOG("touch v46: tdata[%u]=%02x %02x %02x %02x", i,
-					    frame[4 + i], frame[5 + i], frame[6 + i], frame[7 + i]);
-				}
 			} else if (frame[1] != 0x00 && frame[1] != 0xc0) {
 				HOUJI_FB_LOG("touch v46: report%u code=%02x len=%u", n, frame[1], len);
 			} else if (frame[1] == 0x00) {
 				idle++;
-				if ((idle % 500) == 0) {
+				if ((idle & 0xfffu) == 0) {
 					HOUJI_FB_LOG("touch v46: idle=%u touch=%u", idle, touch);
 				}
 			}
 		}
-		IOSleep(50);
+		IOSleep(2);
 	}
 	if (useNativeTouch) {
 		houji_native_touch_release();

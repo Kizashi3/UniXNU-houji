@@ -10,7 +10,7 @@ index 8bba078..ffcbe53 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,797 @@ static const char * init_programs[] = {
+@@ -7138,6 +7139,812 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -258,9 +258,11 @@ index 8bba078..ffcbe53 100644
 +		struct vnode_attr va;
 +
 +		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
 +		VATTR_WANTED(&va, va_uid);
 +		VATTR_WANTED(&va, va_gid);
 +		VATTR_WANTED(&va, va_mode);
++		VATTR_SET(&va, va_data_size, len);
 +		VATTR_SET(&va, va_uid, uid);
 +		VATTR_SET(&va, va_gid, gid);
 +		VATTR_SET(&va, va_mode, mode);
@@ -282,6 +284,16 @@ index 8bba078..ffcbe53 100644
 +	    "<plist version=\"1.0\"><dict>"
 +	    "<key>com.apple.watchdogd</key><true/>"
 +	    "<key>com.apple.datamigrator</key><true/>"
++	    "<key>com.apple.CommCenter</key><true/>"
++	    "<key>com.apple.CommCenterMobileHelper</key><true/>"
++	    "<key>com.apple.CommCenterRootHelper</key><true/>"
++	    "<key>com.apple.searchd</key><true/>"
++	    "<key>com.apple.assetsd</key><true/>"
++	    "<key>com.apple.accessibility.axassetsd</key><true/>"
++	    "<key>com.apple.accessoryupdaterd</key><true/>"
++	    "<key>com.apple.voicemail.vmd</key><true/>"
++	    "<key>com.apple.bluetoothd</key><true/>"
++	    "<key>com.apple.fairplayd.H2</key><true/>"
 +	    "</dict></plist>\n";
 +	static const char purplebuddy[] = HOUJI_PLIST_HEADER
 +	    "<plist version=\"1.0\"><dict>"
@@ -311,8 +323,8 @@ index 8bba078..ffcbe53 100644
 +	    "<key>com.apple.purplebuddy</key><real>100</real></dict>"
 +	    "<key>MCForceShowCloudConfigurationUI</key><false/>"
 +	    "<key>SBDisableAutoDim</key><true/>"
-+	    "<key>SBDontDimOrLockOnAC</key><true/>"
-+	    "<key>SBDontLockEver</key><true/>"
++	    "<key>SBDontDimOrLockOnAC</key><false/>"
++	    "<key>SBDontLockEver</key><false/>"
 +	    "<key>SBDisableIdleSleep</key><true/>"
 +	    "</dict></plist>\n";
 +	static const char migration[] = HOUJI_PLIST_HEADER
@@ -347,6 +359,9 @@ index 8bba078..ffcbe53 100644
 +
 +	houji_write_data_file(
 +	    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
++	    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644);
++	houji_write_data_file(
++	    "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
 +	    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644);
 +	snprintf(path, sizeof(path), "%scom.apple.purplebuddy.plist", prefs);
 +	houji_write_data_file(path, purplebuddy, sizeof(purplebuddy) - 1,

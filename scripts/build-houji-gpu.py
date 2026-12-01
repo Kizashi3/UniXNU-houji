@@ -301,10 +301,20 @@ def main():
     shutil.copytree(UNIXNU / 'drivers/Adreno740', adreno, ignore=shutil.ignore_patterns('.git'))
     for patch in sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch')):
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
-    includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
+    smmu = OUT / 'armsmmu4k'
+    shutil.rmtree(smmu, ignore_errors=True)
+    shutil.copytree(kits / 'ArmSmmu4K', smmu, ignore=shutil.ignore_patterns('.git'))
+    live_c = smmu / 'ArmSmmu4KLive.c'
+    if live_c.is_file():
+        live_txt = live_c.read_text()
+        if 'changed<=ArmSmmu4KTlbPageLimit?' in live_txt:
+            live_txt = live_txt.replace('changed<=ArmSmmu4KTlbPageLimit?', '0?', 1)
+            live_c.write_text(live_txt)
+            print('HOUJI GPU: patched ArmSmmu4KLive.c for ASID-wide unmap TLBI')
+    includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', smmu, kits / 'AdrenoPM4', adreno]
     sources = [platform / 'ShengGmu.c', platform / 'ShengGmuCommandDb.c', PACKAGE / 'ShengGmuVotes.c', GEN / 'NX769JGpuFirmware.c']
     sources += [kits / 'AdrenoFirmware' / n for n in ('AdrenoHfi.c', 'AdrenoHfiStartup.c', 'AdrenoHfiVotes.c', 'AdrenoFirmware.c')]
-    sources += sorted((kits / 'ArmSmmu4K').glob('ArmSmmu4K*.c')) + [kits / 'AdrenoPM4/AdrenoPM4.c']
+    sources += sorted(smmu.glob('ArmSmmu4K*.c')) + [kits / 'AdrenoPM4/AdrenoPM4.c']
     wanted = json.loads((DEVICE / 'scripts/data/houji-adreno-inputs.json').read_text())['adreno740_sources']
     sources += [adreno / n for n in wanted] + [PACKAGE / 'GpuPower.cpp', PACKAGE / 'GpuCommand.cpp', PACKAGE / 'GpuPublish.cpp', PACKAGE / 'GpuKernelStubs.cpp']
     c_record = json.loads(C_RECIPE.read_text().strip().rstrip(','))

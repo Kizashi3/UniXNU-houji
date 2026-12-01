@@ -2,14 +2,6 @@ diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
 index d31a590..e2b0af6 100644
 --- a/osfmk/kern/ipc_tt.c
 +++ b/osfmk/kern/ipc_tt.c
-@@ -1960,6 +1960,7 @@ task_get_special_port_internal(
- 	case TASK_BOOTSTRAP_PORT:
- 		port = ipc_port_copy_send_mqueue(task->itk_bootstrap);
- 		itk_unlock(task);
-+		printf("HOUJI-SETPORT: get bootstrap task=%p port=%p\n", task, port);
- 		break;
- 
- 	case TASK_ACCESS_PORT:
 @@ -2169,6 +2170,8 @@ task_set_special_port(
  	}
  
