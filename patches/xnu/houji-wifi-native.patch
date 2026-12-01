@@ -6821,7 +6821,7 @@ diff --git a/iokit/Kernel/arm/GiuliaWiFi.cpp b/iokit/Kernel/arm/GiuliaWiFi.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/GiuliaWiFi.cpp
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1036 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Ace 5 WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -7821,8 +7821,13 @@ new file mode 100644
 +       (!a->structureOutputDescriptor && out && !a->structureOutput))return kIOReturnBadArgument;
 +    uint8_t *owned_input=NULL;const uint8_t *input=(const uint8_t *)a->structureInput;
 +    if(a->structureInputDescriptor) {
-+        owned_input=(uint8_t *)IOMalloc(n);if(!owned_input)return kIOReturnNoMemory;
-+        if(a->structureInputDescriptor->readBytes(0,owned_input,n)!=n){gw_free_request(owned_input,n);return kIOReturnBadArgument;}
++        IOReturn prep=a->structureInputDescriptor->prepare(kIODirectionIn);
++        if(prep!=kIOReturnSuccess)return prep;
++        owned_input=(uint8_t *)IOMalloc(n);
++        if(!owned_input){a->structureInputDescriptor->complete(kIODirectionIn);return kIOReturnNoMemory;}
++        if(a->structureInputDescriptor->readBytes(0,owned_input,n)!=n){
++            a->structureInputDescriptor->complete(kIODirectionIn);gw_free_request(owned_input,n);return kIOReturnBadArgument;}
++        a->structureInputDescriptor->complete(kIODirectionIn);
 +        input=owned_input;
 +    }
 +    struct gwi_request q;if(!gwi_decode(input,n,&q) || (!q.set && out>GWI_GET_CAPACITY)){
@@ -7832,8 +7837,11 @@ new file mode 100644
 +    if(!provider){if(owned_input)gw_free_request(owned_input,n);return kIOReturnNotReady;}
 +    uint8_t *owned_output=NULL;uint8_t *buffer=(uint8_t *)a->structureOutput;
 +    if(a->structureOutputDescriptor) {
++        IOReturn prep=a->structureOutputDescriptor->prepare(kIODirectionOut);
++        if(prep!=kIOReturnSuccess){if(owned_input)gw_free_request(owned_input,n);return prep;}
 +        owned_output=out?(uint8_t *)IOMallocZero(out):NULL;
-+        if(out&&!owned_output){if(owned_input)gw_free_request(owned_input,n);return kIOReturnNoMemory;}
++        if(out&&!owned_output){a->structureOutputDescriptor->complete(kIODirectionOut);
++            if(owned_input)gw_free_request(owned_input,n);return kIOReturnNoMemory;}
 +        buffer=owned_output;
 +    }
 +    struct gwi_cursor next_cursor=cursor;
@@ -7841,6 +7849,10 @@ new file mode 100644
 +    if(result==kIOReturnSuccess && used>out)result=kIOReturnBadArgument;
 +    if(result==kIOReturnSuccess && used) {
 +        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
++    }
++    if(a->structureOutputDescriptor){
++        IOReturn completion=a->structureOutputDescriptor->complete(kIODirectionOut);
++        if(result==kIOReturnSuccess && completion!=kIOReturnSuccess)result=completion;
 +    }
 +    if(result==kIOReturnSuccess){cursor=next_cursor;a->structureOutputSize=(uint32_t)used;}
 +    if(owned_output)gw_free_request(owned_output,out);if(owned_input)gw_free_request(owned_input,n);return result;
