@@ -17,18 +17,22 @@ enum {
 #define HOUJI_BM_OWNER 32778u
 #define HOUJI_BM_REQUEST_BYTES 24u
 #define HOUJI_BM_FRESH_MS 15000u
+#define HOUJI_BM_MIN_REFRESH_MS 1000u
 enum {HoujiBmIgnored=0, HoujiBmAnswer=1, HoujiBmCycleDone=2, HoujiBmNotification=4};
 typedef struct {
     int32_t value[HoujiBmFields], pending[HoujiBmFields];
     uint32_t valid, pending_valid, cursor;
-    uint64_t sampled_ms, pending_first_ms;
-    uint8_t active, awaiting;
-    uint32_t responses, errors, ignored, timeouts, cycles, notifications;
+    uint64_t sampled_ms, pending_first_ms, refresh_after_ms;
+    uint8_t active, awaiting, refresh_pending;
+    uint32_t responses, errors, ignored, timeouts, cycles, notifications, xm_notifications;
 } HoujiBattmgr;
 void houji_battmgr_init(HoujiBattmgr *b);
 /* A new cycle is refused while one is active. Old readings are never mixed
  * with new replies to manufacture a complete cycle. */
 int houji_battmgr_begin(HoujiBattmgr *b);
+/* A pending notification is consumed by one refresh. Periodic reads and
+ * notification-triggered reads share the same minimum start interval. */
+int houji_battmgr_refresh(HoujiBattmgr *b, uint64_t now_ms, int periodic_due);
 uint32_t houji_battmgr_request(HoujiBattmgr *b, uint8_t out[HOUJI_BM_REQUEST_BYTES]);
 /* Register notifications only, without changing charge/current settings. */
 uint32_t houji_battmgr_subscribe(uint8_t out[28]);

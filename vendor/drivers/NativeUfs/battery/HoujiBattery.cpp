@@ -13,6 +13,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <kern/clock.h>
 #include "HoujiAdsp.h"
+#include "HoujiBatteryAdspLog.h"
 #include "HoujiBattmgr.h"
 #include "HoujiBatteryPolicy.h"
 extern "C" {volatile int32_t houji_battery_stats[16];}
@@ -81,6 +82,7 @@ class HoujiBatteryManager:public OSObject {
     HoujiAdspChannel *channel=nullptr;
     HoujiBatterySource *source=nullptr;
     HoujiBattmgr bm={};
+    HoujiBatteryAdspLog adspLog;
     struct Packet {unsigned generation,length;uint8_t data[kMessage];};
     Packet ring[kRing];unsigned head=0,count=0,generation=0,handledGeneration=0;
     bool up=false,wasUp=false,faulted=false,loggedOnce=false;
@@ -90,17 +92,33 @@ class HoujiBatteryManager:public OSObject {
     static void state(void *ctx,int online) {
         auto self=static_cast<HoujiBatteryManager *>(ctx);
         IOSimpleLockLock(self->lock);self->up=online!=0;++self->generation;
+        self->adspLog.clear();
         self->head=self->count=0;IOSimpleLockUnlock(self->lock);
         self->inbox->interruptOccurred(nullptr,nullptr,0);
     }
     static void receive(void *ctx,const uint8_t *data,uint32_t length) {
         auto self=static_cast<HoujiBatteryManager *>(ctx);
+        if (HoujiBatteryAdspLog::matches(data, length)) {
+            // Firmware logs share the channel, but never take a reply slot
+            // or wake the work loop. The existing timer drains this mailbox.
+            IOSimpleLockLock(self->lock);
+            if (self->up) self->adspLog.offer(data);
+            IOSimpleLockUnlock(self->lock);
+            return;
+        }
         IOSimpleLockLock(self->lock);
         if(self->up && length<=kMessage && self->count<kRing) {
             auto &packet=self->ring[(self->head+self->count)%kRing];
             packet.generation=self->generation;packet.length=length;memcpy(packet.data,data,length);++self->count;
         }else houji_battery_stats[10]++;
         IOSimpleLockUnlock(self->lock);self->inbox->interruptOccurred(nullptr,nullptr,0);
+    }
+    void logAdsp(uint64_t now) {
+        char text[HoujiBatteryAdspLog::kTextBytes + 1];
+        IOSimpleLockLock(lock);
+        const bool have = up && generation == handledGeneration && adspLog.take(now, text);
+        IOSimpleLockUnlock(lock);
+        if (have) IOLog("HOUJI BATTERY ADSP: %s (gen=%u)\n", text, handledGeneration);
     }
     void withdraw() {
         if(!source)return;
@@ -134,12 +152,17 @@ class HoujiBatteryManager:public OSObject {
         if(!loggedOnce || pct!=lastLogPct || status!=lastLogStatus || usb!=lastLogUsb ||
            (now>=lastLogMs && now-lastLogMs>=30000)) {
             loggedOnce=true;lastLogMs=now;lastLogPct=pct;lastLogStatus=status;lastLogUsb=usb;
-            IOLog("HOUJI BATTERY LIVE: pub=1 pct=%d raw=%d status=%d usb=%d ext=%d mv=%d ma=%d temp=%d chg=%d full=%d cyc=%u resp=%u err=%u tmo=%u notif=%u fault=%d gen=%u\n",
+            IOSimpleLockLock(lock);
+            const unsigned dropped = houji_battery_stats[10];
+            IOSimpleLockUnlock(lock);
+            IOLog("HOUJI BATTERY LIVE: pub=1 pct=%d raw=%d status=%d usb=%d ext=%d mv=%d ma=%d temp=%d chg=%d full=%d cyc=%u resp=%u err=%u tmo=%u notif=%u xm_notif=%u fault=%d gen=%u ignored=%u dropped=%u\n",
                 (int)pct,(int)bm.value[HoujiBmCapacity],(int)status,(int)usb,(int)st.external_connected,
                 (int)(bm.value[HoujiBmVoltage]/1000),(int)st.amperage_ma,(int)bm.value[HoujiBmTemperature],
                 (int)(bm.value[HoujiBmCharge]/1000),(int)(bm.value[HoujiBmFull]/1000),
                 (unsigned)bm.cycles,(unsigned)bm.responses,(unsigned)bm.errors,
-                (unsigned)bm.timeouts,(unsigned)bm.notifications,faulted?1:0,handledGeneration);
+                (unsigned)bm.timeouts,(unsigned)bm.notifications,(unsigned)bm.xm_notifications,
+                faulted?1:0,handledGeneration,
+                (unsigned)bm.ignored,dropped);
         }
     }
     void pump(uint64_t now) {
@@ -164,7 +187,7 @@ class HoujiBatteryManager:public OSObject {
             if(online) {
                 uint8_t subscribe[28];houji_battmgr_subscribe(subscribe);
                 if(houji_adsp_send(channel,subscribe,sizeof(subscribe)))++houji_battery_stats[11];
-                houji_battmgr_begin(&bm);pump(now);
+                if(houji_battmgr_refresh(&bm,now,1))pump(now);
             }
         }
         for(unsigned i=0;i<kRing;i++) {
@@ -174,8 +197,7 @@ class HoujiBatteryManager:public OSObject {
             IOSimpleLockUnlock(lock);if(!have)break;
             if(packet.generation!=handledGeneration || !wasUp || faulted)continue;
             int result=houji_battmgr_receive(&bm,packet.data,packet.length,now);
-            if(result==HoujiBmNotification && !bm.active)houji_battmgr_begin(&bm);
-            if(result){publish(now);pump(now);}
+            if(result==HoujiBmAnswer || result==HoujiBmCycleDone){publish(now);pump(now);}
         }
         if(wasUp && !faulted && bm.awaiting && now>=deadline) {
             unsigned field=bm.cursor;houji_battmgr_timeout(&bm,now);
@@ -185,12 +207,13 @@ class HoujiBatteryManager:public OSObject {
                 faulted=true;houji_battmgr_disconnect(&bm);withdraw();
             }else {disabled|=1u<<field;pump(now);}
         }
-        if(wasUp && !faulted && !bm.active && now>=nextRefresh){houji_battmgr_begin(&bm);pump(now);}
+        if(wasUp && !faulted && houji_battmgr_refresh(&bm,now,now>=nextRefresh))pump(now);
         publish(now);
         houji_battery_stats[5]=bm.responses;houji_battery_stats[6]=bm.errors;
         houji_battery_stats[7]=bm.timeouts;houji_battery_stats[8]=bm.cycles;
         houji_battery_stats[9]=bm.ignored;houji_battery_stats[12]=disabled;
         houji_battery_stats[13]=faulted;houji_battery_stats[14]=handledGeneration;
+        logAdsp(now);
         timer->setTimeoutMS(1000);
     }
     static void input(OSObject *owner,IOInterruptEventSource *,int) {

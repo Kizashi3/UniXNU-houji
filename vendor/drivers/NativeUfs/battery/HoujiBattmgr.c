@@ -14,11 +14,19 @@ void houji_battmgr_init(HoujiBattmgr *b){
 }
 void houji_battmgr_disconnect(HoujiBattmgr *b){
     b->valid=b->pending_valid=0;b->sampled_ms=0;b->active=b->awaiting=0;
+    b->refresh_pending=0;b->refresh_after_ms=0;
 }
 int houji_battmgr_begin(HoujiBattmgr *b){
     if(b->active)return 0;
     b->pending_valid=0;b->pending_first_ms=0;b->cursor=0;b->active=1;b->awaiting=0;
     for(unsigned i=0;i<HoujiBmFields;i++)b->pending[i]=0;
+    return 1;
+}
+int houji_battmgr_refresh(HoujiBattmgr *b,uint64_t now,int periodic_due){
+    if((!periodic_due && !b->refresh_pending) || now<b->refresh_after_ms ||
+       !houji_battmgr_begin(b))return 0;
+    b->refresh_pending=0;
+    b->refresh_after_ms=now+HOUJI_BM_MIN_REFRESH_MS;
     return 1;
 }
 uint32_t houji_battmgr_request(HoujiBattmgr *b,uint8_t out[24]){
@@ -62,7 +70,13 @@ int houji_battmgr_receive(HoujiBattmgr *b,const uint8_t *p,uint32_t n,uint64_t n
     uint32_t type=get(p+4),op=get(p+8);
     if(n==16&&type==2&&op==7){
         uint32_t event=get(p+12);
-        if(event==0x30||event==0x32||event==0x80){b->notifications++;return HoujiBmNotification;}
+        // Stock handle_notification treats BC_XM_STATUS_GET as a battery change.
+        if(event==0x30||event==0x32||event==0x50||event==0x80){
+            b->notifications++;
+            if(event==0x50)b->xm_notifications++;
+            b->refresh_pending=1;
+            return HoujiBmNotification;
+        }
     }
     if(n!=24||type!=1||!b->active||!b->awaiting||b->cursor>=HoujiBmFields||
        op!=fields[b->cursor].opcode||get(p+12)!=fields[b->cursor].property){b->ignored++;return 0;}
@@ -83,6 +97,7 @@ int houji_battmgr_receive(HoujiBattmgr *b,const uint8_t *p,uint32_t n,uint64_t n
 int houji_battmgr_timeout(HoujiBattmgr *b,uint64_t now){
     if(!b->active||!b->awaiting||b->cursor>=HoujiBmFields)return 0;
     b->timeouts++;
+    b->refresh_pending=0;
     if(HOUJI_BM_REQUIRED&(1u<<b->cursor))b->valid=0;
     return advance(b,now);
 }
