@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include "HoujiAdsp.h"
 #include "HoujiBattmgr.h"
+#include "HoujiBatteryPolicy.h"
 extern "C" {volatile int32_t houji_battery_stats[16];}
 namespace {
 uint64_t nowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
@@ -25,6 +26,10 @@ class HoujiBatterySource:public IOPMPowerSource {
         const OSSymbol *s=OSSymbol::withCString(key);OSNumber *n=OSNumber::withNumber((uint64_t)(uint32_t)value,32);
         if(s && n)setPSProperty(s,n);if(n)n->release();if(s)s->release();
     }
+    void boolean(const char *key,bool value) {
+        const OSSymbol *s=OSSymbol::withCString(key);
+        if(s){setPSProperty(s,value?kOSBooleanTrue:kOSBooleanFalse);s->release();}
+    }
     void erase(const char *key) {
         if((properties && properties->getObject(key)) || getProperty(key)) {
             if(properties)properties->removeObject(key);removeProperty(key);settingsChangedSinceUpdate=true;
@@ -35,24 +40,31 @@ class HoujiBatterySource:public IOPMPowerSource {
     }
 public:
     void apply(const HoujiBattmgr &b) {
-        setBatteryInstalled(b.value[HoujiBmPresent]!=0);
-        setExternalConnected(b.value[HoujiBmUsbOnline]!=0);
-        setIsCharging(b.value[HoujiBmStatus]==1);
-        setCurrentCapacity((unsigned)(b.value[HoujiBmCapacity]/100));setMaxCapacity(100);
-        const OSSymbol *full=OSSymbol::withCString("FullyCharged");
-        if(full){setPSProperty(full,b.value[HoujiBmStatus]==4?kOSBooleanTrue:kOSBooleanFalse);full->release();}
+        HoujiBatteryState st={};
+        houji_battery_derive_state(&b,&st);
+        setBatteryInstalled(st.battery_installed!=0);
+        setExternalConnected(st.external_connected!=0);
+        setExternalChargeCapable(st.external_charge_capable!=0);
+        boolean("AppleRawExternalConnected",st.raw_external_connected!=0);
+        setIsCharging(st.is_charging!=0);
+        setCurrentCapacity(st.current_capacity);setMaxCapacity(st.max_capacity);
+        boolean("FullyCharged",st.fully_charged!=0);
+        setAtWarnLevel(st.at_warn_level!=0);
+        setAtCriticalLevel(st.at_critical_level!=0);
         optional(b,HoujiBmVoltage,"Voltage",1000);optional(b,HoujiBmTemperature,"Temperature",1);
         optional(b,HoujiBmCycles,"CycleCount",1);optional(b,HoujiBmCharge,"AppleRawCurrentCapacity",1000);
         optional(b,HoujiBmFull,"AppleRawMaxCapacity",1000);optional(b,HoujiBmFull,"NominalChargeCapacity",1000);
         optional(b,HoujiBmDesign,"DesignCapacity",1000);
-        // No guessed current polarity, time remaining, battery health or adapter wattage.
-        erase("Amperage");erase("InstantAmperage");erase("TimeRemaining");erase("ErrorCondition");
+        if(st.has_amperage){setAmperage(st.amperage_ma);number("InstantAmperage",st.amperage_ma);}
+        else{erase("Amperage");erase("InstantAmperage");}
+        erase("TimeRemaining");erase("ErrorCondition");
         updateStatus();
     }
     void invalidate() {
         const char *keys[]={"CurrentCapacity","MaxCapacity","Voltage","Temperature","CycleCount",
           "AppleRawCurrentCapacity","AppleRawMaxCapacity","NominalChargeCapacity","DesignCapacity",
-          "ExternalConnected","ExternalChargeCapable","IsCharging","FullyCharged"};
+          "ExternalConnected","ExternalChargeCapable","AppleRawExternalConnected",
+          "IsCharging","FullyCharged","AtWarnLevel","AtCriticalLevel","Amperage","InstantAmperage"};
         for(const char *key:keys)erase(key);
         OSSymbol *error=const_cast<OSSymbol *>(OSSymbol::withCString("Unavailable"));
         if(error){setErrorCondition(error);error->release();}updateStatus();
@@ -71,9 +83,10 @@ class HoujiBatteryManager:public OSObject {
     HoujiBattmgr bm={};
     struct Packet {unsigned generation,length;uint8_t data[kMessage];};
     Packet ring[kRing];unsigned head=0,count=0,generation=0,handledGeneration=0;
-    bool up=false,wasUp=false,faulted=false;
+    bool up=false,wasUp=false,faulted=false,loggedOnce=false;
     unsigned disabled=0;
-    uint64_t deadline=0,nextRefresh=0;
+    uint64_t deadline=0,nextRefresh=0,lastLogMs=0;
+    int32_t lastLogPct=-1,lastLogStatus=-1,lastLogUsb=-1;
     static void state(void *ctx,int online) {
         auto self=static_cast<HoujiBatteryManager *>(ctx);
         IOSimpleLockLock(self->lock);self->up=online!=0;++self->generation;
@@ -90,7 +103,12 @@ class HoujiBatteryManager:public OSObject {
         IOSimpleLockUnlock(self->lock);self->inbox->interruptOccurred(nullptr,nullptr,0);
     }
     void withdraw() {
-        if(!source)return;source->invalidate();
+        if(!source)return;
+        IOLog("HOUJI BATTERY LIVE: withdraw up=%d fault=%d err=%u tmo=%u cyc=%u gen=%u\n",
+            wasUp?1:0,faulted?1:0,(unsigned)bm.errors,(unsigned)bm.timeouts,
+            (unsigned)bm.cycles,handledGeneration);
+        loggedOnce=false;
+        source->invalidate();
         if(source->terminate(kIOServiceRequired)){source->release();source=nullptr;}
         houji_battery_stats[0]=wasUp?3:2;
     }
@@ -108,6 +126,21 @@ class HoujiBatteryManager:public OSObject {
         houji_battery_stats[0]=4;houji_battery_stats[1]=bm.value[HoujiBmCapacity];
         houji_battery_stats[2]=bm.value[HoujiBmStatus];houji_battery_stats[3]=bm.value[HoujiBmUsbOnline];
         houji_battery_stats[4]=bm.valid;
+        HoujiBatteryState st={};
+        houji_battery_derive_state(&bm,&st);
+        const int32_t pct=(int32_t)st.current_capacity;
+        const int32_t status=bm.value[HoujiBmStatus];
+        const int32_t usb=bm.value[HoujiBmUsbOnline];
+        if(!loggedOnce || pct!=lastLogPct || status!=lastLogStatus || usb!=lastLogUsb ||
+           (now>=lastLogMs && now-lastLogMs>=30000)) {
+            loggedOnce=true;lastLogMs=now;lastLogPct=pct;lastLogStatus=status;lastLogUsb=usb;
+            IOLog("HOUJI BATTERY LIVE: pub=1 pct=%d raw=%d status=%d usb=%d ext=%d mv=%d ma=%d temp=%d chg=%d full=%d cyc=%u resp=%u err=%u tmo=%u notif=%u fault=%d gen=%u\n",
+                (int)pct,(int)bm.value[HoujiBmCapacity],(int)status,(int)usb,(int)st.external_connected,
+                (int)(bm.value[HoujiBmVoltage]/1000),(int)st.amperage_ma,(int)bm.value[HoujiBmTemperature],
+                (int)(bm.value[HoujiBmCharge]/1000),(int)(bm.value[HoujiBmFull]/1000),
+                (unsigned)bm.cycles,(unsigned)bm.responses,(unsigned)bm.errors,
+                (unsigned)bm.timeouts,(unsigned)bm.notifications,faulted?1:0,handledGeneration);
+        }
     }
     void pump(uint64_t now) {
         if(!wasUp || faulted || bm.awaiting)return;
