@@ -473,3 +473,5 @@ jobs:
             unixnu/.cache/mesa-tu-ios-*.log
             unixnu/build/adreno-metal-bridge/build-ios.log
 
+
+# trigger: push-runner-20261203-0236
