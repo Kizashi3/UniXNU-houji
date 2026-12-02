@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   userland:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       UNIXNU_REV: "137740473de6ce9026484f69eb3c5d1703cf77ee"
@@ -478,7 +478,3 @@ jobs:
             unixnu/.cache/mesa-tu-ios-*.log
             unixnu/build/adreno-metal-bridge/build-ios.log
 
-
-# trigger: push-runner-20261203-0327
-
-# trigger: push-runner-20261203-0332
