@@ -108,6 +108,7 @@ jobs:
             unixnu/build/mesa-tu-ios/builtin-build-profile.json
             unixnu/.cache/mesa-work/include
           key: houji-m2v-turnip-${{ env.UNIXNU_REV }}-${{ env.MESA_REV }}-ios16.7-v1
+          save-always: true
 
       - name: Cache built Rust metal2vulkan bridge (iOS 16.7 arm64)
         id: cache-bridge
@@ -117,6 +118,7 @@ jobs:
             unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
             unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a.json
           key: houji-m2v-bridge-${{ env.UNIXNU_REV }}-${{ env.M2V_REV }}-ios16.7-v1
+          save-always: true
 
       - name: Set up Mesa build venv
         if: steps.cache-turnip.outputs.cache-hit != 'true'
@@ -311,12 +313,12 @@ jobs:
         working-directory: unixnu
         run: |
           set -euo pipefail
-          extra_args=()
           if [ "${{ steps.cache-bridge.outputs.cache-hit }}" = "true" ]; then
             echo "Reusing cached iOS 16.7 Rust metal2vulkan bridge archive"
-            extra_args+=(--reuse-bridge)
+            python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay --reuse-bridge
+          else
+            python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay
           fi
-          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay "${extra_args[@]}"
           ls -laR build/adreno-metal-plugin/NativeAdrenoMetal.bundle
           cat build/adreno-metal-plugin/trust.json
           cat build/adreno-metal-plugin/NativeAdrenoMetal.bundle/gpu-build.json
@@ -471,4 +473,3 @@ jobs:
             unixnu/.cache/mesa-tu-ios-*.log
             unixnu/build/adreno-metal-bridge/build-ios.log
 
-# trigger: push-runner-20261203-0223
