@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8bba078..0d81d28 100644
+index 8bba078..4c5941e 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -94,6 +94,7 @@
@@ -10,13 +10,14 @@ index 8bba078..0d81d28 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,829 @@ static const char * init_programs[] = {
+@@ -7138,6 +7139,1138 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
 +#include <sys/dirent.h>
 +#include <sys/uio.h>
 +#include <libkern/libkern.h>
++#include <libkern/zlib.h>
 +
 +/*
 + * HOUJI-OWN-FIX: the merged root was written with owners disabled, so every inode
@@ -559,10 +560,10 @@ index 8bba078..0d81d28 100644
 +}
 +
 +static int
-+houji_rd2_bind(proc_t p, user_addr_t scratch, const char *source, const char *point)
++houji_rd2_bind_flags(proc_t p, user_addr_t scratch, const char *source, const char *point, int flags)
 +{
 +	struct mount_args request = {.type = scratch + 0x900, .path = scratch + 0x920,
-+	    .flags = MNT_RDONLY, .data = scratch + 0xA00};
++	    .flags = flags, .data = scratch + 0xA00};
 +	int32_t result = 0;
 +	int error;
 +
@@ -588,6 +589,279 @@ index 8bba078..0d81d28 100644
 +		}
 +	}
 +	return error;
++}
++
++static int
++houji_rd2_bind(proc_t p, user_addr_t scratch, const char *source, const char *point)
++{
++	return houji_rd2_bind_flags(p, scratch, source, point, MNT_RDONLY);
++}
++
++/*
++ * HOUJI-GPU-ADDON: unpack NGPUADD2 from /chosen/memory-map/GpuAddon into
++ * /private/var/ngpu/addons-m2v/... (strictly isolated from /private/var/ngpu/addons
++ * so fix21b rollback remains bit-exact and untouched).
++ */
++extern int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) __attribute__((weak_import));
++
++static voidpf
++houji_gpu_addon_zalloc(voidpf opaque __unused, uInt items, uInt size)
++{
++	size_t bytes = (size_t)items * size + 16;
++	uint8_t *block = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
++	if (!block) {
++		return Z_NULL;
++	}
++	memcpy(block, &bytes, sizeof(bytes));
++	return block + 16;
++}
++
++static void
++houji_gpu_addon_zfree(voidpf opaque __unused, voidpf address)
++{
++	if (!address) {
++		return;
++	}
++	uint8_t *block = (uint8_t *)address - 16;
++	size_t bytes = 0;
++	memcpy(&bytes, block, sizeof(bytes));
++	kfree_data(block, bytes);
++}
++
++static int
++houji_gpu_addon_inflate(const uint8_t *packed, uint64_t packed_size, uint8_t *data, uint64_t size)
++{
++	z_stream stream;
++	memset(&stream, 0, sizeof(stream));
++	stream.zalloc = houji_gpu_addon_zalloc;
++	stream.zfree = houji_gpu_addon_zfree;
++	stream.next_in = (Bytef *)(uintptr_t)packed;
++	stream.avail_in = (uInt)packed_size;
++	stream.next_out = data;
++	stream.avail_out = (uInt)(size ? size : 1);
++	if (inflateInit(&stream) != Z_OK) {
++		return ENOMEM;
++	}
++	int result = inflate(&stream, Z_FINISH);
++	inflateEnd(&stream);
++	return (result == Z_STREAM_END && stream.total_out == size && !stream.avail_in) ? 0 : EINVAL;
++}
++
++static int
++houji_gpu_addon_equal(vnode_t vp, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_mode);
++	if (vnode_getattr(vp, &va, ctx) || va.va_data_size != size || (va.va_mode & 07777) != mode) {
++		return 0;
++	}
++	if (size == 0) {
++		return 1;
++	}
++	const uint32_t chunk = 1024 * 1024;
++	uint8_t *buffer = kalloc_data(chunk, Z_WAITOK);
++	if (!buffer) {
++		return 0;
++	}
++	int equal = 1;
++	for (uint64_t at = 0; equal && at < size; at += chunk) {
++		int length = (int)(size - at < chunk ? size - at : chunk);
++		int resid = 0;
++		if (vn_rdwr(UIO_READ, vp, (caddr_t)buffer, length, (off_t)at, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) || resid ||
++		    memcmp(buffer, data + at, (size_t)length)) {
++			equal = 0;
++		}
++	}
++	kfree_data(buffer, chunk);
++	return equal;
++}
++
++static int
++houji_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (!error) {
++		int equal = houji_gpu_addon_equal(vp, data, size, mode, ctx);
++		vnode_close(vp, FREAD, ctx);
++		vp = NULLVP;
++		if (equal) {
++			return -1;
++		}
++	}
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	const uint32_t chunk = 1024 * 1024;
++	for (uint64_t at = 0; !error && at < size; at += chunk) {
++		int length = (int)(size - at < chunk ? size - at : chunk);
++		int resid = 0;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)(data + at), length, (off_t)at,
++		    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++
++static int
++houji_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
++{
++	char parent[192];
++	strlcpy(parent, path, sizeof(parent));
++	for (size_t i = sizeof("/private/var/ngpu") - 1; parent[i]; ++i) {
++		if (parent[i] != '/') {
++			continue;
++		}
++		parent[i] = 0;
++		struct mkdirat_args args;
++		int32_t retval = 0;
++		int error = copyout(parent, scratch + 0xc00, i + 1);
++		if (!error) {
++			args.fd = AT_FDCWD;
++			args.path = scratch + 0xc00;
++			args.mode = 0755;
++			error = mkdirat(p, &args, &retval);
++		}
++		parent[i] = '/';
++		if (error && error != EEXIST) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static int
++houji_gpu_addon_name_ok(const char *name, uint32_t name_bytes)
++{
++	/* Strictly require every entry to live inside addons-m2v/ (never touch addons/). */
++	if (name_bytes < 13 || name_bytes > 160) {
++		return 0;
++	}
++	if (name[name_bytes - 1] != '\0' || strnlen(name, name_bytes) != name_bytes - 1) {
++		return 0;
++	}
++	if (strncmp(name, "addons-m2v/", 11) != 0 || name[name_bytes - 2] == '/') {
++		return 0;
++	}
++	for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
++		if ((name[k] == '.' && name[k + 1] == '.') || (name[k] == '/' && name[k + 1] == '/')) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static int
++houji_gpu_addon_install(proc_t p, user_addr_t scratch)
++{
++	const uint8_t *addon = NULL;
++	uint64_t bytes = 0;
++	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {
++		printf("HOUJI-GPU-ADDON: no GpuAddon payload in memory-map\n");
++		return ENOENT;
++	}
++	uint32_t count = 0;
++	uint64_t total = 0;
++	if (bytes < 24 || memcmp(addon, "NGPUADD2", 8) != 0) {
++		printf("HOUJI-GPU-ADDON: bad magic/size bytes=%llu\n", (unsigned long long)bytes);
++		return EINVAL;
++	}
++	memcpy(&count, addon + 8, 4);
++	memcpy(&total, addon + 16, 8);
++	if (total != bytes || !count || count > 256) {
++		printf("HOUJI-GPU-ADDON: bad header count=%u total=%llu bytes=%llu\n",
++		    count, (unsigned long long)total, (unsigned long long)bytes);
++		return EINVAL;
++	}
++	/* Validate every record before writing anything. */
++	uint64_t at = 24;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0, mode = 0;
++		uint64_t size = 0, packed = 0;
++		if (bytes - at < 24) {
++			printf("HOUJI-GPU-ADDON: truncated entry %u\n", i);
++			return EINVAL;
++		}
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&mode, addon + at + 4, 4);
++		memcpy(&size, addon + at + 8, 8);
++		memcpy(&packed, addon + at + 16, 8);
++		at += 24;
++		uint64_t name_padded = (name_bytes + 7ULL) & ~7ULL;
++		uint64_t size_padded = (packed + 7ULL) & ~7ULL;
++		const char *name = (const char *)(addon + at);
++		if (bytes - at < name_padded || !houji_gpu_addon_name_ok(name, name_bytes) ||
++		    (mode & ~0777u) || size > (64ULL << 20) || !packed || packed > (64ULL << 20) ||
++		    bytes - at - name_padded < size_padded) {
++			printf("HOUJI-GPU-ADDON: rejected entry %u (name_bytes=%u mode=%o size=%llu packed=%llu)\n",
++			    i, name_bytes, mode, (unsigned long long)size, (unsigned long long)packed);
++			return EINVAL;
++		}
++		at += name_padded + size_padded;
++	}
++	if (at != bytes) {
++		printf("HOUJI-GPU-ADDON: trailing bytes at=%llu bytes=%llu\n",
++		    (unsigned long long)at, (unsigned long long)bytes);
++		return EINVAL;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	char path[192];
++	int written = 0, same = 0, failed = 0, last_err = 0;
++	at = 24;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0, mode = 0;
++		uint64_t size = 0, packed = 0;
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&mode, addon + at + 4, 4);
++		memcpy(&size, addon + at + 8, 8);
++		memcpy(&packed, addon + at + 16, 8);
++		at += 24;
++		const char *name = (const char *)(addon + at);
++		at += (name_bytes + 7ULL) & ~7ULL;
++		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
++		int error = data ? houji_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
++		if (!error) {
++			error = houji_gpu_addon_write(path, data, size, mode, ctx);
++			if (error == ENOENT && !(error = houji_gpu_addon_parents(p, scratch, path))) {
++				error = houji_gpu_addon_write(path, data, size, mode, ctx);
++			}
++		}
++		if (data) {
++			kfree_data(data, size ? size : 1);
++		}
++		if (error < 0) {
++			same++;
++		} else if (error) {
++			failed++;
++			last_err = error;
++			printf("HOUJI-GPU-ADDON: write %s err=%d\n", path, error);
++		} else {
++			written++;
++		}
++		at += (packed + 7ULL) & ~7ULL;
++	}
++	printf("HOUJI-GPU-ADDON: files=%u written=%d same=%d failed=%d err=%d\n",
++	    count, written, same, failed, last_err);
++	return failed ? last_err : 0;
 +}
 +
 +static int
@@ -732,9 +1006,44 @@ index 8bba078..0d81d28 100644
 +		int extensions_bind = 0;
 +
 +		PE_parse_boot_argn("houji-extensions-bind", &extensions_bind, sizeof(extensions_bind));
-+		if (extensions_bind) {
++		if (extensions_bind == 1) {
 +			printf("HOUJI-GPU: extensions bind -> %d\n",
 +			    houji_rd2_bind(p, scratch, "/private/var/ngpu/addons", "/System/Library/Extensions"));
++		} else if (extensions_bind == 2) {
++			vnode_t probe = NULLVP;
++			(void)houji_gpu_addon_install(p, scratch);
++			if (vnode_lookup("/private/var/ngpu/addons-m2v/NativeAdrenoMetal.bundle/Info.plist",
++			    0, &probe, vfs_context_current()) == 0) {
++				int bind_flags = MNT_RDONLY | MNT_UNION;
++				int berr;
++				vnode_put(probe);
++				probe = NULLVP;
++				berr = houji_rd2_bind_flags(p, scratch, "/private/var/ngpu/addons-m2v",
++				    "/System/Library/Extensions", bind_flags);
++				if (berr != 0) {
++					printf("HOUJI-GPU: extensions-m2v union bind failed (%d), retrying MNT_RDONLY\n", berr);
++					bind_flags = MNT_RDONLY;
++					berr = houji_rd2_bind_flags(p, scratch, "/private/var/ngpu/addons-m2v",
++					    "/System/Library/Extensions", bind_flags);
++				}
++				printf("HOUJI-GPU: extensions-m2v bind (flags=0x%x) -> %d\n", bind_flags, berr);
++				if (berr == 0) {
++					int has_info = (vnode_lookup("/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist",
++					    0, &probe, vfs_context_current()) == 0);
++					if (has_info) { vnode_put(probe); probe = NULLVP; }
++					int has_pub = (vnode_lookup("/System/Library/Extensions/NativeAdrenoMetal.publish",
++					    0, &probe, vfs_context_current()) == 0);
++					if (has_pub) { vnode_put(probe); probe = NULLVP; }
++					int has_turnip = (vnode_lookup("/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
++					    0, &probe, vfs_context_current()) == 0);
++					if (has_turnip) { vnode_put(probe); probe = NULLVP; }
++					printf("HOUJI-GPU: extensions-m2v verify info=%d publish=%d turnip=%d\n",
++					    has_info, has_pub, has_turnip);
++				}
++			} else {
++				printf("HOUJI-GPU: addons-m2v unavailable, falling back to /private/var/ngpu/addons -> %d\n",
++				    houji_rd2_bind(p, scratch, "/private/var/ngpu/addons", "/System/Library/Extensions"));
++			}
 +		}
 +	}
 +	/*
@@ -840,7 +1149,7 @@ index 8bba078..0d81d28 100644
  void
  load_init_program(proc_t p)
  {
-@@ -7183,6 +8007,23 @@ load_init_program(proc_t p)
+@@ -7183,6 +8316,23 @@ load_init_program(proc_t p)
  	}
  #endif
  
