@@ -36,14 +36,17 @@ jobs:
         working-directory: unixnu
         run: |
           set -euo pipefail
-          git submodule init drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
-          git submodule update --init drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
-          echo "AdrenoMetal: $(git -C drivers/AdrenoMetal rev-parse HEAD)"
-          echo "Adreno740:   $(git -C drivers/Adreno740 rev-parse HEAD)"
-          echo "AdrenoPM4:   $(git -C kits/AdrenoPM4 rev-parse HEAD)"
+          git submodule init drivers/AdrenoMetal drivers/Adreno740 drivers/GopFramebuffer kits/AdrenoPM4
+          git submodule update --init drivers/AdrenoMetal drivers/Adreno740 drivers/GopFramebuffer kits/AdrenoPM4
+          echo "AdrenoMetal:    $(git -C drivers/AdrenoMetal rev-parse HEAD)"
+          echo "Adreno740:      $(git -C drivers/Adreno740 rev-parse HEAD)"
+          echo "GopFramebuffer: $(git -C drivers/GopFramebuffer rev-parse HEAD)"
+          echo "AdrenoPM4:      $(git -C kits/AdrenoPM4 rev-parse HEAD)"
           test -f drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm
           test -f drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
           test -f drivers/Adreno740/NativeAdrenoABI.h
+          test -f drivers/GopFramebuffer/NativeGOPWire.h
+          test -f drivers/GopFramebuffer/NativeHalfCodes.h
           test -f kits/AdrenoPM4/AdrenoPM4.c
 
       - uses: actions/setup-python@v5
@@ -179,6 +182,17 @@ jobs:
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               'if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}',
               'if(!base || class_getInstanceSize(base)<64){NBLOG(@"native-metal: unexpected _MTLDevice ABI (%zu)",base?class_getInstanceSize(base):0);return nil;}',
+          )
+          # 3. Replace two pure iOS 17 enum constants with their exact numeric values so -Werror=unguarded-availability-new stays clean on iOS 16.0 target.
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              "(NSUInteger)MTLLanguageVersion3_1;",
+              "((NSUInteger)0x30001);",
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              "MTLTextureUsageShaderAtomic)",
+              "((MTLTextureUsage)0x0020))",
           )
           PY
 
