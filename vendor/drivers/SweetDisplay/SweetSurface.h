@@ -19,7 +19,7 @@
 #define SWEET_SURFACE_MAX_PLANES        20
 
 struct sweet_surface_plane {
-	uint32_t width, height, bytesPerRow, offset, size;
+	uint32_t width, height, base, offset, bytesPerRow, size;
 	uint16_t bytesPerElement;
 	uint8_t  elementWidth, elementHeight;
 };

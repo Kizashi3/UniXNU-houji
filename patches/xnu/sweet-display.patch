@@ -1164,7 +1164,7 @@ new file mode 100644
 index 0000000..7a7baba
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,1085 @@
 +#define SWEET 1
 +/*
 + * Built-in IOSurface for SWEET.
@@ -1242,6 +1242,38 @@ index 0000000..7a7baba
 +static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
 +static uint32_t      sweet_surface_next_id = 1;
 +static uint32_t      sweet_surface_creates_logged;
++static volatile uint32_t houji_web_surf_logged;
++
++static bool
++houji_web_surf_take_slot(void)
++{
++	for (;;) {
++		uint32_t cur = __atomic_load_n(&houji_web_surf_logged, __ATOMIC_RELAXED);
++		if (cur >= 24u) {
++			return false;
++		}
++		if (__atomic_compare_exchange_n(&houji_web_surf_logged, &cur, cur + 1u,
++		    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			return true;
++		}
++	}
++}
++
++static bool
++houji_is_web_surf(const SweetSurface *s, const char *who)
++{
++	if (s == NULL) {
++		return false;
++	}
++	if (s->pixelFormat == 0x62336138u || s->planeCount > 1u) {
++		return true;
++	}
++	if (who != NULL && (strncmp(who, "com.apple.WebKit", 16) == 0 ||
++	    strcmp(who, "MobileSafari") == 0)) {
++		return true;
++	}
++	return false;
++}
 +static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 +#define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
 +
@@ -1452,6 +1484,19 @@ index 0000000..7a7baba
 +	return n != NULL ? n->unsigned32BitValue() : def;
 +}
 +
++static bool
++sweet_dict_has_u32(OSDictionary *dict, const char *key, uint32_t *out)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
++	if (n == NULL) {
++		return false;
++	}
++	if (out != NULL) {
++		*out = n->unsigned32BitValue();
++	}
++	return true;
++}
++
 +static uint32_t
 +sweet_div_up(uint32_t a, uint32_t b)
 +{
@@ -1493,7 +1538,7 @@ index 0000000..7a7baba
 +	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 +	s->planeCount = 0;
 +	if (planes != NULL) {
-+		uint64_t next = s->offset;
++		const uint64_t offMask = (uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
 +		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
 +			return kIOReturnBadArgument;
 +		}
@@ -1512,14 +1557,57 @@ index 0000000..7a7baba
 +			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
 +				return kIOReturnBadArgument;
 +			}
-+			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
-+			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
-+			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
-+			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
-+			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
-+			next = round_page((uint64_t)p->offset + p->size);
-+			if ((uint64_t)p->offset + p->size > end) {
-+				end = (uint64_t)p->offset + p->size;
++			const uint64_t minRow = (uint64_t)sweet_div_up(p->width, p->elementWidth) * p->bytesPerElement;
++			const uint32_t defRow = sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement);
++			uint32_t inRow = 0;
++			p->bytesPerRow = (sweet_dict_has_u32(pd, "IOSurfacePlaneBytesPerRow", &inRow) && inRow != 0)
++			    ? inRow : defRow;
++			if (p->bytesPerRow < minRow) {
++				return kIOReturnBadArgument;
++			}
++			const uint64_t defSize = (uint64_t)p->bytesPerRow * sweet_div_up(p->height, p->elementHeight);
++			if (defSize > SWEET_SURFACE_MAX_ALLOC) {
++				return kIOReturnNoMemory;
++			}
++			uint32_t inSize = 0;
++			p->size = (sweet_dict_has_u32(pd, "IOSurfacePlaneSize", &inSize) && inSize != 0)
++			    ? inSize : (uint32_t)defSize;
++			/* Match 20H392 IOSurface.kext: default plane offset aligns prev.base + prev.size by offset mask. */
++			uint64_t defOff = s->offset;
++			if (i > 0) {
++				const struct sweet_surface_plane *prev = &s->planes[i - 1];
++				defOff = ((uint64_t)prev->base + prev->size + offMask) & ~offMask;
++			}
++			uint32_t inBase = 0, inOff = 0;
++			const bool hasBase = sweet_dict_has_u32(pd, "IOSurfacePlaneBase", &inBase);
++			const bool hasOff = sweet_dict_has_u32(pd, "IOSurfacePlaneOffset", &inOff);
++			if (hasBase && hasOff) {
++				if (inOff < inBase) {
++					return kIOReturnBadArgument;
++				}
++				p->base = inBase;
++				p->offset = inOff;
++			} else if (hasOff) {
++				p->offset = inOff;
++				p->base = inOff;
++			} else if (hasBase) {
++				p->base = inBase;
++				p->offset = inBase;
++			} else {
++				if (defOff > SWEET_SURFACE_MAX_ALLOC) {
++					return kIOReturnNoMemory;
++				}
++				p->base = (uint32_t)defOff;
++				p->offset = (uint32_t)defOff;
++			}
++			const uint64_t baseEnd = (uint64_t)p->base + p->size;
++			const uint64_t offEnd = (uint64_t)p->offset + p->size;
++			const uint64_t planeEnd = offEnd > baseEnd ? offEnd : baseEnd;
++			if (planeEnd > SWEET_SURFACE_MAX_ALLOC) {
++				return kIOReturnNoMemory;
++			}
++			if (planeEnd > end) {
++				end = planeEnd;
 +			}
 +		}
 +		s->planeCount = planes->getCount();
@@ -1785,9 +1873,10 @@ index 0000000..7a7baba
 +		const struct sweet_surface_plane *pl = &s->planes[i];
 +		put32(p, 0x00, pl->width);
 +		put32(p, 0x04, pl->height);
-+		/* iOS 16 IOSurfaceClient reads rows at client+0xe0+plane*0x80. */
-+		put32(p, 0x10, pl->bytesPerRow);
++		/* 20H392 IOSurface.kext lock result: +0x08 base, +0x0c offset, +0x10 bytesPerRow, +0x14 size. */
++		put32(p, 0x08, pl->base);
 +		put32(p, 0x0c, pl->offset);
++		put32(p, 0x10, pl->bytesPerRow);
 +		put32(p, 0x14, pl->size);
 +		memcpy(p + 0x18, &pl->bytesPerElement, 2);
 +		p[0x1a] = pl->elementWidth;
@@ -1908,13 +1997,33 @@ index 0000000..7a7baba
 +		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
 +		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
 +	}
++	char webWho[32] = {0};
++	proc_selfname(webWho, sizeof(webWho));
++	const bool logWeb = houji_is_web_surf(s, webWho) && houji_web_surf_take_slot();
 +	props->release();
 +	if (ret != kIOReturnSuccess) {
++		if (logWeb) {
++			IOLog("HOUJI-WEB-SURF: create %s FAILED fmt=0x%x %ux%u pl=%u alloc=%u ret=0x%x\n",
++			    webWho, s->pixelFormat, s->width, s->height, s->planeCount, s->allocSize, (unsigned)ret);
++		}
 +		s->release();
 +		return ret;
 +	}
++	const uint32_t logId = s->id, logFmt = s->pixelFormat, logW = s->width, logH = s->height;
++	const uint32_t logPl = s->planeCount, logAlloc = s->allocSize;
++	struct sweet_surface_plane p0 = {};
++	struct sweet_surface_plane p1 = {};
++	if (logPl > 0) p0 = s->planes[0];
++	if (logPl > 1) p1 = s->planes[1];
 +	ret = returnSurface(s, args);   /* takes the creator's user count */
 +	s->release();
++	if (logWeb) {
++		IOLog("HOUJI-WEB-SURF: create %s id=%u fmt=0x%x %ux%u pl=%u alloc=%u "
++		    "p0=(%ux%u base=%u off=%u bpr=%u sz=%u) p1=(%ux%u base=%u off=%u bpr=%u sz=%u) ret=0x%x\n",
++		    webWho, logId, logFmt, logW, logH, logPl, logAlloc,
++		    p0.width, p0.height, p0.base, p0.offset, p0.bytesPerRow, p0.size,
++		    p1.width, p1.height, p1.base, p1.offset, p1.bytesPerRow, p1.size, (unsigned)ret);
++	}
 +	return ret;
 +}
 +
@@ -1948,8 +2057,20 @@ index 0000000..7a7baba
 +		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
 +		IOReturn ret = kIOReturnNotFound;
 +		if (s != NULL) {
++			const bool logWeb = (s->pixelFormat == 0x62336138u || s->planeCount > 1u) && houji_web_surf_take_slot();
++			const uint32_t id = s->id, fmt = s->pixelFormat, pl = s->planeCount;
++			struct sweet_surface_plane p0 = {};
++			struct sweet_surface_plane p1 = {};
++			if (pl > 0) p0 = s->planes[0];
++			if (pl > 1) p1 = s->planes[1];
 +			ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
 +			s->release();
++			if (logWeb) {
++				char who[32] = {0};
++				proc_selfname(who, sizeof(who));
++				IOLog("HOUJI-WEB-SURF: lookup %s id=%u fmt=0x%x pl=%u p0=(base=%u off=%u bpr=%u) p1=(base=%u off=%u bpr=%u) ret=0x%x\n",
++				    who, id, fmt, pl, p0.base, p0.offset, p0.bytesPerRow, p1.base, p1.offset, p1.bytesPerRow, (unsigned)ret);
++			}
 +		}
 +		sweet_surf_log_once("sel", selector);
 +		return ret;
@@ -1958,10 +2079,23 @@ index 0000000..7a7baba
 +		OSObject *obj = NULL;
 +		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
 +		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
++		const bool logWeb = (ret == kIOReturnSuccess && s != NULL &&
++		    (s->pixelFormat == 0x62336138u || s->planeCount > 1u)) && houji_web_surf_take_slot();
++		const uint32_t id = s ? s->id : 0, fmt = s ? s->pixelFormat : 0, pl = s ? s->planeCount : 0;
++		struct sweet_surface_plane p0 = {};
++		struct sweet_surface_plane p1 = {};
++		if (s && pl > 0) p0 = s->planes[0];
++		if (s && pl > 1) p1 = s->planes[1];
 +		if (ret == kIOReturnSuccess) {
 +			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
 +		}
 +		OSSafeReleaseNULL(obj);
++		if (logWeb) {
++			char who[32] = {0};
++			proc_selfname(who, sizeof(who));
++			IOLog("HOUJI-WEB-SURF: port-lookup %s id=%u fmt=0x%x pl=%u p0=(base=%u off=%u bpr=%u) p1=(base=%u off=%u bpr=%u) ret=0x%x\n",
++			    who, id, fmt, pl, p0.base, p0.offset, p0.bytesPerRow, p1.base, p1.offset, p1.bytesPerRow, (unsigned)ret);
++		}
 +		sweet_surf_log_once("sel", selector);
 +		return ret;
 +	}
@@ -2143,7 +2277,7 @@ index 0000000..93f5592
 +#define SWEET_SURFACE_MAX_PLANES        20
 +
 +struct sweet_surface_plane {
-+	uint32_t width, height, bytesPerRow, offset, size;
++	uint32_t width, height, base, offset, bytesPerRow, size;
 +	uint16_t bytesPerElement;
 +	uint8_t  elementWidth, elementHeight;
 +};
@@ -2194,7 +2328,7 @@ diff --git a/iokit/Kernel/arm/HoujiWeakStubs.cpp b/iokit/Kernel/arm/HoujiWeakStu
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +#include <stdint.h>
 +class OSObject;
 +extern "C" {
@@ -2208,6 +2342,7 @@ new file mode 100644
 +__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
 +__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
 +__attribute__((weak)) void houji_phasegov_tick(void) {}
++__attribute__((weak)) void houji_dvfs_touch(void) {}
 +__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
 +__attribute__((weak)) int native_ufs_fill_ramdisk(unsigned long, unsigned long) { return 1; }
 +__attribute__((weak)) int native_ufs_fill_report(void) { return 0; }
