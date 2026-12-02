@@ -99,7 +99,27 @@ jobs:
           restore-keys: |
             houji-m2v-cargo-
 
+      - name: Cache built Turnip dylib and Vulkan headers (iOS 16.7 arm64)
+        id: cache-turnip
+        uses: actions/cache@v4
+        with:
+          path: |
+            unixnu/build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+            unixnu/build/mesa-tu-ios/builtin-build-profile.json
+            unixnu/.cache/mesa-work/include
+          key: houji-m2v-turnip-${{ env.UNIXNU_REV }}-${{ env.MESA_REV }}-ios16.7-v1
+
+      - name: Cache built Rust metal2vulkan bridge (iOS 16.7 arm64)
+        id: cache-bridge
+        uses: actions/cache@v4
+        with:
+          path: |
+            unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
+            unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a.json
+          key: houji-m2v-bridge-${{ env.UNIXNU_REV }}-${{ env.M2V_REV }}-ios16.7-v1
+
       - name: Set up Mesa build venv
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -109,6 +129,7 @@ jobs:
           .cache/mesa-venv/bin/meson --version
 
       - name: Fetch pinned Mesa and apply 36 Turnip patches
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -212,9 +233,72 @@ jobs:
               "MTLTextureUsageShaderAtomic)",
               "((MTLTextureUsage)0x0020))",
           )
+          # 4. iOS 16.7.16 houji render-server preferences & display/primer policy (matching verified fix21b baseline):
+          #    - Disable CAEnableDeepFramebuffer so iOS 16 QuartzCore targets plain 8-bit BGRA instead of XR10/10-bit deep framebuffer.
+          #    - Disable serveScanout thread (houji uses SweetFramebuffer CPU scanout, not NativeGOP handoff).
+          #    - Only run background shader primer if NativeAdrenoMetal.primelist exists or gpu-prime=1 is explicitly set.
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
+              '        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
+              '        CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
+              '        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
+              '        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '        pthread_create(&scanout, &attributes, [](void *arg) -> void * {\n'
+              '            Gpu *g = static_cast<Gpu *>(arg);\n'
+              '            sleep(3);\n'
+              '            @try {\n'
+              '                bridgephase::serveScanout(*g, device);\n'
+              '            } @catch (NSException *exception) {\n'
+              '                g->mark(0x68f3);\n'
+              '            }\n'
+              '            return nullptr;\n'
+              '        }, gpu);',
+              '        // houji uses SweetFramebuffer CPU scanout; NativeGOP scanout handoff is not implemented.\n'
+              '        (void)scanout;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '        if (!bootArgSet("gpu-prime=0")) pthread_create(&primer, &attributes, [](void *) -> void * {',
+              '        char primePath[1024];\n'
+              '        if (requestedPath("NativeAdrenoMetal.primelist", primePath, sizeof primePath) || bootArgSet("gpu-prime=1"))\n'
+              '            pthread_create(&primer, &attributes, [](void *) -> void * {',
+          )
+          # 5. Bounded stderr diagnostic for the first 32 real Metal frontend refusals/problems (zero steady-state overhead;
+          #    makes any iOS 16 shader/pipeline/selector refusal immediately visible on |backboardd| in console/kernel ring).
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(!harmlessProblem(what)) {\n  char line[sizeof gFirstProblem];',
+              ' if(!harmlessProblem(what)) {\n'
+              '  static unsigned nbStderrCount = 0;\n'
+              '  if (nbStderrCount < 32) {\n'
+              '   ++nbStderrCount;\n'
+              '   fprintf(stderr, "[NBM-PROB %u] %s: %.360s\\n", nbStderrCount, getprogname(), what.UTF8String?:"?");\n'
+              '   fflush(stderr);\n'
+              '  }\n'
+              '  char line[sizeof gFirstProblem];',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}',
+              ' if(!pipelineArchives(d.binaryArchives,archives,error)){NBLOG(@"native-metal: render pipeline archive refused: %@",error?(*error).localizedDescription:@"?");delete p;return nil;}',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,\n'
+              '      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];',
+              '  NSString *why=[NSString stringWithFormat:@"%@ | vert %@ frag %@ c0=%lu d=%lu s=%lu sc=%lu linked %lu stitched %u/%u compiler %s",lastError(),\n'
+              '      d.vertexFunction.name,d.fragmentFunction.name,(unsigned long)d.colorAttachments[0].pixelFormat,\n'
+              '      (unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat,(unsigned long)d.rasterSampleCount,\n'
+              '      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];',
+          )
           PY
 
       - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -227,7 +311,12 @@ jobs:
         working-directory: unixnu
         run: |
           set -euo pipefail
-          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay
+          extra_args=()
+          if [ "${{ steps.cache-bridge.outputs.cache-hit }}" = "true" ]; then
+            echo "Reusing cached iOS 16.7 Rust metal2vulkan bridge archive"
+            extra_args+=(--reuse-bridge)
+          fi
+          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay "${extra_args[@]}"
           ls -laR build/adreno-metal-plugin/NativeAdrenoMetal.bundle
           cat build/adreno-metal-plugin/trust.json
           cat build/adreno-metal-plugin/NativeAdrenoMetal.bundle/gpu-build.json
@@ -358,6 +447,7 @@ jobs:
           PY
 
       - name: Run metal2vulkan-runtime functional unit tests on macOS host
+        if: steps.cache-bridge.outputs.cache-hit != 'true'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -380,4 +470,3 @@ jobs:
             unixnu/out/houji-m2v/**
             unixnu/.cache/mesa-tu-ios-*.log
             unixnu/build/adreno-metal-bridge/build-ios.log
-
