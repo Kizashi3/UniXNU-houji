@@ -13,6 +13,9 @@ int gpuWrite32(void *, uint32_t dword, uint32_t value);
 uint32_t gpuRead(uint32_t dword);
 void gpuWrite(uint32_t dword, uint32_t value);
 void gmuWrite(uint32_t gpuDword, uint32_t value);    // a GMU register numbered from the GPU base (0x23b09 style)
+int gmuReadCore(uint32_t gmuDword, uint32_t *value); // GMU core window dword (a6xx_gmu.xml offset, e.g. 0x5040)
+int gmuWriteCore(uint32_t gmuDword, uint32_t value);
+int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError);
 volatile uint8_t *smmu();                            // the whole adreno SMMU window, mapped by stage 4
 size_t smmuBytes();
 uint64_t nowUs();
@@ -31,3 +34,10 @@ bool publish();
 void publishReport();   // heartbeat line: connections opened and closed
 void execReport();      // heartbeat line: live RBBM_STATUS, CP rptr/wptr, CP_HW_FAULT and SMMU FSR
 } // namespace nx769j_gpu
+
+extern "C" {
+uint32_t houji_dvfs_flags(void);
+int houji_cpu_dvfs_start(void);
+int houji_cpu_dvfs_active(void);
+void houji_gpu_dvfs_start(unsigned bootLevel);
+}

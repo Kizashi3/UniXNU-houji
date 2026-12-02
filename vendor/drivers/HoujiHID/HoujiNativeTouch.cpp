@@ -14,6 +14,7 @@
 extern "C" void houji_native_touch_register_class();
 extern "C" void houji_pmic_buttons_start(void);
 extern "C" void houji_panel_power_start(void);
+extern "C" void houji_dvfs_touch(void);
 
 namespace {
 
@@ -281,6 +282,9 @@ extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size)
     HoujiTouchContact contacts[kHoujiTouchContacts] = {};
     unsigned count = 0;
     if (decodeHoujiTouchReport(frame, size, contacts, count)) {
+        if (count > 0) {
+            houji_dvfs_touch();
+        }
         touchDevice->submitFrame(contacts, count);
     }
 }

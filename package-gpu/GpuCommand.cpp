@@ -148,6 +148,15 @@ bool hwInit()
 	gpuWrite(A740_UCHE_CACHE_WAYS, 1u << 23);
 	gpuWrite(A740_CP_AHB_CNTL, 0x1);
 	gpuWrite(A740_RBBM_PERFCTR_CNTL, 0x1);
+	/* Enable GMU CX power counter 0 (countable 5 = GPU_BUSY on 19.2 MHz XOCLK0, Linux a6xx_gpu.c). */
+	gmuWriteCore(0x930eu, 0xff000000u);
+	{
+		uint32_t pwrSel = 0;
+		if (gmuReadCore(0x5041u, &pwrSel) == 0) {
+			gmuWriteCore(0x5041u, (pwrSel & ~0xffu) | (1u << 5));
+		}
+		gmuWriteCore(0x5040u, 1u);
+	}
 	gpuWrite(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
 	gpuWrite(A740_UCHE_CLIENT_PF, (1u << 7) | 0x1);
 	gpuWrite(A740_CP_PROTECT_CNTL, (1u << 0) | (1u << 1) | (1u << 3));

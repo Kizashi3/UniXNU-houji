@@ -20,6 +20,7 @@
 // It runs in a thread a few seconds after bsd_init. The lines are printed as they happen and again by the heartbeat
 // (nx769j_gpu_report), so a photo shows the last stage reached.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -276,6 +277,8 @@ ShengGmuMmio gColdMmio;
 ShengGmuDevice gColdDevice;
 ShengGmuConfig gColdConfig;
 ShengGmuStartupResult gColdResult;
+IOLock *gHfiLock;
+unsigned gGpuBootPerf = 11;
 
 int coldSha256(void *, const void *data, size_t bytes, uint8_t digest[32])
 {
@@ -412,12 +415,19 @@ bool gpuOn()
 	io.write32(io.cookie, ShengGmuCore, kG2hMask, ~(1u << 23));   // only CM3_FAULT
 	io.barrier(io.cookie);
 	const uint32_t gxBefore = rd32(ShengGmuCore, kGxStatus);
+	if (!gHfiLock) {
+		gHfiLock = IOLockAlloc();
+	}
+	const unsigned reqBoot = (houji_dvfs_flags() & 2u) ? 5u : 11u;
 	unsigned bw = 1;
-	const unsigned perf = ShengGmuPerfVote(11, &bw);
+	const unsigned perf = ShengGmuPerfVote(reqBoot, &bw);
+	gGpuBootPerf = perf;
 	const uint32_t vote[3] = {1, perf, bw};
 	uint32_t out[16], error = 0;
 	size_t count = 0;
+	if (gHfiLock) IOLockLock(gHfiLock);
 	const unsigned voted = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
+	if (gHfiLock) IOLockUnlock(gHfiLock);
 	unsigned polls = 0;
 	stage(0x82);
 	if (!voted) {
@@ -481,7 +491,11 @@ void worker(void *, wait_result_t)
 		stage(started ? 0xfa : 0xf9);
 		return;
 	}
-	stage(nx769j_gpu::publish() ? 0xfc : 0xfb);
+	const bool published = nx769j_gpu::publish();
+	stage(published ? 0xfc : 0xfb);
+	if (published && (houji_dvfs_flags() & 2u)) {
+		houji_gpu_dvfs_start(gGpuBootPerf);
+	}
 }
 } // namespace
 
@@ -508,6 +522,36 @@ void gpuWrite(uint32_t dword, uint32_t value) { gpuWrite32(nullptr, dword, value
 void gmuWrite(uint32_t gpuDword, uint32_t value)
 {
 	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(gpuDword), value);
+}
+int gmuReadCore(uint32_t gmuDword, uint32_t *value)
+{
+	if (!value || !gColdDevice.io.read32) return 1;
+	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, size_t(gmuDword) * 4, value);
+}
+int gmuWriteCore(uint32_t gmuDword, uint32_t value)
+{
+	if (!gColdDevice.io.write32) return 1;
+	const int r = gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, size_t(gmuDword) * 4, value);
+	if (!r && gColdDevice.io.barrier) gColdDevice.io.barrier(gColdDevice.io.cookie);
+	return r;
+}
+int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError)
+{
+	if (!gHfiLock || gStage < 0x83 || gColdDevice.poisoned || gColdDevice.hfi.poisoned) return -1;
+	unsigned bw = 1;
+	const unsigned perf = ShengGmuPerfVote(level, &bw);
+	const uint32_t vote[3] = {1, perf, bw};
+	uint32_t out[16] = {}, error = 0;
+	size_t count = 0;
+	IOLockLock(gHfiLock);
+	const unsigned status = gColdDevice.hfi.poisoned ? unsigned(AdrenoHfiPoisoned)
+	    : unsigned(AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error));
+	IOLockUnlock(gHfiLock);
+	if (outPerf) *outPerf = perf;
+	if (outBw) *outBw = bw;
+	if (outError) *outError = error;
+	if (status != AdrenoHfiSuccess) return int(status);
+	return error ? -2 : 0;
 }
 volatile uint8_t *smmu() { return gSmmuMap ? reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) : nullptr; }
 size_t smmuBytes() { return kSmmuWindow; }

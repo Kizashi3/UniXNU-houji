@@ -88,8 +88,23 @@ void houjiBoostCpuEpssOnce()
 }
 } // namespace
 
+extern "C" uint64_t houji_gpu_submit_activity(void)
+{
+	uint32_t submitted = 0, completed = 0;
+	return native_adreno_fences(&submitted, &completed) ? (uint64_t)submitted : 0ULL;
+}
+
+extern "C" uint32_t houji_gpu_outstanding(void)
+{
+	uint32_t submitted = 0, completed = 0;
+	if (!native_adreno_fences(&submitted, &completed)) return 0u;
+	const int32_t diff = (int32_t)(submitted - completed);
+	return diff > 0 ? (uint32_t)diff : 0u;
+}
+
 extern "C" void houji_phasegov_tick(void)
 {
+	if (houji_cpu_dvfs_active()) return;
 	volatile uint8_t *base = gEpssBase;
 	if (!base) return;
 	if (!gPhaseGovSaved) {
@@ -210,7 +225,9 @@ publish()
 	native_adreno_walk_coherent[0] = 1;
 	__asm__ volatile("dsb ishst" ::: "memory");
 	IOLog("HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)\n");
-	houjiBoostCpuEpssOnce();
+	if (!(houji_dvfs_flags() & 1u) || !houji_cpu_dvfs_start()) {
+		houjiBoostCpuEpssOnce();
+	}
 	progress(0xc2);
 	AGXAccelerator *accelerator = new AGXAccelerator;
 	if (!accelerator || !accelerator->init()) {
