@@ -2,7 +2,7 @@ Enable WB+ISH hardware IO-coherence for both RO and RW imported IOSurfaces on SM
 
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
-@@ -335,7 +335,7 @@
+@@ -339,7 +339,7 @@
       * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
      /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
       * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */

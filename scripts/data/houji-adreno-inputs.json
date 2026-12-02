@@ -47,6 +47,7 @@
     "NativeAdrenoGmuMemory.cpp",
     "NativeAdrenoVm.cpp",
     "NativeAdrenoMemory.cpp",
+    "NativeAdrenoPool.cpp",
     "NativeAdrenoSmmuMemory.cpp",
     "NativeAdrenoSmmuContext.cpp",
     "NativeAdrenoCpu.cpp",

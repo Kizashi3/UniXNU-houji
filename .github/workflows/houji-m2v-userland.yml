@@ -1,0 +1,345 @@
+name: houji m2v 120Hz userland (iOS 16 arm64)
+
+on:
+  push:
+    branches:
+      - codex/houji-m2v-120hz
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Xcode version on the macos-26 runner
+        required: true
+        default: "26.6"
+
+permissions:
+  contents: read
+
+jobs:
+  userland:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      UNIXNU_REV: "137740473de6ce9026484f69eb3c5d1703cf77ee"
+      MESA_REV: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+      M2V_REV: "87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
+      XCODE_INPUT: ${{ inputs.xcode }}
+    steps:
+      - name: Check out UniXNU upstream (137740473d)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          path: unixnu
+          persist-credentials: false
+
+      - name: Check out required GPU submodules
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          git submodule init drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
+          git submodule update --init drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4
+          echo "AdrenoMetal: $(git -C drivers/AdrenoMetal rev-parse HEAD)"
+          echo "Adreno740:   $(git -C drivers/Adreno740 rev-parse HEAD)"
+          echo "AdrenoPM4:   $(git -C kits/AdrenoPM4 rev-parse HEAD)"
+          test -f drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm
+          test -f drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+          test -f drivers/Adreno740/NativeAdrenoABI.h
+          test -f kits/AdrenoPM4/AdrenoPM4.c
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and install build tools
+        run: |
+          set -euo pipefail
+          selected=""
+          for candidate in "/Applications/Xcode_${XCODE_INPUT:-26.6}.app/Contents/Developer" \
+                           "$(xcode-select -p)" /Applications/Xcode.app/Contents/Developer; do
+            if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+              selected="$candidate"
+              break
+            fi
+          done
+          test -n "$selected"
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$selected"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+          brew install bison ninja glslang shaderc spirv-tools llvm
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup target add aarch64-apple-ios --toolchain 1.98.0
+          rustc +1.98.0 --version
+          cargo +1.98.0 --version
+          /opt/homebrew/opt/llvm/bin/llvm-as --version
+          glslangValidator --version | head -n 2
+          glslc --version | head -n 2
+          spirv-val --version | head -n 2
+
+      - name: Set up Mesa build venv
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/pip install --upgrade pip
+          .cache/mesa-venv/bin/pip install -r scripts/requirements-adreno-compiler.txt
+          .cache/mesa-venv/bin/meson --version
+
+      - name: Fetch pinned Mesa and apply 36 Turnip patches
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/mesa-work
+          git -C .cache/mesa-work init -q
+          git -C .cache/mesa-work remote add origin https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
+          if ! git -C .cache/mesa-work fetch --depth 1 origin "$MESA_REV"; then
+            echo "Chromium mirror failed, falling back to freedesktop gitlab"
+            git -C .cache/mesa-work remote set-url origin https://gitlab.freedesktop.org/mesa/mesa.git
+            git -C .cache/mesa-work fetch --depth 1 origin "$MESA_REV"
+          fi
+          git -C .cache/mesa-work checkout -q FETCH_HEAD
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          pins = json.loads((root / "scripts/data/adreno-compiler-inputs.json").read_text())
+          mesa = root / ".cache/mesa-work"
+          assert subprocess.check_output(["git", "-C", str(mesa), "rev-parse", "HEAD"], text=True).strip() == pins["mesa"]["commit"]
+          for idx, rel in enumerate(pins["patches"], 1):
+              patch = root / rel
+              subprocess.run(["git", "-C", str(mesa), "apply", str(patch)], check=True)
+              print(f"[{idx:02d}/{len(pins['patches'])}] applied {rel}")
+          import sys
+          sys.path.insert(0, str(root / "scripts"))
+          from mesa_patch_identity import validate_recorded_patches
+          validate_recorded_patches(root, mesa, pins)
+          print("PASS: all 36 Mesa Turnip patches validated cleanly")
+          PY
+
+      - name: Fetch pinned UniXNU/metal2vulkan translator
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/gpu-reference/metal2vulkan
+          git -C .cache/gpu-reference/metal2vulkan init -q
+          git -C .cache/gpu-reference/metal2vulkan remote add origin https://github.com/UniXNU/metal2vulkan.git
+          git -C .cache/gpu-reference/metal2vulkan fetch --depth 1 origin "$M2V_REV"
+          git -C .cache/gpu-reference/metal2vulkan checkout -q FETCH_HEAD
+          git -C .cache/gpu-reference/metal2vulkan rev-parse HEAD
+
+      - name: Apply surgical iOS 16.7.16 arm64 adaptation (Adreno 750 target)
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path_str, old, new):
+              p = Path(path_str)
+              txt = p.read_text()
+              cnt = txt.count(old)
+              if cnt != 1:
+                  raise SystemExit(f"{path_str}: expected 1 match for {old!r}, found {cnt}")
+              p.write_text(txt.replace(old, new, 1))
+              print(f"Patched {path_str}: {old!r} -> {new!r}")
+
+          # 1. Target iOS 16.0 (non-PAC arm64) for Xiaomi 14 houji iOS 16.7.16 (20H392)
+          replace_once(
+              "scripts/build-turnip-darwin.py",
+              "'ios': 'arm64-apple-ios17.0'",
+              "'ios': 'arm64-apple-ios16.0'",
+          )
+          replace_once(
+              "scripts/build-adreno-metal-bridge.py",
+              "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0'",
+              "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '16.0'",
+          )
+          replace_once(
+              "scripts/build-adreno-metal-plugin.py",
+              "'ios': 'arm64-apple-ios17.0'",
+              "'ios': 'arm64-apple-ios16.0'",
+          )
+          replace_once(
+              "scripts/build-adreno-metal-plugin.py",
+              "'MinimumOSVersion': '27.0' if IOS27 else '17.0'",
+              "'MinimumOSVersion': '27.0' if IOS27 else '16.0'",
+          )
+          # 2. Relax _MTLDevice instance size check (iOS 16.7.16 _MTLDevice is 528 B vs iPadOS 17's 536 B;
+          #    the dynamic subclass adds zero ivars and reads none of _MTLDevice's ivars, just as arm64e does).
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}',
+              'if(!base || class_getInstanceSize(base)<64){NBLOG(@"native-metal: unexpected _MTLDevice ABI (%zu)",base?class_getInstanceSize(base):0);return nil;}',
+          )
+          PY
+
+      - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 scripts/build-turnip-darwin.py --target ios
+          lib="build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib"
+          ls -lh "$lib"
+          otool -l "$lib" | grep -A 6 LC_BUILD_VERSION | head -n 12
+
+      - name: Build AdrenoMetal bundle and metal2vulkan bridge (iOS 16 arm64)
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 scripts/build-adreno-metal-plugin.py --target ios --no-replay
+          ls -laR build/adreno-metal-plugin/NativeAdrenoMetal.bundle
+          cat build/adreno-metal-plugin/trust.json
+          cat build/adreno-metal-plugin/NativeAdrenoMetal.bundle/gpu-build.json
+
+      - name: Run metal2vulkan-runtime unit tests on macOS host
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          cargo +1.98.0 test --lib \
+            --manifest-path .cache/gpu-reference/metal2vulkan/crates/metal2vulkan-runtime/Cargo.toml
+
+      - name: Audit binaries and pack houji-m2v2303.gpuaddon (addons-m2v)
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, struct, subprocess, zlib
+          from pathlib import Path
+
+          root = Path.cwd()
+          out_dir = root / "out/houji-m2v"
+          shutil.rmtree(out_dir, ignore_errors=True)
+          out_dir.mkdir(parents=True)
+
+          plugin_out = root / "build/adreno-metal-plugin"
+          bundle_src = plugin_out / "NativeAdrenoMetal.bundle"
+          trust = json.loads((plugin_out / "trust.json").read_text())
+          gpu_build = json.loads((bundle_src / "gpu-build.json").read_text())
+
+          exe = bundle_src / "NativeAdrenoMetal"
+          turnip = bundle_src / "libvulkan_freedreno.dylib"
+
+          summary = []
+          for label, path in [("NativeAdrenoMetal", exe), ("libvulkan_freedreno.dylib", turnip)]:
+              ot = subprocess.check_output(["otool", "-l", str(path)], text=True)
+              m = re.search(r"cmd LC_BUILD_VERSION.*?platform (\d+).*?minos ([0-9.]+)", ot, re.S)
+              if not m:
+                  raise SystemExit(f"{label}: missing LC_BUILD_VERSION")
+              plat, minos = m.group(1), m.group(2)
+              print(f"{label}: platform={plat} minos={minos} bytes={path.stat().st_size}")
+              if plat != "2" or not minos.startswith("16."):
+                  raise SystemExit(f"{label}: expected iOS (platform=2) minos 16.x, got platform={plat} minos={minos}")
+              summary.append(f"{label}: platform={plat} minos={minos} bytes={path.stat().st_size}")
+
+          # Verify M1-M9 / OPT-B1 / OPT-PF / Darwin KMD markers are present
+          exe_bytes = exe.read_bytes()
+          tu_bytes = turnip.read_bytes()
+          checks = [
+              (exe_bytes, b"METAL2VULKAN_DYN_FEEDBACK_LOOP", "NativeAdrenoMetal"),
+              (exe_bytes, b"METAL2VULKAN_PASS_FUSION", "NativeAdrenoMetal"),
+              (exe_bytes, b"NativeAdrenoMetal.publish", "NativeAdrenoMetal"),
+              (tu_bytes, b"TU_DARWIN_SERVICE", "Turnip"),
+              (tu_bytes, b"NativeAdrenoGpu", "Turnip"),
+          ]
+          for blob, needle, who in checks:
+              present = needle in blob
+              print(f"Marker {who} {needle.decode()}: {'YES' if present else 'NO'}")
+              summary.append(f"Marker {who} {needle.decode()}: {'YES' if present else 'NO'}")
+              if not present:
+                  raise SystemExit(f"Missing expected marker {needle!r} in {who}")
+
+          # Pack NGPUADD2 strictly under addons-m2v/ (never touches fix21b's addons/)
+          def pad8(b: bytes) -> bytes:
+              return b + bytes(-len(b) % 8)
+
+          entries = []
+          for p in sorted(bundle_src.rglob("*")):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(bundle_src).as_posix()
+              mode = 0o755 if rel in ("NativeAdrenoMetal", "libvulkan_freedreno.dylib") else 0o644
+              entries.append((f"addons-m2v/NativeAdrenoMetal.bundle/{rel}", mode, p.read_bytes()))
+          # Enable published mode (backboardd render server + client Metal devices)
+          entries.append(("addons-m2v/NativeAdrenoMetal.publish", 0o644, b""))
+
+          body = bytearray()
+          manifest_entries = []
+          for name, mode, raw in entries:
+              assert name.startswith("addons-m2v/") and ".." not in name and "//" not in name
+              enc = name.encode("ascii") + b"\0"
+              packed = zlib.compress(raw, 9)
+              assert zlib.decompress(packed) == raw
+              body += struct.pack("<IIQQ", len(enc), mode, len(raw), len(packed)) + pad8(enc) + pad8(packed)
+              manifest_entries.append({
+                  "path": name,
+                  "mode": oct(mode),
+                  "raw_bytes": len(raw),
+                  "packed_bytes": len(packed),
+                  "sha256": hashlib.sha256(raw).hexdigest(),
+              })
+              line = f"  pack {name} mode={oct(mode)} raw={len(raw)} packed={len(packed)}"
+              print(line)
+              summary.append(line)
+
+          addon = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+          addon_path = out_dir / "houji-m2v2303.gpuaddon"
+          addon_path.write_bytes(addon)
+          addon_sha = hashlib.sha256(addon).hexdigest()
+          print(f"Wrote {addon_path.name}: {len(addon)} bytes ({len(addon)/1048576:.2f} MiB), sha256={addon_sha}")
+          summary.append(f"addon: {len(addon)} bytes ({len(addon)/1048576:.2f} MiB), sha256={addon_sha}")
+
+          cdhashes = {
+              "target": "arm64-apple-ios16.0",
+              "device": "houji (SM8650 / Adreno 750 / iOS 16.7.16 20H392)",
+              "unixnu_commit": os.environ["UNIXNU_REV"],
+              "mesa_commit": os.environ["MESA_REV"],
+              "metal2vulkan_commit": os.environ["M2V_REV"],
+              "adrenometal_commit": gpu_build.get("component"),
+              "runtime_id": gpu_build.get("runtime"),
+              "turnip_uuid": gpu_build.get("turnip_uuid"),
+              "cache_build": gpu_build.get("cache_build"),
+              "addon_bytes": len(addon),
+              "addon_sha256": addon_sha,
+              "executables": [
+                  {
+                      "name": "NativeAdrenoMetal",
+                      "cdhash": trust["cdhash"],
+                      "bytes": exe.stat().st_size,
+                      "sha256": hashlib.sha256(exe_bytes).hexdigest(),
+                  },
+                  {
+                      "name": "libvulkan_freedreno.dylib",
+                      "cdhash": trust["turnip_cdhash"],
+                      "bytes": turnip.stat().st_size,
+                      "sha256": hashlib.sha256(tu_bytes).hexdigest(),
+                  },
+              ],
+              "entries": manifest_entries,
+          }
+          (out_dir / "cdhashes.json").write_text(json.dumps(cdhashes, indent=2) + "\n")
+          shutil.copyfile(plugin_out / "trust.json", out_dir / "trust.json")
+          shutil.copyfile(bundle_src / "gpu-build.json", out_dir / "gpu-build.json")
+          shutil.copytree(bundle_src, out_dir / "NativeAdrenoMetal.bundle")
+          (out_dir / "build-summary.txt").write_text("\n".join(summary) + "\n")
+          PY
+
+      - name: Upload houji m2v userland artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-m2v-userland-${{ github.run_number }}
+          if-no-files-found: warn
+          path: |
+            unixnu/out/houji-m2v/**
+            unixnu/.cache/mesa-tu-ios-*.log
+            unixnu/build/adreno-metal-bridge/build-ios.log
+

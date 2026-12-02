@@ -9,6 +9,7 @@ on:
       - codex/gpu-a750-v108
       - gpu-vktest-launchd-r738
       - codex/houji-wifi-macos-test
+      - codex/houji-m2v-120hz
     paths-ignore:
       - ".github/workflows/data-seed-2g.yml"
       - "scripts/make-data-seed.py"
@@ -61,9 +62,27 @@ jobs:
             test -n "$armcpu_main"
             echo "unixnu: retargeting drivers/ArmCpu from the dangling pin to $armcpu_main"
             git update-index --cacheinfo 160000,"$armcpu_main",drivers/ArmCpu
+            if [ "${GITHUB_REF_NAME:-}" = "codex/houji-m2v-120hz" ]; then
+              adreno740_rev="18384cb4f5ed73538c05c16ee5e66b8015f39028"
+              echo "unixnu: retargeting drivers/Adreno740 to $adreno740_rev"
+              git update-index --cacheinfo 160000,"$adreno740_rev",drivers/Adreno740
+            fi
             git submodule update --init --recursive
             test -f drivers/ArmCpu/ArmCpu.cpp
             git -C drivers/ArmCpu rev-parse --short HEAD
+            if [ "${GITHUB_REF_NAME:-}" = "codex/houji-m2v-120hz" ]; then
+              if [ ! -f drivers/Adreno740/NativeAdrenoPool.cpp ]; then
+                echo "unixnu: materialising UniXNU/Adreno740 @ $adreno740_rev via tarball"
+                rm -rf /tmp/adreno740-src
+                mkdir -p /tmp/adreno740-src
+                curl -fsSL --retry 4 -o /tmp/adreno740.tar.gz                   "https://api.github.com/repos/UniXNU/Adreno740/tarball/$adreno740_rev"
+                tar -xzf /tmp/adreno740.tar.gz -C /tmp/adreno740-src
+                rm -rf drivers/Adreno740/*
+                cp -a /tmp/adreno740-src/UniXNU-Adreno740-*/. drivers/Adreno740/
+              fi
+              test -f drivers/Adreno740/NativeAdrenoPool.cpp
+              echo "Adreno740 HEAD: $(git -C drivers/Adreno740 rev-parse --short HEAD 2>/dev/null || echo tarball)"
+            fi
             test -d kits/XnuPrelink/patches
           } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
@@ -834,7 +853,7 @@ jobs:
           # DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-native-legacy-display.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Install the Houji Wi-Fi XNU patch
-        if: github.ref_name == 'codex/houji-wifi-macos-test'
+        if: github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz'
         working-directory: unixnu
         run: |
           set -euo pipefail
@@ -935,7 +954,7 @@ jobs:
           fi
 
       - name: Verify native Wi-Fi in the linked kernel
-        if: success() && github.ref_name == 'codex/houji-wifi-macos-test'
+        if: success() && (github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz')
         working-directory: unixnu
         run: |
           python3 - <<'PY'
@@ -959,6 +978,16 @@ jobs:
           ):
               if marker not in kernel:
                   raise SystemExit(f"Missing native Wi-Fi marker {marker!r}")
+          import os
+          if os.environ.get("GITHUB_REF_NAME") == "codex/houji-m2v-120hz":
+              for marker in (
+                  b"HOUJI-GPU-ADDON: files=%u written=%d same=%d failed=%d err=%d",
+                  b"NativeRamBlock: GpuAddon ready phys=0x%llx",
+                  b"gpu-status-page",
+              ):
+                  if marker not in kernel:
+                      raise SystemExit(f"Missing m2v-120hz marker {marker!r}")
+              print("PASS: m2v-120hz kernel markers verified (Adreno740@18384cb4 + GpuAddon + addons-m2v)")
           PY
 
       - name: Audit IOBlockStorageDevice ABI (diagnostic)
@@ -982,7 +1011,7 @@ jobs:
           } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Build APFS Data seed (hdiutil, sheng method)
-        if: always() && github.ref_name != 'codex/houji-wifi-macos-test'
+        if: always() && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
         working-directory: unixnu
         run: |
           mkdir -p "$DIAG_DIR" out/houji/kernel
@@ -1066,7 +1095,7 @@ jobs:
         run: shasum -a 256 out/houji/kernel/kernel.macho > out/houji/kernel/kernel.macho.sha256
 
       - name: Upload kernel and reports
-        if: always() && github.ref_name != 'codex/houji-wifi-macos-test'
+        if: always() && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
         uses: actions/upload-artifact@v4
         with:
           name: houji-xnu-kernel-${{ github.run_number }}
@@ -1082,7 +1111,7 @@ jobs:
             device/unixnu.lock
 
       - name: Upload Houji Wi-Fi verification artifacts
-        if: always() && github.ref_name == 'codex/houji-wifi-macos-test'
+        if: always() && (github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz')
         uses: actions/upload-artifact@v4
         with:
           name: houji-wifi-kernel-${{ github.run_number }}
@@ -1098,7 +1127,7 @@ jobs:
       # paths that anonymous HTTP can read: the ci-kernel-mrk branch for text
       # and a release for the binaries.
       - name: Publish CI diagnostics
-        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-macos-test'
+        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

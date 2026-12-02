@@ -1,6 +1,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IODeviceMemory.h>
+#include <string.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/c++/OSData.h>
@@ -209,4 +211,66 @@ extern "C" int native_ram_block_volume_seed(const char *uuid, dev_t *device, cha
 extern "C" int native_ram_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size)
 {
     return native_ram_block_volume_seed(uuid, device, path, size, nullptr, nullptr, nullptr);
+}
+
+extern "C" unsigned long gPhysBase, gPhysSize;
+
+// The GPU addon the loader placed in memory (/chosen/memory-map/GpuAddon, NGPUADD2),
+// read by kern_exec.c when houji-extensions-bind=2. Boot memory: mapping lives for boot.
+extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes)
+{
+    if (!data || !bytes) return 0;
+    *data = nullptr;
+    *bytes = 0;
+    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+    if (!map) {
+        IOLog("NativeRamBlock: GpuAddon lookup failed (no /chosen/memory-map)\n");
+        return 0;
+    }
+    OSData *range = OSDynamicCast(OSData, map->getProperty("GpuAddon"));
+    uint64_t physical = 0, size = 0;
+    if (range && range->getLength() >= 16) {
+        memcpy(&physical, range->getBytesNoCopy(), 8);
+        memcpy(&size, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+    }
+    map->release();
+    if (!physical || !size || size > (UINT64_C(64) << 20) || (physical & 4095ULL)) {
+        IOLog("NativeRamBlock: GpuAddon absent/invalid phys=0x%llx size=%llu\n",
+              (unsigned long long)physical, (unsigned long long)size);
+        return 0;
+    }
+    const bool inPhys = (physical >= gPhysBase && size <= gPhysSize &&
+                         (physical - gPhysBase) <= (gPhysSize - size));
+    const uint8_t *ptr = nullptr;
+    if (inPhys) {
+        ptr = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
+    } else {
+        static IOMemoryMap *gAddonMap = nullptr;
+        static uint64_t gAddonPhys = 0;
+        static uint64_t gAddonSize = 0;
+        if (!gAddonMap || gAddonPhys != physical || gAddonSize != size) {
+            const uint64_t mapBytes = (size + 4095ULL) & ~4095ULL;
+            IODeviceMemory *mem = IODeviceMemory::withRange(physical, mapBytes);
+            if (mem) {
+                gAddonMap = mem->map(kIOMapAnywhere | kIOMapDefaultCache);
+                mem->release();
+                gAddonPhys = physical;
+                gAddonSize = size;
+            }
+        }
+        if (gAddonMap) {
+            ptr = reinterpret_cast<const uint8_t *>(gAddonMap->getVirtualAddress());
+        }
+    }
+    if (!ptr) {
+        IOLog("NativeRamBlock: GpuAddon map failed phys=0x%llx size=%llu inPhys=%d\n",
+              (unsigned long long)physical, (unsigned long long)size, inPhys ? 1 : 0);
+        return 0;
+    }
+    IOLog("NativeRamBlock: GpuAddon ready phys=0x%llx size=%llu inPhys=%d magic=%02x%02x%02x%02x\n",
+          (unsigned long long)physical, (unsigned long long)size, inPhys ? 1 : 0,
+          ptr[0], size > 1 ? ptr[1] : 0, size > 2 ? ptr[2] : 0, size > 3 ? ptr[3] : 0);
+    *data = ptr;
+    *bytes = size;
+    return 1;
 }
