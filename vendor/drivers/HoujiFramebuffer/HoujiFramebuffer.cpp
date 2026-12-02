@@ -1937,7 +1937,9 @@ houjiTouchProbe(void)
 	IOSleep(6000);
 	int bbPower = houjiTouchPowerOn();
 	HOUJI_FB_LOG("touch v30: power=%d", bbPower);
-
+	if (bbPower == 0 && useNativeTouch) {
+		houji_battery_board_start();
+	}
 	HOUJI_FB_LOG("touch v30: reset about to run");
 	IOSleep(6000);
 	houjiTouchReset();
@@ -2261,7 +2263,6 @@ houji_fb_bootstrap(void)
 		return;
 	}
 	houjiKeyEventsBootstrap(platform);
-	houji_battery_board_start();
 	{
 		thread_t touchThread = nullptr;
 		kern_return_t tr = kernel_thread_start((thread_continue_t)houjiTouchThreadMain,
