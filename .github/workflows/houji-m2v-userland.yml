@@ -278,7 +278,7 @@ jobs:
               '  static unsigned nbStderrCount = 0;\n'
               '  if (nbStderrCount < 32) {\n'
               '   ++nbStderrCount;\n'
-              '   fprintf(stderr, "[NBM-PROB %u] %s: %.360s\\n", nbStderrCount, getprogname(), what.UTF8String?:"?");\n'
+              '   fprintf(stderr, "[NBM-PROB %u] %s: %.512s\\n", nbStderrCount, getprogname(), what.UTF8String?:"?");\n'
               '   fflush(stderr);\n'
               '  }\n'
               '  char line[sizeof gFirstProblem];',
@@ -292,9 +292,14 @@ jobs:
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,\n'
               '      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];',
-              '  NSString *why=[NSString stringWithFormat:@"%@ | vert %@ frag %@ c0=%lu d=%lu s=%lu sc=%lu linked %lu stitched %u/%u compiler %s",lastError(),\n'
-              '      d.vertexFunction.name,d.fragmentFunction.name,(unsigned long)d.colorAttachments[0].pixelFormat,\n'
-              '      (unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat,(unsigned long)d.rasterSampleCount,\n'
+              '  MTLRenderPipelineColorAttachmentDescriptor *c0d=d.colorAttachments[0];\n'
+              '  NSString *why=[NSString stringWithFormat:@"c0=%lu bl=%d mask=0x%lx rgb=%lu/%lu/%lu a=%lu/%lu/%lu c1=%lu d=%lu s=%lu sc=%lu v=%@ f=%@ | %@ | linked %lu stitched %u/%u compiler %s",\n'
+              '      (unsigned long)c0d.pixelFormat,(int)c0d.blendingEnabled,(unsigned long)c0d.writeMask,\n'
+              '      (unsigned long)c0d.sourceRGBBlendFactor,(unsigned long)c0d.destinationRGBBlendFactor,(unsigned long)c0d.rgbBlendOperation,\n'
+              '      (unsigned long)c0d.sourceAlphaBlendFactor,(unsigned long)c0d.destinationAlphaBlendFactor,(unsigned long)c0d.alphaBlendOperation,\n'
+              '      (unsigned long)d.colorAttachments[1].pixelFormat,(unsigned long)d.depthAttachmentPixelFormat,\n'
+              '      (unsigned long)d.stencilAttachmentPixelFormat,(unsigned long)d.rasterSampleCount,\n'
+              '      d.vertexFunction.name,d.fragmentFunction.name,lastError(),\n'
               '      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];',
           )
           PY
@@ -473,5 +478,3 @@ jobs:
             unixnu/.cache/mesa-tu-ios-*.log
             unixnu/build/adreno-metal-bridge/build-ios.log
 
-
-# trigger: push-runner-20261203-0236
