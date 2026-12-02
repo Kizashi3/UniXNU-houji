@@ -51,14 +51,26 @@ bool carveoutUnmanaged(uint64_t start, uint64_t size)
 void batteryThread(void *argument, wait_result_t)
 {
     const auto mode = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument));
-    IOSleep(30000);
     uint64_t modemBlocks = 0;
-    if (!houji_modem_partition(&modemBlocks)) {
-        IOLog("HOUJI-BATTERY: modem_a unavailable\n");
-    } else if (carveoutUnmanaged(0x9de80000, 0x80000) &&
-               carveoutUnmanaged(0x9df00000, 0x4680000) &&
-               houji_adsp_preflight() && mode == kPublish) {
-        houji_adsp_run();
+    unsigned waitedMs = 0;
+    bool modemReady = false;
+    for (waitedMs = 0; waitedMs <= 30000; waitedMs += 250) {
+        if (houji_modem_partition(&modemBlocks)) {
+            modemReady = true;
+            break;
+        }
+        IOSleep(250);
+    }
+    if (!modemReady) {
+        IOLog("HOUJI-BATTERY: modem_a unavailable after %u ms\n", waitedMs);
+    } else {
+        IOLog("HOUJI-BATTERY: modem_a ready wait_ms=%u blocks=%llu\n",
+              waitedMs, static_cast<unsigned long long>(modemBlocks));
+        if (carveoutUnmanaged(0x9de80000, 0x80000) &&
+            carveoutUnmanaged(0x9df00000, 0x4680000) &&
+            houji_adsp_preflight() && mode == kPublish) {
+            houji_adsp_run();
+        }
     }
     thread_terminate(current_thread());
 }
