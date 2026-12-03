@@ -270,9 +270,9 @@ jobs:
               '            pthread_create(&primer, &attributes, [](void *) -> void * {',
           )
           # 5. Withhold MTLGPUFamilyApple3+ ONLY from backboardd, QuartzCore.framework, and RenderBox.framework
-          #    (restoring p1g's working SpringBoard CoreImage/MaterialKit App Library blur — p1h's global Apple3 withhold
-          #    broke App Library background into permanent black IMG_0521), while keeping supportsExtendedXR10Formats=0 globally
-          #    to prevent AegirPoster crash loop, and letting Patch #8 decode any BGR10_XR/BGRA10_XR IOSurface to RGBA16Float.
+          #    (preserving SpringBoard CoreImage/MaterialKit blur), while keeping upstream's Poster exemption
+          #    on supportsExtendedXR10Formats (CollectionsPoster/PridePosterExtension wallpaper rendering)
+          #    and letting Patch #8 decode BGR10_XR/BGRA10_XR IOSurfaces to RGBA16Float.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];',
@@ -303,11 +303,6 @@ jobs:
               ' }\n'
               ' return gFamilyAnswer(self,_cmd,family);\n'
               '}',
-          )
-          replace_once(
-              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              'if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;',
-              'if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;',
           )
           # 6. Bounded SHORT stderr diagnostic (< 180 B/line so kernel stderr pipe never drops it) for the first 32 real Metal frontend refusals.
           replace_once(
@@ -347,12 +342,10 @@ jobs:
               '  NSString *why=[NSString stringWithFormat:@"c0=%lu bl=%d | %@ | frag %@",\n'
               '      (unsigned long)c0d.pixelFormat,(int)c0d.blendingEnabled,lastError(),d.fragmentFunction.name];',
           )
-          # 7. houji SweetFramebuffer CPU-scanout direct Vulkan-fence waitUntilScheduled + SM8650 IO-coherent surface-flush skip:
-          #    - Boot 9 (p1g) proved backboardd uses waitUntilScheduled with sh=0 (zero scheduledHandlers), recovering copy_us
-          #      4.18 ms -> 1.008 ms and eliminating 100% of mid-frame splitting. Waiting directly on nmb_command_buffer_wait(_handle,0)
-          #      in waitUntilScheduled for ALL callers (matching verified houji-ref-sched sync contract, without completion-thread hop,
-          #      disown, or trimHeldImports latency) eliminates both tearing and extra per-frame latency while keeping commit async.
-          #    - If any caller registers scheduledHandlers on an IOSurface write, didSchedule still defers them to finish().
+          # 7. houji SweetFramebuffer CPU-scanout full waitUntilScheduled -> waitUntilCompleted (matching verified houji-ref-sched
+          #    in README-GPU显示突破-20261127.md & p1g's finish()-synced behavior):
+          #    - Calling [self waitUntilCompleted] ensures BOTH GPU fence completion AND finish() ([self disown] IOSurfaceDecrementUseCount,
+          #      trimHeldImports, completedHandlers) have completed before waitUntilScheduled returns, while keeping commit async.
           #    - On SM8650 (HOUJI-COH: io=1 owned=1 walk=1), disable redundant kSurfaceFlush overhead.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
@@ -361,18 +354,17 @@ jobs:
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              '  std::lock_guard<std::mutex> lock(_callbackLock);\n'
-              '  if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}',
-              '  std::lock_guard<std::mutex> lock(_callbackLock);\n'
-              '  if(!_schedulingDelivered) {\n'
-              '   if(self.nativePresentation && waitSchedSurfaceEnabled() && _scheduledHandlers.count>0) return;\n'
-              '   _schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];\n'
-              '  }',
-          )
-          replace_once(
-              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              ' if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {',
-              ' if(!self.failedLocally && waitSchedSurfaceEnabled()) {',
+              '- (void)waitUntilScheduled {\n'
+              ' if(!self.committed)return;\n'
+              ' encodeDrain();',
+              '- (void)waitUntilScheduled {\n'
+              ' if(!self.committed)return;\n'
+              ' if(waitSchedSurfaceEnabled()) {\n'
+              '  [self waitUntilCompleted];\n'
+              '  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);\n'
+              '  return;\n'
+              ' }\n'
+              ' encodeDrain();',
           )
           # 8. CPU LUT decode of single-plane XR10 IOSurfaces (BGR10_XR 554, BGR10_XR_sRGB 555, BGRA10_XR 552, BGRA10_XR_sRGB 553)
           #    into native RGBA16Float (115):
@@ -535,7 +527,7 @@ jobs:
               '  const unsigned bn=nbB3Log.fetch_add(1,std::memory_order_relaxed);\n'
               '  if(bn<12){fprintf(stderr,"[NBM-B3 %u] %s sf=0x%x pl=%zu/%lu pf=%lu %lux%lu u=0x%lx row=%zu\\n",bn+1,getprogname(),surfFourcc,planes,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,row);fflush(stderr);}\n'
               ' }\n'
-              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1 && !(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite))) {\n'
+              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1 && (isRenderServer() || !(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite)))) {\n'
               '  NmbTextureDescriptor xd;\n'
               '  if(textureDescriptor(d,&xd)) {\n'
               '   xd.format=115 /* MTLPixelFormatRGBA16Float */;\n'
