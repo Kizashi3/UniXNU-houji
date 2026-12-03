@@ -338,7 +338,7 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
 extern "C" volatile uint32_t native_ufs_dpu_check[8] = {};
 
 static constexpr uint32_t kDpuWindow = 0x10000000U;
-static constexpr uint32_t kDpuSlots = 4;
+static constexpr uint32_t kDpuSlots = 8;
 static constexpr uint32_t kDpuSlotBytes = 32U << 20;
 static constexpr uint32_t kDpuSlotTables = kDpuSlotBytes >> 21; // 16 L3 tables per 32 MiB slot
 static constexpr uint32_t kDpuFaults = 0xc00001feU;
@@ -506,7 +506,7 @@ static void dpuProbeAndEnable (uintptr_t s)
   }
   native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
 
-  uint32_t scanout = 0, dpuCoh = 0;
+  uint32_t scanout = 0, dpuCoh = 1;
   PE_parse_boot_argn ("houji-dpu-scanout", &scanout, sizeof (scanout));
   PE_parse_boot_argn ("houji-dpu-coh", &dpuCoh, sizeof (dpuCoh));
   const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;

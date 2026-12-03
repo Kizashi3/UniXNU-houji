@@ -154,10 +154,10 @@ index 0000000..f4e239b
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..b92afee
+index 0000000..a55d660
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1802 @@
+@@ -0,0 +1,1861 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -302,7 +302,7 @@ index 0000000..b92afee
 + bool usePinned[SWEET_FB_LAYERS]{};
 + uint32_t id=0,fence=0;
 + uint32_t r0Target=0,r1Target=0;
-+ bool hasFence=false,useSurfaceFence=false;
++ bool hasFence=false,useSurfaceFence=false,fenceDeferred=false;
 +};
 +extern "C" void native_adreno_present_end(void);
 +static bool houjiFramebufferAcquire(SweetSurface*s,uintptr_t src,int32_t sx,int32_t sy,int32_t w,int32_t h,unsigned line){
@@ -357,6 +357,10 @@ index 0000000..b92afee
 +	uint32_t dpuRegLogs;
 +	uint32_t winColl;
 +	uint32_t collLogs;
++	uint32_t winZeroWriter;
++	uint32_t winBusyRetry;
++	uint32_t winFenceDefer;
++	uint32_t winMaps;
 +	uint64_t lastVblankAbs;
 +	uint64_t lastFlipAbs;
 +	uint64_t t0;
@@ -459,8 +463,8 @@ index 0000000..b92afee
 +houjiDblBufWaitTear(volatile uint8_t *mdss, uint32_t mask, bool isDirect, uint64_t t1)
 +{
 +	uint64_t budgetTicks = 0, teGuardTicks = 0, fallbackGuardTicks = 0, napTicks = 0;
-+	nanoseconds_to_absolutetime(14000000ULL, &budgetTicks);
-+	nanoseconds_to_absolutetime(9500000ULL, &teGuardTicks);
++	nanoseconds_to_absolutetime(20000000ULL, &budgetTicks);
++	nanoseconds_to_absolutetime(11000000ULL, &teGuardTicks);
 +	nanoseconds_to_absolutetime(2500000ULL, &fallbackGuardTicks);
 +	nanoseconds_to_absolutetime(200000ULL, &napTicks);
 +	const uint64_t deadline = t1 + budgetTicks;
@@ -567,7 +571,7 @@ index 0000000..b92afee
 +static void
 +houjiDblBufFlipAndAccount(uint32_t addrBase, uint32_t stride, bool isDirect,
 +                          uint64_t copyDeltaTicks, uint64_t fenceDeltaTicks,
-+                          uint32_t irqWakes, uint32_t tmoWakes)
++                          uint32_t irqWakes, uint32_t tmoWakes, bool skipWaitTear = false)
 +{
 +	volatile uint8_t *mdss = gHoujiDb.mdss;
 +	const uint32_t mask = gHoujiDb.flushMask;
@@ -594,7 +598,9 @@ index 0000000..b92afee
 +		preFpa = *reinterpret_cast<volatile uint32_t *>(mdss + 0x160fcu);
 +	}
 +
-+	(void)houjiDblBufWaitTear(mdss, mask, isDirect, t1);
++	if (!skipWaitTear) {
++		(void)houjiDblBufWaitTear(mdss, mask, isDirect, t1);
++	}
 +
 +	uint32_t midFl = 0, midSt = 0, midWr = 0, midFc = 0, midRd = 0, midFpa = 0;
 +	if (logReg) {
@@ -653,6 +659,10 @@ index 0000000..b92afee
 +		const uint32_t irqs = gHoujiDb.winIrqWakes;
 +		const uint32_t tmos = gHoujiDb.winTmoWakes;
 +		const uint32_t coll = __atomic_exchange_n(&gHoujiDb.winColl, 0u, __ATOMIC_RELAXED);
++		const uint32_t zw = __atomic_exchange_n(&gHoujiDb.winZeroWriter, 0u, __ATOMIC_RELAXED);
++		const uint32_t bm = __atomic_exchange_n(&gHoujiDb.winBusyRetry, 0u, __ATOMIC_RELAXED);
++		const uint32_t df = __atomic_exchange_n(&gHoujiDb.winFenceDefer, 0u, __ATOMIC_RELAXED);
++		const uint32_t mp = __atomic_exchange_n(&gHoujiDb.winMaps, 0u, __ATOMIC_RELAXED);
 +		gHoujiDb.copyTicks = 0;
 +		gHoujiDb.waitTicks = 0;
 +		gHoujiDb.fenceTicks = 0;
@@ -661,10 +671,10 @@ index 0000000..b92afee
 +		gHoujiDb.winDirect = 0;
 +		gHoujiDb.winIrqWakes = 0;
 +		gHoujiDb.winTmoWakes = 0;
-+		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u fence_us=%u direct=%u irq=%u tmo=%u coll=%u\n",
++		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u fence_us=%u direct=%u irq=%u tmo=%u coll=%u zw=%u bm=%u df=%u mp=%u\n",
 +		      gHoujiDb.frames, (unsigned)(copyNs / 120000ULL),
 +		      (unsigned)(waitNs / 120000ULL), (unsigned)(winNs / 1000000ULL),
-+		      (unsigned)(fenceNs / 120000ULL), dir, irqs, tmos, coll);
++		      (unsigned)(fenceNs / 120000ULL), dir, irqs, tmos, coll, zw, bm, df, mp);
 +		houji_phasegov_tick();
 +	}
 +}
@@ -728,7 +738,7 @@ index 0000000..b92afee
 +		uint32_t iova;
 +		uint64_t used;
 +	};
-+	static constexpr unsigned kDirectSlots = 4;
++	static constexpr unsigned kDirectSlots = 8;
 +	DirectSlot    fDirectSlots[kDirectSlots]{};
 +	uint64_t     *fDirectPages=nullptr;
 +	uint64_t      fDirectClock=0;
@@ -741,6 +751,7 @@ index 0000000..b92afee
 +	static void presentThreadEntry(void *arg, wait_result_t);
 +	void presentLoop();
 +	void waitGpuFence(const HoujiDisplayFrame &frame, uint64_t *fenceTicksOut, uint32_t *irqOut, uint32_t *tmoOut);
++	int findDirectSlotCached(SweetSurface *s);
 +	int mapDirectSlot(SweetSurface *s);
 +	void releaseShownDirect();
 +	void releaseFrameSurfaces(HoujiDisplayFrame &frame);
@@ -1117,17 +1128,27 @@ index 0000000..b92afee
 +}
 +
 +int
++AppleCLCD::findDirectSlotCached(SweetSurface *s)
++{
++	if (!fDpuScanout || !fDirectPages || !s || !s->memory) return -1;
++	if ((native_ufs_dpu_state & 0x80000000u) == 0) return -1;
++	for (unsigned k = 0; k < kDirectSlots; ++k) {
++		if (fDirectSlots[k].surface == s && fDirectSlots[k].memory == s->memory && fDirectSlots[k].iova != 0) {
++			fDirectSlots[k].used = ++fDirectClock;
++			return (int)k;
++		}
++	}
++	return -1;
++}
++
++int
 +AppleCLCD::mapDirectSlot(SweetSurface *s)
 +{
 +	if (!fDpuScanout || !fDirectPages || !s || !s->memory) return -1;
 +	if ((native_ufs_dpu_state & 0x80000000u) == 0) return -1;
++	const int cached = findDirectSlotCached(s);
++	if (cached >= 0) return cached;
 +	++fDirectClock;
-+	for (unsigned k = 0; k < kDirectSlots; ++k) {
-+		if (fDirectSlots[k].surface == s && fDirectSlots[k].memory == s->memory && fDirectSlots[k].iova != 0) {
-+			fDirectSlots[k].used = fDirectClock;
-+			return (int)k;
-+		}
-+	}
 +	int pick = -1;
 +	for (unsigned k = 0; k < kDirectSlots; ++k) {
 +		if ((int)k == fShownSlot) continue;
@@ -1172,6 +1193,7 @@ index 0000000..b92afee
 +	s->retain();
 +	s->memory->retain();
 +	slot = { s, s->memory, iova, fDirectClock };
++	__atomic_fetch_add(&gHoujiDb.winMaps, 1u, __ATOMIC_RELAXED);
 +	return pick;
 +}
 +
@@ -1187,22 +1209,30 @@ index 0000000..b92afee
 +}
 +
 +void
-+AppleCLCD::waitGpuFence(const HoujiDisplayFrame &frame, uint64_t *fenceTicksOut, uint32_t *irqOut, uint32_t *tmoOut)
++AppleCLCD::waitGpuFence(const HoujiDisplayFrame &frameIn, uint64_t *fenceTicksOut, uint32_t *irqOut, uint32_t *tmoOut)
 +{
 +	*fenceTicksOut = 0;
 +	*irqOut = 0;
 +	*tmoOut = 0;
-+	if (!frame.hasFence) return;
++	if (!frameIn.hasFence) return;
++	HoujiDisplayFrame frame = frameIn;
 +	uint32_t sub = 0, ret = 0, detail[3] = {0, 0, 0};
 +	bool known = false;
-+	for (unsigned retry = 0; retry < 12; ++retry) {
++	for (unsigned retry = 0; retry < 250; ++retry) {
 +		known = native_adreno_fences_detail(&sub, &ret, detail);
 +		if (known || detail[2] != 1u) break;
-+		IODelay(5);
++		if (retry < 200) IODelay(10);
++		else IOSleep(1);
 +	}
 +	if (!known && detail[2] == 0u) {
 +		/* GPU driver not published (or stubbed) -> nothing to wait for. */
 +		return;
++	}
++	if (frame.fenceDeferred) {
++		if (!known) return;
++		frame.fence = sub;
++		frame.useSurfaceFence = false;
++		frame.fenceDeferred = false;
 +	}
 +	if (known && houjiFenceDone(frame, detail, ret)) {
 +		return;
@@ -1214,7 +1244,7 @@ index 0000000..b92afee
 +	const uint64_t t0 = mach_absolute_time();
 +	uint64_t maxTicks = 0, stepTicks = 0;
 +	nanoseconds_to_absolutetime(150000000ULL, &maxTicks);
-+	nanoseconds_to_absolutetime(4000000ULL, &stepTicks);
++	nanoseconds_to_absolutetime(10000000ULL, &stepTicks);
 +	const uint64_t hardDeadline = t0 + maxTicks;
 +	for (;;) {
 +		__atomic_store_n(&fFenceSignaled, 0u, __ATOMIC_SEQ_CST);
@@ -1236,10 +1266,10 @@ index 0000000..b92afee
 +			}
 +		}
 +		known = false;
-+		for (unsigned retry = 0; retry < 12; ++retry) {
++		for (unsigned retry = 0; retry < 40; ++retry) {
 +			known = native_adreno_fences_detail(&sub, &ret, detail);
 +			if (known || detail[2] != 1u) break;
-+			IODelay(5);
++			IODelay(10);
 +		}
 +		if (!known && detail[2] == 0u) {
 +			break;
@@ -1289,10 +1319,17 @@ index 0000000..b92afee
 +		    s->offset == 0 && sx == 0 && sy == 0 && dx == 0 && dy == 0 && w == 1200 && h == 2670 &&
 +		    s->bytesPerRow >= 4800u && (s->bytesPerRow & 3u) == 0 && s->elementWidth == 1 && s->elementHeight == 1) {
 +			houjiDblBufInit();
-+			const int slot = (gHoujiDb.flushMask != 0) ? mapDirectSlot(s) : -1;
++			int slot = (gHoujiDb.flushMask != 0) ? findDirectSlotCached(s) : -1;
++			bool didPreWait = false;
++			if (slot < 0 && gHoujiDb.flushMask != 0 && gHoujiDb.mdss != nullptr) {
++				/* Wait for DPU to finish current frame BEFORE updating SMMU L3 PTEs / TLBIALL! */
++				(void)houjiDblBufWaitTear(gHoujiDb.mdss, gHoujiDb.flushMask, true, mach_absolute_time());
++				didPreWait = true;
++				slot = mapDirectSlot(s);
++			}
 +			if (slot >= 0) {
 +				const uint32_t iova = fDirectSlots[slot].iova;
-+				houjiDblBufFlipAndAccount(iova, s->bytesPerRow, true, 0ULL, fenceTicks, irqWakes, tmoWakes);
++				houjiDblBufFlipAndAccount(iova, s->bytesPerRow, true, 0ULL, fenceTicks, irqWakes, tmoWakes, didPreWait);
 +				/* Previous frame finished scanning out before CTL_START; safe to unpin & release it now. */
 +				releaseShownDirect();
 +				/* Transfer ownership + useCount pin of new frame's surface to fShownSurface while DPU scans it. */
@@ -1481,7 +1518,11 @@ index 0000000..b92afee
 +    frame.usePinned[layer] = true;
 +   }
 +  }
-+  /* Capture exact per-surface producer fence from Adreno740 (O(1): 3 getPhysicalSegment lookups). */
++  /* Capture GPU producer fence from Adreno740.
++   * On single-ring GPUs (preemption off, !(flags & 8)), ALWAYS wait on global_submitted so an
++   * unmatched/zero-writer multi-pass blur frame (e.g. Control Center CABackdropLayer) can NEVER
++   * skip GPU synchronization. Also never give up on trylock_busy (detail_state == 1): retry
++   * patiently and defer capture to waitGpuFence() if still contended. */
 +  uint64_t firstPa = 0, midPa = 0, lastPa = 0;
 +  SweetSurface *s0 = frame.surfaces[0];
 +  if (s0 && s0 != fScanout && s0->memory) {
@@ -1496,17 +1537,26 @@ index 0000000..b92afee
 +  }
 +  NativeAdrenoSurfaceFenceInfo sfi{};
 +  bool gotSurf = false;
++  bool busyOnce = false;
 +  if (firstPa) {
-+   for (unsigned retry = 0; retry < 20; ++retry) {
++   for (unsigned retry = 0; retry < 250; ++retry) {
 +    gotSurf = native_adreno_surface_fence(firstPa, midPa, lastPa, &sfi);
 +    if (gotSurf || sfi.detail_state != 1u) break;
-+    IODelay(5);
++    busyOnce = true;
++    if (retry < 200) IODelay(10);
++    else IOSleep(1);
 +   }
 +  }
 +  if (gotSurf) {
 +   frame.hasFence = true;
 +   frame.fence = sfi.global_submitted;
-+   if (!(sfi.flags & 1u)) {
++   const bool preemptOn = (sfi.flags & 8u) != 0u;
++   const bool fallbackJob = (sfi.flags & 1u) != 0u;
++   const bool matchedWriter = (sfi.flags & 6u) != 0u;
++   if (!matchedWriter && !fallbackJob && ((int32_t)(sfi.global_submitted - sfi.global_retired) > 0)) {
++    __atomic_fetch_add(&gHoujiDb.winZeroWriter, 1u, __ATOMIC_RELAXED);
++   }
++   if (preemptOn && !fallbackJob && matchedWriter) {
 +    frame.useSurfaceFence = true;
 +    frame.r0Target = sfi.surf_target[0];
 +    frame.r1Target = sfi.surf_target[1];
@@ -1514,15 +1564,24 @@ index 0000000..b92afee
 +  } else {
 +   uint32_t sub = 0, ret = 0, det[3] = {0, 0, 0};
 +   bool gotGlob = false;
-+   for (unsigned retry = 0; retry < 20; ++retry) {
++   for (unsigned retry = 0; retry < 250; ++retry) {
 +    gotGlob = native_adreno_fences_detail(&sub, &ret, det);
 +    if (gotGlob || det[2] != 1u) break;
-+    IODelay(5);
++    busyOnce = true;
++    if (retry < 200) IODelay(10);
++    else IOSleep(1);
 +   }
 +   if (gotGlob) {
 +    frame.hasFence = true;
 +    frame.fence = sub;
++   } else if (det[2] == 1u || sfi.detail_state == 1u) {
++    frame.hasFence = true;
++    frame.fenceDeferred = true;
++    __atomic_fetch_add(&gHoujiDb.winFenceDefer, 1u, __ATOMIC_RELAXED);
 +   }
++  }
++  if (busyOnce) {
++   __atomic_fetch_add(&gHoujiDb.winBusyRetry, 1u, __ATOMIC_RELAXED);
 +  }
 +  uint64_t ticks=0;nanoseconds_to_absolutetime(500000000ull,&ticks);uint64_t deadline=mach_absolute_time()+ticks;
 +  IOLockLock(fLock);
