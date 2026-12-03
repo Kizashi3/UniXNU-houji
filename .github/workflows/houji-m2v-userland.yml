@@ -350,6 +350,55 @@ jobs:
               '  NSString *why=[NSString stringWithFormat:@"c0=%lu bl=%d | %@ | frag %@",\n'
               '      (unsigned long)c0d.pixelFormat,(int)c0d.blendingEnabled,lastError(),d.fragmentFunction.name];',
           )
+          # 7. houji SweetFramebuffer CPU-scanout GPU-completion sync + SM8650 IO-coherent surface-flush skip:
+          #    - houji uses SweetFramebuffer CPU memcpy scanout on IOMobileFramebufferSwapEnd (not NativeGOP serveScanout).
+          #      backboardd submits the swap when its Metal command buffer becomes scheduled (addScheduledHandler: / waitUntilScheduled).
+          #      Upstream didSchedule delivers scheduling before GPU completion, and waitUntilScheduled skips !isRenderServer(),
+          #      so AppleCLCD::present() reads IOSurface 2/3 mid-render-pass (causing mid-frame visual splitting and 4.2x copy_us
+          #      GPU-write vs CPU-read snoop contention). Deferring didSchedule to finish() for render-server IOSurface writes
+          #      guarantees exact Vulkan-fence completion before swap with zero scheduler-thread blocking (kill-switch: m2v-wait-sched-surface=0).
+          #    - On SM8650 (HOUJI-COH: io=1 owned=1 walk=1), all imported IOSurfaces are hardware WB+ISH IO-coherent and Apple's
+          #      userspace sys_dcache_flush is a DSB; disabling kSurfaceFlush removes per-commit/completion IOSurfaceGetBaseAddress+sort overhead.
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '#else\nstatic constexpr bool kSurfaceFlush=true;\n#endif',
+              '#else\nstatic constexpr bool kSurfaceFlush=false;\n#endif',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  if(r.index==self.commitIndex)r.scheduledUs=took;\n }\n NSArray *handlers=nil;',
+              '  if(r.index==self.commitIndex)r.scheduledUs=took;\n }\n'
+              ' if(isRenderServer() && self.nativePresentation && waitSchedSurfaceEnabled()) {\n'
+              '  static std::atomic<unsigned> nbSyncDefer{0};\n'
+              '  const unsigned n=nbSyncDefer.fetch_add(1,std::memory_order_relaxed);\n'
+              '  if(n<4){fprintf(stderr,"[NBM-SYNC-D %u] cb=%u\\n",n+1,(unsigned)self.commitIndex);fflush(stderr);}\n'
+              '  return;\n'
+              ' }\n'
+              ' NSArray *handlers=nil;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(leaveScheduling){\n  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);\n  dispatch_group_leave(self->_schedulingHandlers);\n }',
+              ' if(leaveScheduling){\n'
+              '  if(isRenderServer() && self.nativePresentation) {\n'
+              '   static std::atomic<unsigned> nbSyncFin{0};\n'
+              '   const unsigned n=nbSyncFin.fetch_add(1,std::memory_order_relaxed);\n'
+              '   if(n<4){fprintf(stderr,"[NBM-SYNC-F %u] cb=%u sh=%lu\\n",n+1,(unsigned)self.commitIndex,(unsigned long)scheduledHandlers.count);fflush(stderr);}\n'
+              '  }\n'
+              '  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);\n'
+              '  dispatch_group_leave(self->_schedulingHandlers);\n'
+              ' }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' const uint32_t cpuStart=threadCpuUs();\n dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);',
+              ' if(isRenderServer() && self.nativePresentation) {\n'
+              '  static std::atomic<unsigned> nbSyncWs{0};\n'
+              '  const unsigned n=nbSyncWs.fetch_add(1,std::memory_order_relaxed);\n'
+              '  if(n<4){fprintf(stderr,"[NBM-SYNC-WS %u] cb=%u\\n",n+1,(unsigned)self.commitIndex);fflush(stderr);}\n'
+              ' }\n'
+              ' const uint32_t cpuStart=threadCpuUs();\n dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);',
+          )
           PY
 
       - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)
