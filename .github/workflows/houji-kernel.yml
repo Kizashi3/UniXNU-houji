@@ -15,6 +15,7 @@ on:
       - "scripts/make-data-seed.py"
       - "scripts/seed-skip-setup.py"
       - ".github/workflows/houji-m2v-userland.yml"
+      - "patches/m2v-phase2/**"
   workflow_dispatch:
     inputs:
       xcode:

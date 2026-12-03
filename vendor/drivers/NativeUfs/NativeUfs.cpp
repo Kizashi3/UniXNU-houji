@@ -25,6 +25,7 @@ extern const uint8_t verified_root_key[];
 #include <IOKit/IOBSD.h>
 #include <kern/thread.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -320,6 +321,241 @@ static void smmuFormatTable (uintptr_t smmu, char *table, size_t size)
     }
   }
   *out = 0;
+}
+
+
+// ======================================================================================
+// SM8650 DPU SMMU Stage-1 Direct Scanout (Phase 3B, gated by houji-dpu-scanout=1)
+// Mirrors UniXNU/ShengUfs verified ARM SMMU-500 bank setup for MDSS streams 0x1c00/0x1c02:
+//   - Always read-only probes apps_smmu (0x15000000) for 0x1c00/0x1c02 and logs bank state.
+//   - Only when houji-dpu-scanout=1: installs Stage-1 table preserving 0x80000000..0xffffffff
+//     as 1 GiB identity blocks (UEFI 0xFC400000 / 0xFD400000 stay intact) and adding 4 x 32 MiB
+//     IOVA slots at 0x10000000..0x17ffffff for zero-copy IOSurface direct scanout.
+//   - Watches live DPU fetches for 50 ms and automatically undoes translation on any fault.
+// ======================================================================================
+extern "C" volatile uint32_t native_ufs_dpu_smmu[24] = {};
+extern "C" volatile uint32_t native_ufs_dpu_state = 0;
+extern "C" volatile uint32_t native_ufs_dpu_check[8] = {};
+
+static constexpr uint32_t kDpuWindow = 0x10000000U;
+static constexpr uint32_t kDpuSlots = 4;
+static constexpr uint32_t kDpuSlotBytes = 32U << 20;
+static constexpr uint32_t kDpuSlotTables = kDpuSlotBytes >> 21; // 16 L3 tables per 32 MiB slot
+static constexpr uint32_t kDpuFaults = 0xc00001feU;
+static IOBufferMemoryDescriptor *gDpuTablesDesc __attribute__((unused)) = nullptr;
+static uint64_t *gDpuTables = nullptr;
+static uintptr_t gDpuCb = 0;
+static uintptr_t gDpuLiveCb = 0;
+static IOLock *gDpuLock = nullptr;
+static uint64_t gDpuLeafAttrs = (1ULL << 10) | (1ULL << 6);
+
+static void dpuClean (const void *start, size_t length)
+{
+  for (size_t off = 0; off < length; off += 64)
+    __asm__ volatile ("dc civac, %0" :: "r" (static_cast<const uint8_t *> (start) + off) : "memory");
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static bool dpuTlbFlush (uintptr_t cb)
+{
+  write32 (cb, 0x618, 0);
+  write32 (cb, 0x7f0, 0);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  for (unsigned spin = 0; spin < 100000; ++spin) {
+    if (!(read32 (cb, 0x7f4) & 1)) return true;
+  }
+  return false;
+}
+
+static void dpuEnable (uintptr_t cb, uint32_t bank, uint32_t oldSctlr, bool coherent)
+{
+  const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
+  IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task,
+    static_cast<IOOptionBits> (kIODirectionInOut) |
+    static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+    static_cast<IOOptionBits> (kIOMemoryMapperNone),
+    bytes, 4096);
+  gDpuLock = IOLockAlloc ();
+  if (!tables || !gDpuLock) {
+    if (tables) tables->release ();
+    native_ufs_dpu_state = 0xdead0002U;
+    return;
+  }
+  uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
+  const uint64_t pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+  bzero (l1, bytes);
+  // Attribute 0: normal non-cacheable (0x44) by default, or WB-RA-WA inner-shareable if houji-dpu-coh=1.
+  const uint64_t attrs = coherent
+    ? ((1ULL << 10) | (3ULL << 8) | (1ULL << 6))
+    : ((1ULL << 10) | (1ULL << 6));
+  const uint32_t mair0 = coherent ? 0xffU : 0x44U;
+  gDpuLeafAttrs = attrs;
+  // Self-referencing L0/L1/L2 entry + 1 GiB identity blocks for 0x80000000..0xffffffff (UEFI 0xFC400000/0xFD400000).
+  l1[0] = pa | 3ULL;
+  l1[2] = 0x80000000ULL | ((1ULL << 10) | (1ULL << 6)) | 1ULL;
+  l1[3] = 0xc0000000ULL | ((1ULL << 10) | (1ULL << 6)) | 1ULL;
+  for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) {
+    l1[(kDpuWindow >> 21) + t] = (pa + (2ULL + t) * 4096ULL) | 3ULL;
+  }
+  dpuClean (l1, bytes);
+
+  const uint32_t old[5] = {
+    read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)
+  };
+  gDpuLiveCb = cb;
+  write32 (cb, 0x20, static_cast<uint32_t> (pa));
+  write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));
+  write32 (cb, 0x10, 5U | (7U << 15));          // TCR2: 48-bit PA, SEP=7
+  write32 (cb, 0x30, 32U | (1U << 23));         // TCR: T0SZ=32, non-cacheable walks, 4 KiB granule, EPD1=1
+  write32 (cb, 0x38, mair0);
+  __asm__ volatile ("dsb sy" ::: "memory");
+
+  volatile uint32_t *c = native_ufs_dpu_check;
+  c[0] = read32 (cb, 0x20);
+  c[1] = read32 (cb, 0x30);
+  c[2] = read32 (cb, 0x58);
+
+  const auto undo = [&] (uint32_t why) {
+    write32 (cb, 0x0, oldSctlr);
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    write32 (cb, 0x20, old[0]);
+    write32 (cb, 0x24, old[1]);
+    write32 (cb, 0x10, old[2]);
+    write32 (cb, 0x30, old[3]);
+    write32 (cb, 0x38, old[4]);
+    const uint32_t fsr = read32 (cb, 0x58);
+    if (fsr & (1U << 30)) write32 (cb, 0x8, 1);
+    if (fsr & kDpuFaults) write32 (cb, 0x58, fsr);
+    dpuTlbFlush (cb);
+    tables->release ();
+    if (gDpuLock) {
+      IOLockFree (gDpuLock);
+      gDpuLock = nullptr;
+    }
+    native_ufs_dpu_state = why;
+  };
+
+  if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {
+    undo (0xdead0003U);
+    return;
+  }
+  if (!dpuTlbFlush (cb)) {
+    undo (0xdead0004U);
+    return;
+  }
+  write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6)); // SCTLR: M, CFRE, CFIE (terminate faults, never stall DPU)
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+
+  uint32_t fsr = 0, us = 0;
+  for (; us < 50000; us += 500) {
+    fsr = read32 (cb, 0x58);
+    if (fsr & kDpuFaults) break;
+    IODelay (500);
+  }
+  c[3] = fsr;
+  c[7] = us;
+  if (fsr & kDpuFaults) {
+    c[4] = read32 (cb, 0x60);
+    c[5] = read32 (cb, 0x64);
+    c[6] = read32 (cb, 0x68);
+    undo (0xdead0005U);
+    return;
+  }
+  gDpuTablesDesc = tables;
+  gDpuTables = l1;
+  gDpuCb = cb;
+  native_ufs_dpu_state = 0x80000000U | bank;
+}
+
+static void dpuProbeAndEnable (uintptr_t s)
+{
+  const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
+  const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255);
+  const unsigned banks = idr1 & 255;
+  const unsigned pages = 1U << (((idr1 >> 28) & 7) + 1);
+  native_ufs_dpu_smmu[1] = read32 (s, 0x0);
+  native_ufs_dpu_smmu[2] = idr0;
+  native_ufs_dpu_smmu[3] = idr1;
+  unsigned valid = 0;
+  for (unsigned k = 0; k < 2; ++k) native_ufs_dpu_smmu[4 + 9 * k] = 0xffffffffU;
+  for (unsigned i = 0; i < groups; ++i) {
+    const uint32_t smr = read32 (s, 0x800 + 4 * i);
+    if (!(smr & 0x80000000U)) continue;
+    ++valid;
+    const uint32_t mask = (smr >> 16) & 0x7fffU;
+    for (unsigned k = 0; k < 2; ++k) {
+      volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
+      if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fffU & ~mask)) continue;
+      const uint32_t s2cr = read32 (s, 0xc00 + 4 * i);
+      const uint32_t bank = s2cr & 255U;
+      r[0] = i | (bank << 16);
+      r[1] = smr;
+      r[2] = s2cr;
+      if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0xd0000) {
+        const uintptr_t cb = s + (pages + bank) * 4096;
+        r[3] = read32 (s, 0x1000 + 4 * bank);
+        r[4] = read32 (s, 0x1800 + 4 * bank);
+        r[5] = read32 (cb, 0x0);
+        r[6] = read32 (cb, 0x20);
+        r[7] = read32 (cb, 0x24);
+        r[8] = read32 (cb, 0x30);
+        native_ufs_dpu_smmu[22 + k] = read32 (cb, 0x58);
+      }
+    }
+  }
+  native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
+
+  uint32_t scanout = 0, dpuCoh = 0;
+  PE_parse_boot_argn ("houji-dpu-scanout", &scanout, sizeof (scanout));
+  PE_parse_boot_argn ("houji-dpu-coh", &dpuCoh, sizeof (dpuCoh));
+  const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;
+  if (scanout) {
+    if (found != 0xffffffffU && bank < banks &&
+        ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 &&
+        !(native_ufs_dpu_smmu[9] & 1) &&
+        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
+      dpuEnable (s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9], dpuCoh != 0);
+    } else {
+      native_ufs_dpu_state = 0xdead0001U;
+    }
+  }
+  IOLog ("HOUJI-DPU-SMMU: grp=%u val=%u bnk=%u 1c00=(i=%u b=%u smr=%x s2cr=%x cbar=%x cba2r=%x sctlr=%x fsr=%x) "
+         "1c02=(i=%u b=%u) req=%u coh=%u state=%x
+",
+         groups, valid, banks,
+         found & 0xffffU, bank, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],
+         native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[8], native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[22],
+         native_ufs_dpu_smmu[13] & 0xffffU, native_ufs_dpu_smmu[13] >> 16,
+         scanout, dpuCoh, native_ufs_dpu_state);
+  if (scanout) {
+    IOLog ("HOUJI-DPU-SMMU-EN: state=%x ttbr0=%x tcr=%x fsr0=%x fsr1=%x far=%x:%x fsynr0=%x us=%u
+",
+           native_ufs_dpu_state, native_ufs_dpu_check[0], native_ufs_dpu_check[1],
+           native_ufs_dpu_check[2], native_ufs_dpu_check[3], native_ufs_dpu_check[5],
+           native_ufs_dpu_check[4], native_ufs_dpu_check[6], native_ufs_dpu_check[7]);
+  }
+}
+
+extern "C" uint32_t native_ufs_dpu_live (unsigned reg)
+{
+  return gDpuLiveCb ? read32 (gDpuLiveCb, reg ? 0x58 : 0x0) : 0xffffffffU;
+}
+
+extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
+{
+  if (!gDpuTables || slot >= kDpuSlots || count == 0 || count > kDpuSlotBytes / 4096) return 0;
+  uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
+  const uint64_t attrs = gDpuLeafAttrs;
+  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
+    if (i < count && (pages[i] & 0xfffULL)) return 0;
+    l3[i] = i < count ? (pages[i] | attrs | 3ULL) : 0ULL;
+  }
+  dpuClean (l3, kDpuSlotTables * 4096);
+  IOLockLock (gDpuLock);
+  const bool synced = dpuTlbFlush (gDpuCb);
+  IOLockUnlock (gDpuLock);
+  return synced ? (kDpuWindow + slot * kDpuSlotBytes) : 0;
 }
 
 static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
@@ -975,6 +1211,7 @@ static bool hostBringUp (const char **why)
   if (!hostStopQueue (why)) return false;
   smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+  dpuProbeAndEnable (gHost.smmu);
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
   if (gRootDiagnosticEnabled) {

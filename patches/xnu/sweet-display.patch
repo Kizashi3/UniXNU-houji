@@ -69,6 +69,34 @@ index 0000000..aca4812
 + *out=(struct HoujiSurfaceCacheRange){begin,end};return 1;
 +}
 +#endif
+diff --git a/iokit/Kernel/arm/HoujiWeakStubs.cpp b/iokit/Kernel/arm/HoujiWeakStubs.cpp
+new file mode 100644
+index 0000000..494ce9a
+--- /dev/null
++++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
+@@ -0,0 +1,22 @@
++#include <stdint.h>
++class OSObject;
++extern "C" {
++/* Weak fallbacks for the device entry points the XNU patches reference. The
++ * bootstrap pass links the kernel before the driver archives are built; a weak
++ * definition lets that pass succeed, and the archive's strong definition wins
++ * the final link. C linkage means the linker matches by name only. */
++void *houji_bl_service = nullptr;
++__attribute__((weak)) void houji_fb_bootstrap(void) {}
++__attribute__((weak)) void houji_panel_observe(uint32_t, const uint64_t *, uint32_t) {}
++__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
++__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
++__attribute__((weak)) void houji_phasegov_tick(void) {}
++__attribute__((weak)) void houji_dvfs_touch(void) {}
++__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
++__attribute__((weak)) int native_ufs_fill_ramdisk(unsigned long, unsigned long) { return 1; }
++__attribute__((weak)) int native_ufs_fill_report(void) { return 0; }
++__attribute__((weak)) int native_ufs_md_init(void) { return -1; }
++__attribute__((weak)) int native_ufs_md_read(const char *, unsigned long, void *, unsigned long) { return 0; }
++__attribute__((weak)) unsigned long long native_ufs_md_window_bytes(const char *) { return 0; }
++__attribute__((weak)) unsigned char native_ram_block_volume_seed[8] = {0};
++}
 diff --git a/iokit/Kernel/arm/SurfaceUseCount.h b/iokit/Kernel/arm/SurfaceUseCount.h
 new file mode 100644
 index 0000000..8b1e3e8
@@ -93,25 +121,43 @@ index 0000000..8b1e3e8
 +}
 diff --git a/iokit/Kernel/arm/SweetDisplayStubs.cpp b/iokit/Kernel/arm/SweetDisplayStubs.cpp
 new file mode 100644
-index 0000000..6bdf40e
+index 0000000..f4e239b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetDisplayStubs.cpp
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,27 @@
 +#include <stdint.h>
 +extern "C" int houji_console_muted = 0;
++struct NativeAdrenoSurfaceFenceInfo {
++	uint32_t global_submitted;
++	uint32_t global_retired;
++	uint32_t ring_done[2];
++	uint32_t surf_target[2];
++	uint32_t recovery_epoch;
++	uint32_t detail_state;
++	uint32_t flags;
++};
 +extern "C" __attribute__((weak)) int native_adreno_present_begin_frame(uint32_t) { return 0; }
 +extern "C" __attribute__((weak)) uint32_t native_adreno_present_capture_fence(void) { return 0; }
 +extern "C" __attribute__((weak)) void native_adreno_present_end(void) {}
++extern "C" __attribute__((weak)) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
++extern "C" __attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
++extern "C" __attribute__((weak)) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
++extern "C" __attribute__((weak)) void native_adreno_register_display_wake(void (*)(void *), void *) {}
++extern "C" __attribute__((weak)) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
++extern "C" __attribute__((weak)) void native_adreno_disarm_display_watch(void) {}
++extern "C" __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
++extern "C" __attribute__((weak)) uint32_t native_ufs_dpu_live(unsigned) { return 0xffffffffu; }
++extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
 +/* The watchdog publisher lives in the device driver archive, which the
 + * bootstrap link does not have yet; weak keeps that pass resolvable and
 + * the archive's strong definition wins the final link. */
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..ba395b5
+index 0000000..2e7f857
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1047 @@
+@@ -0,0 +1,1659 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -173,6 +219,8 @@ index 0000000..ba395b5
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/sched.h>
 +#include "HoujiFrameQueue.h"
 +#include <sys/proc.h>
 +
@@ -225,14 +273,35 @@ index 0000000..ba395b5
 +}
 +
 +static uint64_t houji_fb_sync_deferred,houji_fb_cache_bytes,houji_fb_cache_ticks,houji_fb_cache_denied;
++struct NativeAdrenoSurfaceFenceInfo {
++ uint32_t global_submitted;
++ uint32_t global_retired;
++ uint32_t ring_done[2];
++ uint32_t surf_target[2];
++ uint32_t recovery_epoch;
++ uint32_t detail_state;
++ uint32_t flags;
++};
 +extern "C" int native_adreno_present_begin_frame(uint32_t);
 +extern "C" uint32_t native_adreno_present_capture_fence(void);
++extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
++extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *ringDone);
++extern "C" bool native_adreno_surface_fence(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, NativeAdrenoSurfaceFenceInfo *info);
++extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx);
++extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface);
++extern "C" void native_adreno_disarm_display_watch(void);
++extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
++extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
++extern "C" volatile uint32_t native_ufs_dpu_state;
 +static uint64_t houji_fb_retired,houji_fb_waits,houji_fb_wait_blocked,houji_fb_wait_timeout,houji_fb_queue_full,houji_fb_queue_peak;
 +static uint64_t houji_fb_last_wait_id,houji_fb_last_wait_mode,houji_fb_last_wait_ns;
 +struct HoujiDisplayFrame {
 + uint8_t rec[SWEET_FB_SWAP_REC_SIZE]{};
 + SweetSurface *surfaces[SWEET_FB_LAYERS]{};
++ bool usePinned[SWEET_FB_LAYERS]{};
 + uint32_t id=0,fence=0;
++ uint32_t r0Target=0,r1Target=0;
++ bool hasFence=false,useSurfaceFence=false;
 +};
 +extern "C" void native_adreno_present_end(void);
 +static bool houjiFramebufferAcquire(SweetSurface*s,uintptr_t src,int32_t sx,int32_t sy,int32_t w,int32_t h,unsigned line){
@@ -270,14 +339,24 @@ index 0000000..ba395b5
 +	SweetSurface *buf1Surf;
 +	uint32_t pipe0Off, pipe0Delta;
 +	uint32_t pipe1Off, pipe1Delta;
++	uint32_t pipe0YstHi, pipe1YstHi;
++	uint32_t bootStride;
++	uint32_t lastStride;
 +	uint32_t flushMask;
 +	uint32_t curBuf;
++	uint32_t teSleepEvent;
++	uint64_t lastVblankAbs;
++	uint64_t lastFlipAbs;
 +	uint64_t t0;
 +	uint64_t copyTicks;
 +	uint64_t waitTicks;
++	uint64_t fenceTicks;
 +	uint64_t winStart;
 +	uint32_t frames;
 +	uint32_t winFrames;
++	uint32_t winDirect;
++	uint32_t winIrqWakes;
++	uint32_t winTmoWakes;
 +};
 +static HoujiDblBufState gHoujiDb;
 +
@@ -305,23 +384,33 @@ index 0000000..ba395b5
 +	gHoujiDb.buf1Va = b1Va;
 +
 +	uint32_t mask = 0;
++	uint32_t p0St = 0, p1St = 0;
 +	for (uint32_t i = 0; i < 4; ++i) {
 +		uint32_t pipeOff = 0x5000u + i * 0x2000u;
 +		uint32_t src0 = *reinterpret_cast<volatile uint32_t *>(mdss + pipeOff + 0x14u);
 +		uint32_t delta = src0 - 0xFC400000u;
 +		if (delta < 0x2000u) {
++			uint32_t yst = *reinterpret_cast<volatile uint32_t *>(mdss + pipeOff + 0x24u);
 +			if (gHoujiDb.pipe0Off == 0) {
 +				gHoujiDb.pipe0Off = pipeOff;
 +				gHoujiDb.pipe0Delta = delta;
++				gHoujiDb.pipe0YstHi = yst & 0xffff0000u;
++				p0St = yst;
 +			} else {
 +				gHoujiDb.pipe1Off = pipeOff;
 +				gHoujiDb.pipe1Delta = delta;
++				gHoujiDb.pipe1YstHi = yst & 0xffff0000u;
++				p1St = yst;
 +			}
 +			mask |= (1u << i);
 +		}
 +	}
 +	gHoujiDb.flushMask = mask;
++	gHoujiDb.bootStride = (p0St & 0xffffu) ? (p0St & 0xffffu) : 4800u;
++	gHoujiDb.lastStride = gHoujiDb.bootStride;
 +	IOLog("HOUJI-DB: p0=%x p1=%x m=%x\n", gHoujiDb.pipe0Off, gHoujiDb.pipe1Off, mask);
++	IOLog("HOUJI-DB-DETAIL: p0d=%x p1d=%x p0st=%x p1st=%x\n",
++	      gHoujiDb.pipe0Delta, gHoujiDb.pipe1Delta, p0St, p1St);
 +
 +	/* Disable UEFI INTF_TEAR_AUTOREFRESH_CONFIG so on-demand CTL_START never collides. */
 +	*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b4u) = 0;
@@ -340,34 +429,80 @@ index 0000000..ba395b5
 +	return (gHoujiDb.curBuf == 0) ? gHoujiDb.buf1Va : frontVa;
 +}
 +
++static uint64_t
++houjiDblBufWaitTear(volatile uint8_t *mdss, uint64_t t1)
++{
++	uint64_t budgetTicks = 0, sameVblankTicks = 0, napTicks = 0;
++	nanoseconds_to_absolutetime(12000000ULL, &budgetTicks);
++	nanoseconds_to_absolutetime(1500000ULL, &sameVblankTicks);
++	nanoseconds_to_absolutetime(200000ULL, &napTicks);
++	const uint64_t deadline = t1 + budgetTicks;
++	volatile uint32_t *tearLine = reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u);
++	uint32_t line = (*tearLine) & 0xffffu;
++	/* Same-VBlank guard (essential for Stage 3B zero-copy where copy_us == 0):
++	 * if we flipped < 1.5 ms ago and tearLine is still >= 2670, wait for the previous
++	 * frame's active scanout to start (line < 2670) so we never double-flip in one VBlank
++	 * or unpin fShownSurface before the DPU finishes scanning it out. */
++	if (gHoujiDb.lastFlipAbs != 0 && line >= 2670u) {
++		const uint64_t sameLimit = gHoujiDb.lastFlipAbs + sameVblankTicks;
++		while (line >= 2670u && mach_absolute_time() < sameLimit) {
++			IODelay(20);
++			line = (*tearLine) & 0xffffu;
++		}
++	}
++	const bool waited = (line < 2670u);
++	while (line < 2670u) {
++		const uint64_t now = mach_absolute_time();
++		if (now >= deadline) {
++			break;
++		}
++		if (line < 2200u && now + napTicks < deadline) {
++			assert_wait_deadline((event_t)&gHoujiDb.teSleepEvent, THREAD_UNINT, now + napTicks);
++			thread_block(THREAD_CONTINUE_NULL);
++		} else {
++			IODelay(20);
++		}
++		line = (*tearLine) & 0xffffu;
++	}
++	const uint64_t done = mach_absolute_time();
++	if (waited && line >= 2670u) {
++		__atomic_store_n(&gHoujiDb.lastVblankAbs, done, __ATOMIC_RELEASE);
++	}
++	return done;
++}
++
 +static void
-+houjiDblBufCommit(void)
++houjiDblBufFlipAndAccount(uint32_t addrBase, uint32_t stride, bool isDirect,
++                          uint64_t copyDeltaTicks, uint64_t fenceDeltaTicks,
++                          uint32_t irqWakes, uint32_t tmoWakes)
 +{
 +	volatile uint8_t *mdss = gHoujiDb.mdss;
 +	const uint32_t mask = gHoujiDb.flushMask;
 +	if (mdss == nullptr || mask == 0) {
 +		return;
 +	}
-+	__asm__ volatile("dsb sy" ::: "memory");
 +	const uint64_t t1 = mach_absolute_time();
-+	gHoujiDb.copyTicks += (t1 - gHoujiDb.t0);
++	gHoujiDb.copyTicks += copyDeltaTicks;
++	gHoujiDb.fenceTicks += fenceDeltaTicks;
++	gHoujiDb.winIrqWakes += irqWakes;
++	gHoujiDb.winTmoWakes += tmoWakes;
++	if (isDirect) {
++		gHoujiDb.winDirect++;
++	}
 +
-+	/* Wait for previous frame's DPU scanout to finish (write_line >= 2670), bounded to ~12 ms. */
-+	const uint64_t deadline = t1 + 0x46500ULL;
-+	volatile uint32_t *tearLine = reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u);
-+	while (((*tearLine) & 0xffffu) < 2670u) {
-+		IODelay(20);
-+		if (mach_absolute_time() >= deadline) {
-+			break;
++	(void)houjiDblBufWaitTear(mdss, t1);
++
++	*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe0Off + 0x14u) = addrBase + gHoujiDb.pipe0Delta;
++	if (stride != gHoujiDb.lastStride) {
++		*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe0Off + 0x24u) = gHoujiDb.pipe0YstHi | (stride & 0xffffu);
++	}
++	if (gHoujiDb.pipe1Off != 0) {
++		*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe1Off + 0x14u) = addrBase + gHoujiDb.pipe1Delta;
++		if (stride != gHoujiDb.lastStride) {
++			*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe1Off + 0x24u) = gHoujiDb.pipe1YstHi | (stride & 0xffffu);
 +		}
 +	}
-+
-+	gHoujiDb.curBuf ^= 1u;
-+	const uint32_t physBase = gHoujiDb.curBuf ? 0xFD400000u : 0xFC400000u;
-+	*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe0Off + 0x14u) = physBase + gHoujiDb.pipe0Delta;
-+	if (gHoujiDb.pipe1Off != 0) {
-+		*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe1Off + 0x14u) = physBase + gHoujiDb.pipe1Delta;
-+	}
++	gHoujiDb.lastStride = stride;
 +	__asm__ volatile("dsb st" ::: "memory");
 +	*reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u) = mask;
 +	__asm__ volatile("dsb st" ::: "memory");
@@ -375,23 +510,43 @@ index 0000000..ba395b5
 +	__asm__ volatile("dsb st" ::: "memory");
 +
 +	const uint64_t t2 = mach_absolute_time();
++	gHoujiDb.lastFlipAbs = t2;
 +	gHoujiDb.waitTicks += (t2 - t1);
 +	gHoujiDb.frames++;
 +	gHoujiDb.winFrames++;
 +	if (gHoujiDb.winFrames >= 120u) {
-+		uint64_t copyNs = 0, waitNs = 0, winNs = 0;
++		uint64_t copyNs = 0, waitNs = 0, fenceNs = 0, winNs = 0;
 +		absolutetime_to_nanoseconds(gHoujiDb.copyTicks, &copyNs);
 +		absolutetime_to_nanoseconds(gHoujiDb.waitTicks, &waitNs);
++		absolutetime_to_nanoseconds(gHoujiDb.fenceTicks, &fenceNs);
 +		absolutetime_to_nanoseconds(t2 - gHoujiDb.winStart, &winNs);
++		const uint32_t dir = gHoujiDb.winDirect;
++		const uint32_t irqs = gHoujiDb.winIrqWakes;
++		const uint32_t tmos = gHoujiDb.winTmoWakes;
 +		gHoujiDb.copyTicks = 0;
 +		gHoujiDb.waitTicks = 0;
++		gHoujiDb.fenceTicks = 0;
 +		gHoujiDb.winStart = t2;
 +		gHoujiDb.winFrames = 0;
-+		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u\n",
++		gHoujiDb.winDirect = 0;
++		gHoujiDb.winIrqWakes = 0;
++		gHoujiDb.winTmoWakes = 0;
++		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u fence_us=%u direct=%u irq=%u tmo=%u\n",
 +		      gHoujiDb.frames, (unsigned)(copyNs / 120000ULL),
-+		      (unsigned)(waitNs / 120000ULL), (unsigned)(winNs / 1000000ULL));
++		      (unsigned)(waitNs / 120000ULL), (unsigned)(winNs / 1000000ULL),
++		      (unsigned)(fenceNs / 120000ULL), dir, irqs, tmos);
 +		houji_phasegov_tick();
 +	}
++}
++
++static void
++houjiDblBufCommit(uint64_t fenceDeltaTicks = 0, uint32_t irqWakes = 0, uint32_t tmoWakes = 0)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	const uint64_t copyDelta = mach_absolute_time() - gHoujiDb.t0;
++	gHoujiDb.curBuf ^= 1u;
++	const uint32_t physBase = gHoujiDb.curBuf ? 0xFD400000u : 0xFC400000u;
++	houjiDblBufFlipAndAccount(physBase, gHoujiDb.bootStride, false, copyDelta, fenceDeltaTicks, irqWakes, tmoWakes);
 +}
 +
 +static void
@@ -427,12 +582,39 @@ index 0000000..ba395b5
 +	OSArray      *fClients;
 +	uint32_t      fSwapID;
 +	bool          fConsolePaused;
-+	HoujiFrameQueue<HoujiDisplayFrame,1> fFrames;
++	HoujiFrameQueue<HoujiDisplayFrame,3> fFrames;
 +	int           fGpuSync=0,fGpuCache=0;
++	int           fAsyncPresent=1,fTePll=1,fDpuScanout=0;
 +	uint32_t      fCacheLine=64;
 +	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 +	SweetSurface *fScanout;
 +	uint32_t *fScaleInput,*fScaleOutput,*fScaleX;
++	uint32_t      fPresentWake=0;
++	volatile uint32_t fFenceSignaled=0;
++	bool          fWakeRegistered=false;
++	struct DirectSlot {
++		SweetSurface *surface;
++		IOMemoryDescriptor *memory;
++		uint32_t iova;
++		uint64_t used;
++	};
++	static constexpr unsigned kDirectSlots = 4;
++	DirectSlot    fDirectSlots[kDirectSlots]{};
++	uint64_t     *fDirectPages=nullptr;
++	uint64_t      fDirectClock=0;
++	int           fShownSlot=-1;
++	SweetSurface *fShownSurface=nullptr;
++	bool          fShownPinned=false;
++	uint32_t      fDirectFlipCount=0;
++
++	static void gpuFenceWakeCb(void *ctx);
++	static void presentThreadEntry(void *arg, wait_result_t);
++	void presentLoop();
++	void waitGpuFence(const HoujiDisplayFrame &frame, uint64_t *fenceTicksOut, uint32_t *irqOut, uint32_t *tmoOut);
++	int mapDirectSlot(SweetSurface *s);
++	void releaseShownDirect();
++	void releaseFrameSurfaces(HoujiDisplayFrame &frame);
++	bool presentAsyncOne(HoujiDisplayFrame &frame, uint64_t fenceTicks, uint32_t irqWakes, uint32_t tmoWakes);
 +
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 +	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
@@ -517,6 +699,15 @@ index 0000000..ba395b5
 +	}
 +	PE_parse_boot_argn("houji_fb_gpu_sync",&fGpuSync,sizeof(fGpuSync));
 +	PE_parse_boot_argn("houji_fb_gpu_cache",&fGpuCache,sizeof(fGpuCache));
++	PE_parse_boot_argn("houji-async-present",&fAsyncPresent,sizeof(fAsyncPresent));
++	PE_parse_boot_argn("houji-te-pll",&fTePll,sizeof(fTePll));
++	PE_parse_boot_argn("houji-dpu-scanout",&fDpuScanout,sizeof(fDpuScanout));
++	if (fDpuScanout) {
++		fDirectPages = (uint64_t *)IOMallocData(8192 * sizeof(uint64_t));
++		if (!fDirectPages) {
++			fDpuScanout = 0;
++		}
++	}
 +	uint64_t ctr=0;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
 +	fCacheLine=4u<<((ctr>>16)&15);
 +	if(fCacheLine<16 || fCacheLine>2048)fGpuCache=0;
@@ -601,6 +792,18 @@ index 0000000..ba395b5
 +	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 +	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
 +	IOLog("HOUJI FB: native panel canvas 1200x2670, no scaling, full-panel touch\n");
++	if (fAsyncPresent) {
++		thread_t thr = THREAD_NULL;
++		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, BASEPRI_PREEMPT, &thr);
++		if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
++			thread_deallocate(thr);
++			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d)\n",
++			      BASEPRI_PREEMPT, fTePll, fDpuScanout);
++		} else {
++			fAsyncPresent = 0;
++			IOLog("HOUJI-P3: async thread start failed (%d); falling back to sync present\n", kr);
++		}
++	}
 +	return true;
 +}
 +
@@ -648,6 +851,23 @@ index 0000000..ba395b5
 +		next += skipped * fb->fVsyncPeriod;
 +		fb->fVsyncCount += skipped;
 +		__atomic_add_fetch(&houji_fb_missed_timer_ticks, skipped, __ATOMIC_RELAXED);
++	}
++	/* Phase 3A TE-locked VSync PLL: gently slew software VSync onto real panel VBlank rising edge. */
++	if (fb->fTePll && fb->fVsyncPeriod > 0) {
++		const uint64_t anchor = __atomic_load_n(&gHoujiDb.lastVblankAbs, __ATOMIC_ACQUIRE);
++		if (anchor != 0 && now >= anchor && (now - anchor) < fb->fVsyncPeriod * 6ULL) {
++			const uint64_t period = fb->fVsyncPeriod;
++			const uint64_t mod = (next >= anchor) ? ((next - anchor) % period) : 0ULL;
++			int64_t err = (mod > period / 2ULL) ? (int64_t)(mod - period) : (int64_t)mod;
++			int64_t slew = -err / 4;
++			const int64_t maxSlew = (int64_t)(period / 32ULL); // ~260 us/tick max slew
++			if (slew > maxSlew) slew = maxSlew;
++			if (slew < -maxSlew) slew = -maxSlew;
++			const uint64_t candidate = (uint64_t)((int64_t)next + slew);
++			if (candidate > now) {
++				next = candidate;
++			}
++		}
 +	}
 +	fb->fNextVsync = next;
 +	sender->wakeAtTime(next);
@@ -722,6 +942,378 @@ index 0000000..ba395b5
 +/* Keep each accepted surface alive, and retire only after its actual CPU
 + * copy/store barrier. Unlike the old latest-record slot, later SwapEnd calls
 + * cannot silently overwrite an earlier request that SwapWait is waiting for. */
++void
++AppleCLCD::gpuFenceWakeCb(void *ctx)
++{
++	AppleCLCD *fb = static_cast<AppleCLCD *>(ctx);
++	if (!fb) return;
++	__atomic_store_n(&fb->fFenceSignaled, 1u, __ATOMIC_SEQ_CST);
++	thread_wakeup_one((event_t)&fb->fFenceSignaled);
++}
++
++void
++AppleCLCD::presentThreadEntry(void *arg, wait_result_t)
++{
++	static_cast<AppleCLCD *>(arg)->presentLoop();
++}
++
++void
++AppleCLCD::releaseFrameSurfaces(HoujiDisplayFrame &frame)
++{
++	for (unsigned layer = 0; layer < SWEET_FB_LAYERS; ++layer) {
++		if (frame.surfaces[layer]) {
++			if (frame.usePinned[layer]) {
++				sweet_surface_adjust_use(frame.surfaces[layer], false);
++				frame.usePinned[layer] = false;
++			}
++			frame.surfaces[layer]->release();
++			frame.surfaces[layer] = nullptr;
++		}
++	}
++}
++
++void
++AppleCLCD::releaseShownDirect()
++{
++	if (fShownSurface) {
++		if (fShownPinned) {
++			sweet_surface_adjust_use(fShownSurface, false);
++			fShownPinned = false;
++		}
++		fShownSurface->release();
++		fShownSurface = nullptr;
++	}
++	fShownSlot = -1;
++}
++
++int
++AppleCLCD::mapDirectSlot(SweetSurface *s)
++{
++	if (!fDpuScanout || !fDirectPages || !s || !s->memory) return -1;
++	if ((native_ufs_dpu_state & 0x80000000u) == 0) return -1;
++	++fDirectClock;
++	for (unsigned k = 0; k < kDirectSlots; ++k) {
++		if (fDirectSlots[k].surface == s && fDirectSlots[k].memory == s->memory && fDirectSlots[k].iova != 0) {
++			fDirectSlots[k].used = fDirectClock;
++			return (int)k;
++		}
++	}
++	int pick = -1;
++	for (unsigned k = 0; k < kDirectSlots; ++k) {
++		if ((int)k == fShownSlot) continue;
++		if (pick < 0 || !fDirectSlots[k].surface ||
++		    (fDirectSlots[pick].surface && fDirectSlots[k].used < fDirectSlots[pick].used)) {
++			pick = (int)k;
++		}
++	}
++	if (pick < 0) return -1;
++	DirectSlot &slot = fDirectSlots[pick];
++	if (slot.surface) {
++		if (slot.memory) {
++			slot.memory->complete();
++			slot.memory->release();
++		}
++		slot.surface->release();
++		slot = {};
++	}
++	const IOByteCount totalLen = s->memory->getLength();
++	if (totalLen == 0 || totalLen > 8192ULL * 4096ULL) return -1;
++	if (s->memory->prepare() != kIOReturnSuccess) return -1;
++	unsigned count = 0;
++	bool ok = true;
++	for (IOByteCount off = 0; off < totalLen && ok; ) {
++		IOByteCount segLen = 0;
++		const addr64_t pa = s->memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
++		if (!pa || (pa & 0xfffULL) || !segLen) {
++			ok = false;
++			break;
++		}
++		for (IOByteCount at = 0; at < segLen && off + at < totalLen; at += 4096) {
++			if (count >= 8192) { ok = false; break; }
++			fDirectPages[count++] = pa + at;
++		}
++		off += segLen;
++	}
++	const uint32_t iova = (ok && count > 0) ? native_ufs_dpu_map((unsigned)pick, fDirectPages, count) : 0;
++	if (!iova) {
++		s->memory->complete();
++		return -1;
++	}
++	s->retain();
++	s->memory->retain();
++	slot = { s, s->memory, iova, fDirectClock };
++	return pick;
++}
++
++static inline bool
++houjiFenceDone(const HoujiDisplayFrame &frame, const uint32_t detail[3], uint32_t retired)
++{
++	if (frame.useSurfaceFence) {
++		const bool r0 = (!frame.r0Target) || ((int32_t)(detail[0] - frame.r0Target) >= 0);
++		const bool r1 = (!frame.r1Target) || ((int32_t)(detail[1] - frame.r1Target) >= 0);
++		return r0 && r1;
++	}
++	return (!frame.fence) || ((int32_t)(retired - frame.fence) >= 0);
++}
++
++void
++AppleCLCD::waitGpuFence(const HoujiDisplayFrame &frame, uint64_t *fenceTicksOut, uint32_t *irqOut, uint32_t *tmoOut)
++{
++	*fenceTicksOut = 0;
++	*irqOut = 0;
++	*tmoOut = 0;
++	if (!frame.hasFence) return;
++	uint32_t sub = 0, ret = 0, detail[3] = {0, 0, 0};
++	bool known = false;
++	for (unsigned retry = 0; retry < 12; ++retry) {
++		known = native_adreno_fences_detail(&sub, &ret, detail);
++		if (known || detail[2] != 1u) break;
++		IODelay(5);
++	}
++	if (!known && detail[2] == 0u) {
++		/* GPU driver not published (or stubbed) -> nothing to wait for. */
++		return;
++	}
++	if (known && houjiFenceDone(frame, detail, ret)) {
++		return;
++	}
++	if (!fWakeRegistered) {
++		native_adreno_register_display_wake(&AppleCLCD::gpuFenceWakeCb, this);
++		fWakeRegistered = true;
++	}
++	const uint64_t t0 = mach_absolute_time();
++	uint64_t maxTicks = 0, stepTicks = 0;
++	nanoseconds_to_absolutetime(150000000ULL, &maxTicks);
++	nanoseconds_to_absolutetime(2000000ULL, &stepTicks);
++	const uint64_t hardDeadline = t0 + maxTicks;
++	for (;;) {
++		__atomic_store_n(&fFenceSignaled, 0u, __ATOMIC_SEQ_CST);
++		native_adreno_arm_display_watch(frame.r0Target, frame.r1Target, frame.fence, frame.useSurfaceFence);
++		const uint64_t now = mach_absolute_time();
++		if (now >= hardDeadline) break;
++		uint64_t stepEnd = now + stepTicks;
++		if (stepEnd > hardDeadline) stepEnd = hardDeadline;
++		wait_result_t wr = assert_wait_deadline((event_t)&fFenceSignaled, THREAD_UNINT, stepEnd);
++		if (__atomic_load_n(&fFenceSignaled, __ATOMIC_SEQ_CST) != 0u) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			(*irqOut)++;
++		} else if (wr == THREAD_WAITING) {
++			wait_result_t res = thread_block(THREAD_CONTINUE_NULL);
++			if (res == THREAD_AWAKENED || __atomic_load_n(&fFenceSignaled, __ATOMIC_SEQ_CST) != 0u) {
++				(*irqOut)++;
++			} else {
++				(*tmoOut)++;
++			}
++		}
++		known = false;
++		for (unsigned retry = 0; retry < 12; ++retry) {
++			known = native_adreno_fences_detail(&sub, &ret, detail);
++			if (known || detail[2] != 1u) break;
++			IODelay(5);
++		}
++		if (!known && detail[2] == 0u) {
++			break;
++		}
++		if (known && houjiFenceDone(frame, detail, ret)) {
++			break;
++		}
++	}
++	native_adreno_disarm_display_watch();
++	*fenceTicksOut = mach_absolute_time() - t0;
++}
++
++bool
++AppleCLCD::presentAsyncOne(HoujiDisplayFrame &frame, uint64_t fenceTicks, uint32_t irqWakes, uint32_t tmoWakes)
++{
++	const uint8_t *rec = frame.rec;
++	const uint32_t mask = get32(rec, 0x104);
++	const uint64_t started = mach_absolute_time();
++	__atomic_add_fetch(&houji_fb_present_count, 1, __ATOMIC_RELAXED);
++
++	if (!fConsolePaused) {
++		int quiet = 0;
++		fConsolePaused = true;
++		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++			IOLog("HOUJI FB: first present; muting panel text only\n");
++			houji_console_muted = 1;
++			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++		}
++	}
++
++	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA. */
++	if (fDpuScanout && mask == 1u && frame.surfaces[0] && frame.surfaces[0] != fScanout) {
++		SweetSurface *s = frame.surfaces[0];
++		const uint8_t *a = rec + 0x64;
++		const uint8_t *b = rec + 0xc4;
++		const int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		const int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++		if (w <= 0 || h <= 0) { w = (int32_t)s->width; h = (int32_t)s->height; }
++		if (s->width == 1200u && s->height == 2670u && s->pixelFormat == SWEET_FB_FORMAT_BGRA &&
++		    s->offset == 0 && sx == 0 && sy == 0 && dx == 0 && dy == 0 && w == 1200 && h == 2670 &&
++		    s->bytesPerRow >= 4800u && (s->bytesPerRow & 3u) == 0 && s->elementWidth == 1 && s->elementHeight == 1) {
++			houjiDblBufInit();
++			const int slot = (gHoujiDb.flushMask != 0) ? mapDirectSlot(s) : -1;
++			if (slot >= 0) {
++				const uint32_t iova = fDirectSlots[slot].iova;
++				houjiDblBufFlipAndAccount(iova, s->bytesPerRow, true, 0ULL, fenceTicks, irqWakes, tmoWakes);
++				/* Previous frame finished scanning out before tearLine>=2670; safe to unpin & release it now. */
++				releaseShownDirect();
++				/* Transfer ownership + useCount pin of new frame's surface to fShownSurface while DPU scans it. */
++				fShownSlot = slot;
++				fShownSurface = frame.surfaces[0];
++				fShownPinned = frame.usePinned[0];
++				frame.surfaces[0] = nullptr;
++				frame.usePinned[0] = false;
++				fDirectFlipCount++;
++				if (fDirectFlipCount <= 10 || (fDirectFlipCount % 120u) == 0) {
++					const uint32_t fsr = native_ufs_dpu_live(1);
++					if (fsr != 0xffffffffu && (fsr & 0xc00001feU) != 0) {
++						IOLog("HOUJI-DPU-FAULT: direct flip #%u fsr=%x; disabling direct scanout\n",
++						      fDirectFlipCount, fsr);
++						fDpuScanout = 0;
++					}
++				}
++				IOLockLock(fLock);
++				bool retired = fFrames.finish(frame.id);
++				if (retired) {
++					__atomic_fetch_add(&houji_fb_retired, 1ull, __ATOMIC_RELAXED);
++					IOLockWakeup(fLock, &fFrames, false);
++				}
++				IOLockUnlock(fLock);
++				releaseFrameSurfaces(frame);
++				houji_panel_frame_presented(started, 0ULL);
++				return true;
++			}
++		}
++	}
++
++	/* Stage 3A Path: Async copy to off-screen DPU backbuffer, early-release IOSurface BEFORE TE wait, then flip! */
++	uint64_t copied = 0;
++	bool didFullFrameCopy = false;
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *a = rec + 0x64 + 16 * layer;
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++		if (!(mask & (1u << layer)) || id == 0) continue;
++		SweetSurface *s = frame.surfaces[layer];
++		if (s) houjiObserveRect(frame.id, layer, id, s->width, s->height, s->pixelFormat, a, b);
++		if (sweet_fb_swaps_logged < 16) {
++			sweet_fb_swaps_logged++;
++			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
++			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
++			    get32(a, 12), dx, dy, w, h);
++		}
++		if (s == NULL || s == fScanout) continue;
++		uintptr_t src = s->kernelAddress();
++		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++		if (w <= 0 || h <= 0) { w = (int32_t)s->width; h = (int32_t)s->height; }
++		if (sx < 0 || sy < 0) { sx = sy = 0; }
++		if (dx < 0 || dy < 0) { dx = dy = 0; }
++		if (sx >= (int32_t)s->width || sy >= (int32_t)s->height || dx >= HOUJI_LOGICAL_W || dy >= HOUJI_LOGICAL_H) continue;
++		if (w > HOUJI_LOGICAL_W - dx) w = HOUJI_LOGICAL_W - dx;
++		if (h > HOUJI_LOGICAL_H - dy) h = HOUJI_LOGICAL_H - dy;
++		dx -= fOffX; dy -= fOffY;
++		if (dx < 0) { sx -= dx; w += dx; dx = 0; }
++		if (dy < 0) { sy -= dy; h += dy; dy = 0; }
++		if (w > (int32_t)s->width - sx) w = (int32_t)s->width - sx;
++		if (h > (int32_t)s->height - sy) h = (int32_t)s->height - sy;
++		if (w > (int32_t)fWidth - dx) w = (int32_t)fWidth - dx;
++		if (h > (int32_t)fHeight - dy) h = (int32_t)fHeight - dy;
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4;
++		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 || s->memory == NULL || last > s->memory->getLength()) {
++			src = 0;
++		}
++		if (src != 0 && bpe == 4) {
++			copied += (uint64_t)w * h * 4;
++			const uint32_t px0 = (uint64_t)dx * fWidth / HOUJI_LOGICAL_W;
++			const uint32_t py0 = (uint64_t)dy * fHeight / HOUJI_LOGICAL_H;
++			const uint32_t px1 = ((uint64_t)(dx + w) * fWidth + HOUJI_LOGICAL_W - 1) / HOUJI_LOGICAL_W;
++			const uint32_t py1 = ((uint64_t)(dy + h) * fHeight + HOUJI_LOGICAL_H - 1) / HOUJI_LOGICAL_H;
++			if (px1 > fWidth || py1 > fHeight || px0 >= px1 || py0 >= py1) continue;
++			const uint32_t outWidth = px1 - px0, outHeight = py1 - py0;
++			if ((uint32_t)w == outWidth && (uint32_t)h == outHeight) {
++				const bool fullFrame = (outWidth == 1200u && outHeight == 2670u && px0 == 0u && py0 == 0u);
++				uintptr_t dstBase = fullFrame ? houjiDblBufBegin(fPixels) : fPixels;
++				uintptr_t dstRow = dstBase + (uint64_t)py0 * fRowBytes + (uint64_t)px0 * 4;
++				uintptr_t srcRow = src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4;
++				const size_t rowBytes = (size_t)outWidth * 4;
++				for (uint32_t y = 0; y < outHeight; y++) {
++					memcpy((void *)dstRow, (const void *)srcRow, rowBytes);
++					dstRow += fRowBytes;
++					srcRow += s->bytesPerRow;
++				}
++				if (fullFrame) {
++					didFullFrameCopy = true;
++				}
++			} else {
++				for (uint32_t x = 0; x < outWidth; x++) fScaleX[x] = (uint64_t)x * w / outWidth;
++				uint32_t previous = UINT32_MAX;
++				for (uint32_t y = 0; y < outHeight; y++) {
++					const uint32_t inputY = (uint64_t)y * h / outHeight;
++					if (inputY != previous) {
++						memcpy(fScaleInput, (const void *)(src + s->offset + (uint64_t)(sy + inputY) * s->bytesPerRow + (uint64_t)sx * 4), (size_t)w * 4);
++						for (uint32_t x = 0; x < outWidth; x++) fScaleOutput[x] = fScaleInput[fScaleX[x]];
++						previous = inputY;
++					}
++					memcpy((void *)(fPixels + (uint64_t)(py0 + y) * fRowBytes + (uint64_t)px0 * 4), fScaleOutput, (size_t)outWidth * 4);
++				}
++			}
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* EARLY RETIRE & UNPIN: all source IOSurface pixels are safely copied out; release backbuffer BEFORE TE wait! */
++	IOLockLock(fLock);
++	bool retired = fFrames.finish(frame.id);
++	if (retired) {
++		__atomic_fetch_add(&houji_fb_retired, 1ull, __ATOMIC_RELAXED);
++		IOLockWakeup(fLock, &fFrames, false);
++	}
++	IOLockUnlock(fLock);
++	releaseFrameSurfaces(frame);
++
++	if (didFullFrameCopy) {
++		houjiDblBufCommit(fenceTicks, irqWakes, tmoWakes);
++		releaseShownDirect();
++	}
++
++	const uint64_t elapsed = mach_absolute_time() - started;
++	__atomic_add_fetch(&houji_fb_copy_bytes, copied, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&houji_fb_present_ticks, elapsed, __ATOMIC_RELAXED);
++	uint64_t maximum = __atomic_load_n(&houji_fb_max_present_ticks, __ATOMIC_RELAXED);
++	while (elapsed > maximum && !__atomic_compare_exchange_n(&houji_fb_max_present_ticks,
++	    &maximum, elapsed, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++	houji_panel_frame_presented(started, copied);
++	return true;
++}
++
++void
++AppleCLCD::presentLoop()
++{
++	for (;;) {
++		HoujiDisplayFrame local{};
++		IOLockLock(fLock);
++		while (fFrames.count() == 0) {
++			IOLockSleep(fLock, &fPresentWake, THREAD_UNINT);
++		}
++		local = *fFrames.front();
++		IOLockUnlock(fLock);
++
++		uint64_t fenceTicks = 0;
++		uint32_t irqWakes = 0, tmoWakes = 0;
++		waitGpuFence(local, &fenceTicks, &irqWakes, &tmoWakes);
++		presentAsyncOne(local, fenceTicks, irqWakes, tmoWakes);
++	}
++}
++
++/* Keep each accepted surface alive, and retire only after its actual copy or direct flip.
++ * In Phase 3A/3B async mode, SwapEnd pins IOSurface useCount, captures the per-surface Adreno740
++ * GPU fence, wakes the high-priority present thread, and returns to backboardd in < 20 us. */
 +IOReturn
 +AppleCLCD::swap(const uint8_t *rec)
 +{
@@ -732,11 +1324,78 @@ index 0000000..ba395b5
 +  if((mask&(1u<<layer)) && id){
 +   frame.surfaces[layer]=sweet_surface_copy(id);
 +   if(!frame.surfaces[layer]){
-+    for(auto *surface:frame.surfaces)if(surface)surface->release();
++    releaseFrameSurfaces(frame);
 +    return kIOReturnBadArgument;
 +   }
 +  }
 + }
++ if (fAsyncPresent) {
++  /* Pin IOSurfaceIsInUse so QuartzCore switches to its other backbuffer while this frame is in flight. */
++  for (unsigned layer = 0; layer < SWEET_FB_LAYERS; ++layer) {
++   SweetSurface *s = frame.surfaces[layer];
++   if (s && s != fScanout && s->state) {
++    sweet_surface_adjust_use(s, true);
++    frame.usePinned[layer] = true;
++   }
++  }
++  /* Capture exact per-surface producer fence from Adreno740 (O(1): 3 getPhysicalSegment lookups). */
++  uint64_t firstPa = 0, midPa = 0, lastPa = 0;
++  SweetSurface *s0 = frame.surfaces[0];
++  if (s0 && s0 != fScanout && s0->memory) {
++   const IOByteCount memLen = s0->memory->getLength();
++   if (memLen >= 4096) {
++    IOByteCount segLen = 0;
++    firstPa = s0->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++    const IOByteCount pages = memLen / 4096;
++    midPa = s0->memory->getPhysicalSegment((pages / 2) * 4096, &segLen, kIOMemoryMapperNone);
++    lastPa = s0->memory->getPhysicalSegment((pages - 1) * 4096, &segLen, kIOMemoryMapperNone);
++   }
++  }
++  NativeAdrenoSurfaceFenceInfo sfi{};
++  bool gotSurf = false;
++  if (firstPa) {
++   for (unsigned retry = 0; retry < 20; ++retry) {
++    gotSurf = native_adreno_surface_fence(firstPa, midPa, lastPa, &sfi);
++    if (gotSurf || sfi.detail_state != 1u) break;
++    IODelay(5);
++   }
++  }
++  if (gotSurf) {
++   frame.hasFence = true;
++   frame.fence = sfi.global_submitted;
++   if (!(sfi.flags & 1u)) {
++    frame.useSurfaceFence = true;
++    frame.r0Target = sfi.surf_target[0];
++    frame.r1Target = sfi.surf_target[1];
++   }
++  } else {
++   uint32_t sub = 0, ret = 0, det[3] = {0, 0, 0};
++   bool gotGlob = false;
++   for (unsigned retry = 0; retry < 20; ++retry) {
++    gotGlob = native_adreno_fences_detail(&sub, &ret, det);
++    if (gotGlob || det[2] != 1u) break;
++    IODelay(5);
++   }
++   if (gotGlob) {
++    frame.hasFence = true;
++    frame.fence = sub;
++   }
++  }
++  uint64_t ticks=0;nanoseconds_to_absolutetime(500000000ull,&ticks);uint64_t deadline=mach_absolute_time()+ticks;
++  IOLockLock(fLock);
++  while(fFrames.full() && mach_absolute_time()<deadline){
++   __atomic_fetch_add(&houji_fb_queue_full,1ull,__ATOMIC_RELAXED);
++   if(IOLockSleepDeadline(fLock,&fFrames,deadline,THREAD_ABORTSAFE)!=THREAD_AWAKENED)break;
++  }
++  bool queued=fFrames.push(frame);unsigned depth=fFrames.count();
++  if(depth>__atomic_load_n(&houji_fb_queue_peak,__ATOMIC_RELAXED))__atomic_store_n(&houji_fb_queue_peak,(uint64_t)depth,__ATOMIC_RELAXED);
++  if(queued) IOLockWakeup(fLock,&fPresentWake,true);
++  IOLockUnlock(fLock);
++  if(!queued){releaseFrameSurfaces(frame);return kIOReturnTimeout;}
++  __atomic_fetch_add(&sweet_fb_swap_count,1ull,__ATOMIC_RELAXED);
++  return kIOReturnSuccess;
++ }
++ /* Legacy sync fallback when houji-async-present=0 */
 + frame.fence=native_adreno_present_capture_fence(); /* never while holding fLock */
 + uint64_t ticks=0;nanoseconds_to_absolutetime(500000000ull,&ticks);uint64_t deadline=mach_absolute_time()+ticks;
 + IOLockLock(fLock);
@@ -747,8 +1406,7 @@ index 0000000..ba395b5
 + bool queued=fFrames.push(frame);unsigned depth=fFrames.count();
 + if(depth>__atomic_load_n(&houji_fb_queue_peak,__ATOMIC_RELAXED))__atomic_store_n(&houji_fb_queue_peak,(uint64_t)depth,__ATOMIC_RELAXED);
 + IOLockUnlock(fLock);
-+ if(!queued){for(auto *surface:frame.surfaces)if(surface)surface->release();return kIOReturnTimeout;}
-+ /* Immediate present() on SwapEnd: cuts 4-8.3 ms VSync-queue dead wait while keeping 100% tear-free sync. */
++ if(!queued){releaseFrameSurfaces(frame);return kIOReturnTimeout;}
 + HoujiDisplayFrame local{};
 + bool haveLocal = false;
 + IOLockLock(fLock);
@@ -766,7 +1424,7 @@ index 0000000..ba395b5
 +  }
 +  IOLockUnlock(fLock);
 +  if (retired) {
-+   for (auto *surface : local.surfaces) if (surface) surface->release();
++   releaseFrameSurfaces(local);
 +  }
 + }
 + __atomic_fetch_add(&sweet_fb_swap_count,1ull,__ATOMIC_RELAXED);return kIOReturnSuccess;
@@ -1161,10 +1819,10 @@ index 0000000..ba395b5
 +#endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 new file mode 100644
-index 0000000..7a7baba
+index 0000000..85b3874
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1097 @@
 +#define SWEET 1
 +/*
 + * Built-in IOSurface for SWEET.
@@ -2139,6 +2797,18 @@ index 0000000..7a7baba
 +    __asm__ volatile("dsb ish":::"memory");
 +    __atomic_fetch_add(&houji_surface_use_stats[5],bytes,__ATOMIC_RELAXED);
 +}
++void sweet_surface_adjust_use(SweetSurface *surface, bool up)
++{
++    if (!surface || !surface->state) return;
++    auto *base = static_cast<uint8_t *>(surface->state->getBytesNoCopy());
++    if (!base) return;
++    auto *count = reinterpret_cast<volatile uint64_t *>(base + 0x18);
++    uint64_t after = 0;
++    auto result = houjiSurfaceUseAdjust(count, up, after);
++    unsigned stat = result == HoujiSurfaceUseResult::Underflow ? 2 :
++                    result == HoujiSurfaceUseResult::Overflow ? 4 : up ? 0 : 1;
++    __atomic_fetch_add(&houji_surface_use_stats[stat], 1ull, __ATOMIC_RELAXED);
++}
 +static SweetSurface *sweet_surface_held(IOLock *,OSArray *,uint32_t);
 +static IOReturn houji_surface_use(IOLock *lock,OSArray *refs,void *id,bool up)
 +{
@@ -2252,10 +2922,10 @@ index 0000000..7a7baba
 +#endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
 new file mode 100644
-index 0000000..93f5592
+index 0000000..53c5576
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,70 @@
 +/*
 + * Built-in IOSurface for SWEET (see SweetSurface.cpp).
 + *
@@ -2307,6 +2977,8 @@ index 0000000..93f5592
 +
 +/* Retained surface for an id, or NULL. */
 +SweetSurface *sweet_surface_copy(uint32_t id);
++/* Atomically adjust shared IOSurfaceClientIsInUse count at state+0x18. */
++void sweet_surface_adjust_use(SweetSurface *surface, bool up);
 +
 +/*
 + * Publish physical memory (the panel framebuffer) as a surface. Returns a
@@ -2324,30 +2996,3 @@ index 0000000..93f5592
 +
 +#endif /* SWEET */
 +#endif /* _SWEET_SURFACE_H */
-diff --git a/iokit/Kernel/arm/HoujiWeakStubs.cpp b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-new file mode 100644
---- /dev/null
-+++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-@@ -0,0 +1,22 @@
-+#include <stdint.h>
-+class OSObject;
-+extern "C" {
-+/* Weak fallbacks for the device entry points the XNU patches reference. The
-+ * bootstrap pass links the kernel before the driver archives are built; a weak
-+ * definition lets that pass succeed, and the archive's strong definition wins
-+ * the final link. C linkage means the linker matches by name only. */
-+void *houji_bl_service = nullptr;
-+__attribute__((weak)) void houji_fb_bootstrap(void) {}
-+__attribute__((weak)) void houji_panel_observe(uint32_t, const uint64_t *, uint32_t) {}
-+__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
-+__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
-+__attribute__((weak)) void houji_phasegov_tick(void) {}
-+__attribute__((weak)) void houji_dvfs_touch(void) {}
-+__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
-+__attribute__((weak)) int native_ufs_fill_ramdisk(unsigned long, unsigned long) { return 1; }
-+__attribute__((weak)) int native_ufs_fill_report(void) { return 0; }
-+__attribute__((weak)) int native_ufs_md_init(void) { return -1; }
-+__attribute__((weak)) int native_ufs_md_read(const char *, unsigned long, void *, unsigned long) { return 0; }
-+__attribute__((weak)) unsigned long long native_ufs_md_window_bytes(const char *) { return 0; }
-+__attribute__((weak)) unsigned char native_ram_block_volume_seed[8] = {0};
-+}

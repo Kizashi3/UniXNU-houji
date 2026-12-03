@@ -108,22 +108,22 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	uint64_t need = curKhz * load / 550ULL;
-	if (busy >= 900u && need < curKhz * 3ULL / 2ULL) {
+	uint64_t need = curKhz * load / 350ULL;
+	if (busy >= 850u && need < curKhz * 3ULL / 2ULL) {
 		need = curKhz * 3ULL / 2ULL;
 	}
-	if (queued >= 2u && busy >= 500u) {
+	if (queued >= 2u && busy >= 400u) {
 		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		floor = houjiGpuAtLeast((uint64_t)houjiGpuOppFreqKhz(cap) * 3ULL / 5ULL, cap);
+		floor = houjiGpuAtLeast(680000ULL, cap);
 		p->reason = 2u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast((uint64_t)houjiGpuOppFreqKhz(cap) * 3ULL / 5ULL, cap);
+		const unsigned f = houjiGpuAtLeast(680000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
@@ -131,14 +131,14 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	if (wake & 1u) {
 		const uint64_t khz = curKhz * 2ULL;
-		const unsigned f = houjiGpuAtLeast(khz > 578000ULL ? khz : 578000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(khz > 629000ULL ? khz : 629000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
 		p->reason = 3u;
 	}
 	if (queued) {
-		const unsigned f = houjiGpuAtLeast(500000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(629000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
@@ -147,10 +147,10 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		want = floor;
 	}
 	if (!active && !queued && !wake) {
-		if (p->quiet < 5u) {
+		if (p->quiet < 15u) {
 			++p->quiet;
 		}
-		if (p->quiet >= 5u) {
+		if (p->quiet >= 15u) {
 			want = 1u;
 			p->reason = 4u;
 		}
@@ -165,7 +165,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	if (++p->low < 4u) {
+	if (++p->low < 8u) {
 		return cur;
 	}
 	p->low = 0u;
