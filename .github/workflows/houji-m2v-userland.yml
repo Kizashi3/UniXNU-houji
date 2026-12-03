@@ -24,6 +24,14 @@ jobs:
       M2V_REV: "87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
       XCODE_INPUT: ${{ inputs.xcode }}
     steps:
+      - name: Check out houji Phase 2 m2v runtime patches
+        uses: actions/checkout@v4
+        with:
+          path: houji-repo
+          sparse-checkout: |
+            patches/m2v-phase2
+          persist-credentials: false
+
       - name: Check out UniXNU upstream (137740473d)
         uses: actions/checkout@v4
         with:
@@ -117,7 +125,7 @@ jobs:
           path: |
             unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a
             unixnu/build/adreno-metal-bridge/ios/libadreno_metal_bridge.a.json
-          key: houji-m2v-bridge-${{ env.UNIXNU_REV }}-${{ env.M2V_REV }}-ios16.7-v1
+          key: houji-m2v-bridge-${{ env.UNIXNU_REV }}-${{ env.M2V_REV }}-ios16.7-p2-${{ hashFiles('houji-repo/patches/m2v-phase2/*.patch') }}
           save-always: true
 
       - name: Set up Mesa build venv
@@ -200,6 +208,26 @@ jobs:
               "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0'",
               "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '16.7'",
           )
+          # 1a. Install and register Phase 2 metal2vulkan-runtime optimization patches (0097 PR #23 + 0098 precise wakes & arena off-lock).
+          import shutil as _shutil
+          p2_src = Path("../houji-repo/patches/m2v-phase2")
+          p2_dst = Path("drivers/AdrenoMetal/bridge/patches")
+          for p2_name in (
+              "0097-runtime-pr23-render-offsets-and-push-deltas.patch",
+              "0098-runtime-precise-waiter-and-submit-wakes.patch",
+          ):
+              src_patch = p2_src / p2_name
+              if not src_patch.is_file():
+                  raise SystemExit(f"Missing Phase 2 patch: {src_patch}")
+              _shutil.copyfile(src_patch, p2_dst / p2_name)
+              print(f"Installed Phase 2 bridge patch: {p2_name} ({src_patch.stat().st_size} B)")
+          replace_once(
+              "scripts/build-adreno-metal-bridge.py",
+              "    '0096-consumer-worker-start.patch',\n]]",
+              "    '0096-consumer-worker-start.patch',\n"
+              "    '0097-runtime-pr23-render-offsets-and-push-deltas.patch',\n"
+              "    '0098-runtime-precise-waiter-and-submit-wakes.patch',\n]]",
+          )
           replace_once(
               "scripts/build-adreno-metal-plugin.py",
               "'ios': 'arm64-apple-ios17.0'",
@@ -281,9 +309,10 @@ jobs:
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];',
               ' if(raw<sizeof families) {\n'
+              '  if(nativeIsRenderServer()) return NO;\n'
               '  Dl_info caller;\n'
               '  const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
-              '  if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) return NO;\n'
+              '  if(strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) return NO;\n'
               '  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];\n'
               ' }',
           )
@@ -535,11 +564,13 @@ jobs:
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' const size_t bytes=(allocation+page-1)&~(page-1);\n'
               ' NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}',
-              ' const uint32_t surfFourcc=IOSurfaceGetPixelFormat(surface);\n'
-              ' if(surfFourcc==0x62336138u || surfFourcc==0x77333072u) {\n'
-              '  static std::atomic<unsigned> nbB3Log{0};\n'
-              '  const unsigned bn=nbB3Log.fetch_add(1,std::memory_order_relaxed);\n'
-              '  if(bn<12){fprintf(stderr,"[NBM-B3 %u] %s sf=0x%x pl=%zu/%lu pf=%lu %lux%lu u=0x%lx row=%zu\\n",bn+1,getprogname(),surfFourcc,planes,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,row);fflush(stderr);}\n'
+              ' if(__builtin_expect(logGpuOn(),0)) {\n'
+              '  const uint32_t surfFourcc=IOSurfaceGetPixelFormat(surface);\n'
+              '  if(surfFourcc==0x62336138u || surfFourcc==0x77333072u) {\n'
+              '   static std::atomic<unsigned> nbB3Log{0};\n'
+              '   const unsigned bn=nbB3Log.fetch_add(1,std::memory_order_relaxed);\n'
+              '   if(bn<12){fprintf(stderr,"[NBM-B3 %u] %s sf=0x%x pl=%zu/%lu pf=%lu %lux%lu u=0x%lx row=%zu\\n",bn+1,getprogname(),surfFourcc,planes,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,row);fflush(stderr);}\n'
+              '  }\n'
               ' }\n'
               ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1) {\n'
               '  struct XrSurfEntry {uint32_t sid,plane,fmt,w,h; CFTypeRef tex;};\n'
@@ -563,9 +594,11 @@ jobs:
               '  if(hit) {\n'
               '   if(!hit.xrGpuWritten && (!hit.hasSurfaceSeed || hit.lastSurfaceSeed!=seed)) {[hit refreshXrSurface];}\n'
               '   hit.lastSurfaceSeed=seed;hit.hasSurfaceSeed=YES;\n'
-              '   static std::atomic<unsigned> nbXrHit{0};\n'
-              '   const unsigned hn=nbXrHit.fetch_add(1,std::memory_order_relaxed);\n'
-              '   if(hn<12){fprintf(stderr,"[NBM-XR10-HIT %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx gpuW=%d\\n",hn+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(int)hit.xrGpuWritten);fflush(stderr);}\n'
+              '   if(__builtin_expect(logGpuOn(),0)) {\n'
+              '    static std::atomic<unsigned> nbXrHit{0};\n'
+              '    const unsigned hn=nbXrHit.fetch_add(1,std::memory_order_relaxed);\n'
+              '    if(hn<12){fprintf(stderr,"[NBM-XR10-HIT %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx gpuW=%d\\n",hn+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(int)hit.xrGpuWritten);fflush(stderr);}\n'
+              '   }\n'
               '   return (id<MTLTexture>)hit;\n'
               '  }\n'
               '  NmbTextureDescriptor xd;\n'
@@ -586,9 +619,11 @@ jobs:
               '     if(gXrCache.size()>=12){CFRelease(gXrCache.front().tex);gXrCache.erase(gXrCache.begin());}\n'
               '     gXrCache.push_back({sid,(uint32_t)plane,(uint32_t)d.pixelFormat,(uint32_t)d.width,(uint32_t)d.height,(__bridge_retained CFTypeRef)xt});\n'
               '    }\n'
-              '    static std::atomic<unsigned> nbXrLog{0};\n'
-              '    const unsigned ln=nbXrLog.fetch_add(1,std::memory_order_relaxed);\n'
-              '    if(ln<12){fprintf(stderr,"[NBM-XR10 %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx seed=%u -> RGBA16F ok=%d\\n",ln+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,seed,(int)ok);fflush(stderr);}\n'
+              '    if(__builtin_expect(logGpuOn(),0)) {\n'
+              '     static std::atomic<unsigned> nbXrLog{0};\n'
+              '     const unsigned ln=nbXrLog.fetch_add(1,std::memory_order_relaxed);\n'
+              '     if(ln<12){fprintf(stderr,"[NBM-XR10 %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx seed=%u -> RGBA16F ok=%d\\n",ln+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,seed,(int)ok);fflush(stderr);}\n'
+              '    }\n'
               '    gSurfaceTextures++;[xt countUse];return (id<MTLTexture>)xt;\n'
               '   }\n'
               '  }\n'
@@ -629,16 +664,23 @@ jobs:
               ' if(origXrFmt)texture.xrSurfaceFmt=origXrFmt;\n'
               ' return (id<MTLTexture>)texture;',
           )
+          # Phase 2 hotpath fix: mark xrGpuWritten inside the existing attachment lambda (zero extra loops,
+          # zero lazy allocation of MTLRenderPassColorAttachmentDescriptorInternal, 100% preserving M4.7 Switch S5!).
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              ' NmbRenderPassDescriptor pass={};\n'
-              ' std::vector<SingleSampleCopy> resolveCopies;',
-              ' NmbRenderPassDescriptor pass={};\n'
-              ' std::vector<SingleSampleCopy> resolveCopies;\n'
-              ' for(unsigned xi=0;xi<8;++xi) {\n'
-              '  id xtex=d.colorAttachments[xi].texture;\n'
-              '  if(xtex && [xtex isKindOfClass:[NBTexture class]] && ((NBTexture *)xtex).xrSurfaceFmt) ((NBTexture *)xtex).xrGpuWritten=YES;\n'
-              ' }',
+              '  NBTexture *texture=(NBTexture *)a.texture;\n'
+              '  if(IOSurfaceRef surf=texture.surface) {',
+              '  NBTexture *texture=(NBTexture *)a.texture;\n'
+              '  if(__builtin_expect(texture.xrSurfaceFmt!=0,0)) texture.xrGpuWritten=YES;\n'
+              '  if(IOSurfaceRef surf=texture.surface) {',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
+              '   [self own:resolve];[self noteSurfaceWrite:resolve];',
+              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
+              '   if(__builtin_expect(resolve.xrSurfaceFmt!=0,0)) resolve.xrGpuWritten=YES;\n'
+              '   [self own:resolve];[self noteSurfaceWrite:resolve];',
           )
           PY
 

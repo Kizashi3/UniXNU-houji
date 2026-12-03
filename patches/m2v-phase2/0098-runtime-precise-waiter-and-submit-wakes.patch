@@ -1,0 +1,525 @@
+diff --git a/crates/metal2vulkan-runtime/src/arena.rs b/crates/metal2vulkan-runtime/src/arena.rs
+index f82a801..425dccd 100644
+--- a/crates/metal2vulkan-runtime/src/arena.rs
++++ b/crates/metal2vulkan-runtime/src/arena.rs
+@@ -76,8 +76,8 @@ pub(crate) fn take(
+     len: u64,
+     budget: u64,
+ ) -> Result<(Arc<memory::Block>, bool), Error> {
+-    let mut last = lock(&core.arena);
+-    if let Some(block) = last.upgrade().filter(|block| block.memory.len >= len) {
++    let last = lock(&core.arena).upgrade();
++    if let Some(block) = last.filter(|block| block.memory.len >= len) {
+         return Ok((block, false));
+     }
+     let len = len
+@@ -86,7 +86,17 @@ pub(crate) fn take(
+         .min(budget.max(len));
+     let memory = core.take_memory(MemoryClass::Private, len, Site::PrivateArena)?;
+     let block = Arc::new(memory::Block::new(memory, Arc::clone(core)));
+-    *last = Arc::downgrade(&block);
++    let mut last = lock(&core.arena);
++    let kept = last.upgrade();
++    if kept
++        .as_ref()
++        .is_none_or(|kept| kept.memory.len < block.memory.len)
++    {
++        *last = Arc::downgrade(&block);
++    }
++    drop(last);
++    // Where it was the last holder of the block it read, the block goes back here, off the lock.
++    drop(kept);
+     core.counters.count(Metric::PrivateArenaBlocks);
+     Ok((block, true))
+ }
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b6c0a8b..a580b1f 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -179,6 +179,9 @@ struct CbState {
+     encoding: bool,
+     /// From its commit until it retires: its pair of timestamp queries, where it took one.
+     stamps: Option<Pair>,
++    /// The threads waiting on `changed` ([`CommandBuffer::wait`]): its enqueue and commit wake
++    /// them only where one waits, each wake a system call whether or not one does.
++    waiters: usize,
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1` finalized per-CB CPU recording & submit profile.
+     cpu_prof: Option<[u64; 24]>,
+ }
+@@ -504,6 +507,7 @@ impl CommandBuffer {
+                     times: Times::default(),
+                     encoding: false,
+                     stamps: None,
++                    waiters: 0,
+                     cpu_prof: None,
+                 }),
+                 changed: Condvar::new(),
+@@ -722,7 +726,9 @@ impl CommandBuffer {
+         if state.status == CommandBufferStatus::NotEnqueued {
+             work.enqueue(&self.inner);
+             state.status = CommandBufferStatus::Enqueued;
+-            self.inner.changed.notify_all();
++            if state.waiters > 0 {
++                self.inner.changed.notify_all();
++            }
+         }
+         Ok(())
+     }
+@@ -799,7 +805,9 @@ impl CommandBuffer {
+             timed: stamps.is_some(),
+         };
+         state.status = CommandBufferStatus::Committed;
+-        self.inner.changed.notify_all();
++        if state.waiters > 0 {
++            self.inner.changed.notify_all();
++        }
+         let ended = state.ended;
+         drop(state);
+         // Where it is the last handle, the device ends below, once no lock is held.
+@@ -911,11 +919,16 @@ impl CommandBuffer {
+         self.inner.queue.is(queue)
+     }
+ 
+-    fn wait<'a>(&self, state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
+-        self.inner
++    /// Waits for a change of `state`, counted among its waiters while it waits.
++    fn wait<'a>(&self, mut state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
++        state.waiters += 1;
++        let mut state = self
++            .inner
+             .changed
+             .wait(state)
+-            .unwrap_or_else(PoisonError::into_inner)
++            .unwrap_or_else(PoisonError::into_inner);
++        state.waiters -= 1;
++        state
+     }
+ 
+     /// `status`.
+@@ -2033,12 +2046,14 @@ pub(crate) fn retire(
+         gpu_times,
+         round,
+         spans,
++        expects,
+     } = completion;
+     // Where its retirement begins, the step before its handlers (`Round::steps`): one clock read.
+     let retiring = times::host_time();
+     // Its own GPU run, by its timestamps, sets what its queue expects of the next
+-    // (`QueueInner::expected_run`, which bounds the groups `submit.rs` joins).
+-    if let Some((start, end)) = gpu_times {
++    // (`QueueInner::expected_run`, which bounds the groups `submit.rs` joins), now or as its
++    // submission's last retires (`Completion::expects`).
++    if let (true, Some((start, end))) = (expects, gpu_times) {
+         inner.queue.ran(end.saturating_sub(start));
+     }
+     // What was released while it was in flight may go (`crate::memory::Wait`).
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index d1f4962..9e6a598 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -9,6 +9,7 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::event::{self, EventInner, Listener};
+ use crate::fault;
++use crate::queue::QueueInner;
+ use crate::submit::{Ended, Finished, Upload};
+ use crate::times::{self, Calibration, OwnEnd, Spans};
+ use ash::vk;
+@@ -73,8 +74,13 @@ enum Waiting {
+ 
+ struct Retiree {
+     value: u64,
+-    /// Of a held group's submission ([`Sent::held`]).
+-    held: bool,
++    /// Of a held group's submission ([`Sent::held`]): its last progress value, which its members
++    /// share where it goes member by member, each with a value of its own.
++    held: Option<u64>,
++    /// Its submission's progress value. A member of a group sent member by member that retires
++    /// before it, at a value of its own, feeds its queue's expected run only as that value
++    /// retires, as it would with one signal for the group ([`Completion::expects`]).
++    last: u64,
+     /// In flight at a loss ([`Retiree::lost`]): nothing of it is read.
+     lost: bool,
+     item: Item,
+@@ -319,12 +325,14 @@ impl Done {
+         watch: Vec<Arc<EventInner>>,
+     ) {
+         let Sent { value, held } = sent;
++        let (held, last) = (held.then_some(value), value);
+         let mut state = self.lock();
+         let flight_only = watch.is_empty();
+         for upload in uploads {
+             state.flight.push_back(Retiree {
+                 value,
+                 held,
++                last,
+                 lost: false,
+                 item: Item::Upload(upload),
+             });
+@@ -333,25 +341,36 @@ impl Done {
+             state.flight.push_back(Retiree {
+                 value,
+                 held,
++                last,
+                 lost: false,
+                 item: Item::CopyIn(copy_in),
+             });
+         }
+         for (cb, pending, error) in finished {
+             let written = pending.stamps_written();
+-            let Pending { gpu, handlers, .. } = pending;
+-            state.flight.push_back(Retiree {
++            let Pending {
+                 value,
+-                held,
+-                lost: false,
+-                item: Item::Command {
+-                    cb,
+-                    gpu,
+-                    handlers,
+-                    error,
+-                    written,
++                gpu,
++                handlers,
++                ..
++            } = pending;
++            let at = state.flight.partition_point(|other| other.value <= value);
++            state.flight.insert(
++                at,
++                Retiree {
++                    value,
++                    held,
++                    last,
++                    lost: false,
++                    item: Item::Command {
++                        cb,
++                        gpu,
++                        handlers,
++                        error,
++                        written,
++                    },
+                 },
+-            });
++            );
+         }
+         state.watched.extend(watch);
+         self.wake(&mut state, &core.device, flight_only);
+@@ -375,7 +394,8 @@ impl Done {
+             } = pending;
+             let retiree = Retiree {
+                 value,
+-                held: false,
++                held: None,
++                last: value,
+                 lost: false,
+                 item: Item::Command {
+                     cb,
+@@ -530,6 +550,10 @@ pub(crate) struct Completion<'a> {
+     pub(crate) gpu_times: Option<(u64, u64)>,
+     pub(crate) round: &'a Round,
+     pub(crate) spans: &'a Spans,
++    /// Whether its GPU run feeds its queue's expected run as it retires (`QueueInner::ran`): not
++    /// for a member that completes before its submission's last, whose run the completion thread
++    /// feeds as the last retires.
++    pub(crate) expects: bool,
+ }
+ 
+ /// What a round of the completion thread saw of the progress semaphore.
+@@ -572,6 +596,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
+     let mut last_end: Option<u64> = None;
+     let mut gapped = 0;
++    let mut deferred: Vec<(Arc<QueueInner>, u64)> = Vec::new();
+     // The latest GPU spans retired, on the host clock, under which a command buffer's span from
+     // its scheduling to its GPU start may lie (`Metrics::scheduled_to_gpu_start_behind_nanos`).
+     let mut spans = Spans::new();
+@@ -679,6 +704,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() {
+             state.waiting = Waiting::Not;
+             drop(state);
++            let reached = (newly_lost.is_none() && fire.is_empty()).then(|| done.completed());
+             if let Some(loss) = newly_lost {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
+@@ -689,7 +715,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             // it ends, so held work waits for its end.
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter("work.completed".to_owned());
+-            core.work.completed();
++            core.work.completed(reached);
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter("pool.retired".to_owned());
+             core.pool.retired();
+@@ -727,8 +753,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                     // Retirees come in submission order: the first of a held group's command
+                     // buffers with both timestamps starts the GPU's time behind it, from the
+                     // latest end before it where the start is the later.
+-                    if retiree.held && retiree.value != gapped {
+-                        gapped = retiree.value;
++                    if let Some(group) = retiree.held.filter(|&group| group != gapped) {
++                        gapped = group;
+                         if let Some(last) = last_end {
+                             core.counters.held_start_gap(core.ticks.span(last, start));
+                         }
+@@ -740,10 +766,21 @@ pub(crate) fn run(core: Arc<Core>) {
+                 let times = stamps
+                     .zip(calibration.as_mut())
+                     .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
++                let early = retiree.value < retiree.last;
++                if !early {
++                    for (queue, run) in deferred.drain(..) {
++                        queue.ran(run);
++                    }
++                } else if let (Item::Command { cb, .. }, Some((start, end))) =
++                    (&retiree.item, times)
++                {
++                    deferred.push((cb.queue.clone(), end.saturating_sub(start)));
++                }
+                 let completion = Completion {
+                     gpu_times: times,
+                     round: &round,
+                     spans: &spans,
++                    expects: !early,
+                 };
+                 // Its GPU span joins those the later ones' spans lie under: a command buffer's as
+                 // placed, an upload's or a copy-in's by the calibration as it stands.
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2abb56b..4724f50 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -196,9 +196,10 @@ pub(crate) struct Work {
+     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
+     /// sleeps ([`WorkState::span_sleepers`]).
+     spans: Condvar,
+-    /// A queue holds a group, or a command buffer for room: the completion thread wakes the
+-    /// thread as submissions complete.
+-    keeping: AtomicBool,
++    /// The progress value whose completion can leave room for what a queue holds, a group or a
++    /// command buffer held for room: the first of that queue's submissions not seen complete, the
++    /// lowest over the queues that hold. 0 while the thread passes; `u64::MAX` while none holds.
++    wake_at: AtomicU64,
+     /// Bytes of textures and blocks released while an upload held them, since the last
+     /// submission that left no upload unsent: they count against [`UPLOAD_BYTES`]. A texture's
+     /// release adds without the work lock, which its drop may run under.
+@@ -500,6 +501,8 @@ struct Batch {
+     /// Command buffers whose last segment is in it, and those that ended behind them, in the
+     /// queue's order.
+     finished: Vec<Finished>,
++    /// For each of `finished`, the part whose progress value it retires at when sent apart.
++    parts_of: Vec<usize>,
+     /// The command buffers whose last segment is in it.
+     count: usize,
+     /// It holds segments of its queue's head, whose last is not yet staged.
+@@ -651,7 +654,7 @@ impl Work {
+             }),
+             changed: Condvar::new(),
+             spans: Condvar::new(),
+-            keeping: AtomicBool::new(false),
++            wake_at: AtomicU64::new(u64::MAX),
+             released: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             counting: AtomicBool::new(false),
+@@ -751,10 +754,11 @@ impl Work {
+         self.wake();
+     }
+ 
+-    /// Submissions completed: where a queue holds a group or a command buffer for room, it may
+-    /// go.
+-    pub(crate) fn completed(&self) {
+-        if self.keeping.load(Ordering::SeqCst) {
++    /// Submissions completed through `reached`, or, with none, a round that fired events or found
++    /// the device lost: wakes the submit thread only when completion can leave room.
++    pub(crate) fn completed(&self, reached: Option<u64>) {
++        let at = self.wake_at.load(Ordering::SeqCst);
++        if at != u64::MAX && reached.is_none_or(|reached| reached >= at) {
+             self.poke();
+         }
+     }
+@@ -1934,6 +1938,7 @@ impl WorkState {
+             first: place,
+             segments: Vec::new(),
+             finished: Vec::new(),
++            parts_of: Vec::new(),
+             count: 0,
+             partial: false,
+             run: 0,
+@@ -2041,6 +2046,7 @@ impl WorkState {
+             }
+         }
+         group.finished.push((cb, pending, None));
++        group.parts_of.push(group.starts.len());
+         group.partial = false;
+         group.count += 1;
+         // A command buffer held for room behind it joins it or, not taken, sends it first: with
+@@ -2115,8 +2121,13 @@ impl WorkState {
+             buffer.over_entries().backs(None, &mut batch.backs);
+         }
+         batch.take(taken);
+-        self.progress += 1;
++        let parts = match batch.apart {
++            true => batch.starts.len() as u64 + 1,
++            false => 1,
++        };
++        self.progress += parts;
+         let value = self.progress;
++        let first = value + 1 - parts;
+         fifo.in_flight.push_back((value, batch.run));
+         if batch.partial {
+             if let Some(Entry {
+@@ -2128,13 +2139,14 @@ impl WorkState {
+                 pending.gpu.fences.submitted(value);
+             }
+         }
+-        for (_, pending, error) in &mut batch.finished {
+-            pending.value = value;
++        for ((_, pending, error), &part) in (batch.finished.iter_mut()).zip(&batch.parts_of) {
++            pending.value = (first + part as u64).min(value);
+             if error.is_none() {
+-                pending.gpu.fences.submitted(value);
++                pending.gpu.fences.submitted(pending.value);
+             }
+         }
+-        (self.carried).extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, value)));
++        (self.carried)
++            .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
+         let uploads = self.take_uploads(core, released, value, through);
+         Some((value, uploads, batch))
+     }
+@@ -2252,6 +2264,7 @@ impl Fifo {
+                 // waits only on submitted work.
+                 self.send_through = self.send_through.max(group.first);
+                 group.finished.push((cb, pending, error));
++                group.parts_of.push(group.starts.len());
+             }
+             None => {
+                 // Behind its queue's work, and, where it waits on a fence, behind the last
+@@ -2409,7 +2422,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     let work = &core.work;
+     // Marked before the completed value is read: a completion the read misses sees the mark and
+     // wakes the thread.
+-    work.keeping.store(true, Ordering::SeqCst);
++    work.wake_at.store(0, Ordering::SeqCst);
+     state.settle(core.done.completed());
+     let mut joined: Vec<Joined> = Vec::new();
+     let mut ended: Vec<Ended> = Vec::new();
+@@ -2472,9 +2485,12 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             .front()
+             .is_some_and(|entry| entry.held.is_some())
+     };
+-    if (state.fifos.iter()).all(|fifo| fifo.group.is_none() && !holds(fifo)) {
+-        work.keeping.store(false, Ordering::SeqCst);
+-    }
++    let wake_at = (state.fifos.iter())
++        .filter(|fifo| fifo.group.is_some() || holds(fifo))
++        .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
++        .min()
++        .unwrap_or(u64::MAX);
++    work.wake_at.store(wake_at, Ordering::SeqCst);
+     if !joined.is_empty() || !ended.is_empty() {
+         drop(state);
+         scheduled(&mut joined);
+@@ -2505,6 +2521,7 @@ impl Batch {
+             first: 0,
+             segments: Vec::new(),
+             finished: Vec::new(),
++            parts_of: Vec::new(),
+             count: 0,
+             partial: false,
+             run: 0,
+@@ -2713,27 +2730,27 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+     );
+     // One part, or, where the group goes member by member, one for each command buffer that leads
+     // in it, the uploads with the first.
+-    let mut parts: Vec<Vec<Staged>> = Vec::with_capacity(1);
+-    let bounds: Vec<usize> = match apart {
+-        true => (starts.iter())
+-            .map(|start| start + ahead)
+-            .filter(|&at| at > 0)
+-            .collect(),
+-        false => Vec::new(),
++    let leads = match apart {
++        true => starts.len(),
++        false => 0,
+     };
+-    for &at in bounds.iter().rev() {
+-        parts.push(segments.split_off(at));
++    let mut parts: Vec<(u64, Vec<Staged>)> = Vec::with_capacity(1);
++    for (lead, &start) in starts[..leads].iter().enumerate().rev() {
++        let at = value - (leads - 1 - lead) as u64;
++        parts.push((at, segments.split_off(start + ahead)));
+     }
+-    parts.push(segments);
++    parts.push((value - leads as u64, segments));
+     parts.reverse();
+-    for part in &mut parts {
++    for (_, part) in &mut parts {
+         part.retain(|staged| staged.command.is_some() || !staged.signals.is_empty());
+     }
+-    parts.retain(|part| !part.is_empty());
++    parts.retain(|(_, part)| !part.is_empty());
+     // The release goes after every segment and takes its last signals, so it adds no submit info
+     // (`infos`).
+     if let Some(mut tail) = tail {
+-        let last = parts.last_mut().and_then(Vec::pop).unwrap_or_default();
++        let last = (parts.last_mut())
++            .and_then(|(_, part)| part.pop())
++            .unwrap_or_default();
+         let release = Staged {
+             waits: Vec::new(),
+             command: Some(vk::CommandBufferSubmitInfo::default().command_buffer(tail.command)),
+@@ -2746,22 +2763,25 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             ..last
+         };
+         match parts.last_mut() {
+-            Some(part) => part.extend([last, release]),
+-            None => parts.push(vec![last, release]),
++            Some((_, part)) => part.extend([last, release]),
++            None => parts.push((value, vec![last, release])),
+         }
+         tail.held.extend(planes.into_iter().map(Held::Texture));
+         uploads.push(tail);
+     }
+-    let progress = vk::SemaphoreSubmitInfo::default()
+-        .semaphore(core.done.progress)
+-        .value(value)
+-        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+-    match parts.last_mut().and_then(|part| part.last_mut()) {
+-        Some(last) => last.signals.push(progress),
+-        None => parts.push(vec![Staged {
+-            signals: vec![progress],
+-            ..Staged::default()
+-        }]),
++    // Each part signals its value, the last `value`, which also covers the parts left empty.
++    match parts.last_mut() {
++        Some((last, _)) => *last = value,
++        None => parts.push((value, vec![Staged::default()])),
++    }
++    for (at, part) in &mut parts {
++        let progress = vk::SemaphoreSubmitInfo::default()
++            .semaphore(core.done.progress)
++            .value(*at)
++            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
++        if let Some(last) = part.last_mut() {
++            last.signals.push(progress);
++        }
+     }
+     if ok.is_ok() {
+         let asked = times::host_time();
+@@ -2774,7 +2794,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         // wait (`crate::import::Sparse`).
+         #[cfg(unix)]
+         if let Some((timeline, value)) = (core.imports.sparse.as_ref()).and_then(|s| s.owed()) {
+-            if let Some(first) = parts.first_mut().and_then(|part| part.first_mut()) {
++            if let Some(first) = parts.first_mut().and_then(|(_, part)| part.first_mut()) {
+                 first.waits.push(
+                     vk::SemaphoreSubmitInfo::default()
+                         .semaphore(timeline)
+@@ -2787,7 +2807,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         // buffers and each copy-in ahead of the one that takes it: counted before the calls, as
+         // each call is.
+         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
+-        for part in &parts {
++        for (_, part) in &parts {
+             let merged = infos(part);
+             if core.counters.phase1 {
+                 for info in &merged {
