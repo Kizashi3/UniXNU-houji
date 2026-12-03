@@ -241,14 +241,6 @@ jobs:
           #    - Only run background shader primer if NativeAdrenoMetal.primelist exists or gpu-prime=1 is explicitly set.
           replace_once(
               "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
-              '    // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.\n'
-              '    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
-              '    // IOSurfaces this GPU reads or writes must be plain 8-bit rows (no XR10/deep/compressed), as in the render server.\n'
-              '    CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
-              '    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
-          )
-          replace_once(
-              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
               '        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
               '        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
               '        CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
@@ -277,19 +269,19 @@ jobs:
               '        if (requestedPath("NativeAdrenoMetal.primelist", primePath, sizeof primePath) || bootArgSet("gpu-prime=1"))\n'
               '            pthread_create(&primer, &attributes, [](void *) -> void * {',
           )
-          # 5. Honestly withhold MTLGPUFamilyApple3+ and ExtendedXR10Formats across ALL processes on metal2vulkan@87a869f7:
-          #    metal2vulkan@87a869f7 (commit 81ced9a1) refuses XR10 formats (BGR10_XR/554, RGB10A8_2P_XR10/550, BGRA10_XR/552).
-          #    On iOS 16.7.16, advertising Apple3 to SpringBoard causes it to allocate 'w30r' (BGR10XR, 300x668 App Library backdrop)
-          #    which backboardd refuses 32+ times causing an App Library black frame, plus 16 MB 'b3a8' & 12.5 MB 'RGhA' surfaces;
-          #    exempting Poster extensions from supportsExtendedXR10Formats=0 also causes AegirPoster to crash-loop every 10 s.
+          # 5. Withhold MTLGPUFamilyApple3+ ONLY from backboardd, QuartzCore.framework, and RenderBox.framework
+          #    (restoring p1g's working SpringBoard CoreImage/MaterialKit App Library blur — p1h's global Apple3 withhold
+          #    broke App Library background into permanent black IMG_0521), while keeping supportsExtendedXR10Formats=0 globally
+          #    to prevent AegirPoster crash loop, and letting Patch #8 decode any BGR10_XR/BGRA10_XR IOSurface to RGBA16Float.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];',
               ' if(raw<sizeof families) {\n'
               '  const NSUInteger fam=(NSUInteger)(MTLGPUFamilyApple1+families[raw]-1);\n'
               '  if(fam>=1003 && fam<2000) {\n'
-              '   static const bool allowA3=[]{const char *v=getenv("METAL2VULKAN_APPLE3");return v && strcmp(v,"0")!=0;}();\n'
-              '   if(!allowA3) return NO;\n'
+              '   Dl_info caller;\n'
+              '   const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
+              '   if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) return NO;\n'
               '  }\n'
               '  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)fam];\n'
               ' }',
@@ -304,9 +296,10 @@ jobs:
               ' return gFamilyAnswer(self,_cmd,family);\n'
               '}',
               'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
-              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3+ (XR10 refused in m2v@87a869f7)\n'
-              '  static const bool allowA3=[]{const char *v=getenv("METAL2VULKAN_APPLE3");return v && strcmp(v,"0")!=0;}();\n'
-              '  if(!allowA3) return NO;\n'
+              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3+ withheld from compositor/QC/RB only\n'
+              '  Dl_info caller;\n'
+              '  const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
+              '  if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) return NO;\n'
               ' }\n'
               ' return gFamilyAnswer(self,_cmd,family);\n'
               '}',
@@ -524,14 +517,31 @@ jobs:
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {\n'
+              ' gSurfaceRefusals++;',
+              'static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {\n'
+              ' gSurfaceRefusals++;\n'
+              ' static std::atomic<unsigned> nbSref{0};\n'
+              ' const unsigned sn=nbSref.fetch_add(1,std::memory_order_relaxed);\n'
+              ' if(sn<16){fprintf(stderr,"[NBM-SREF %u] st=%u sf=0x%x pl=%zu/%lu pf=%lu %lux%lu off=%llu row=%llu\\n",sn+1,step,surface?IOSurfaceGetPixelFormat(surface):0,surface?IOSurfaceGetPlaneCount(surface):0,(unsigned long)plane,d?(unsigned long)d.pixelFormat:0,d?(unsigned long)d.width:0,d?(unsigned long)d.height:0,(unsigned long long)offset,(unsigned long long)row);fflush(stderr);}',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' const size_t bytes=(allocation+page-1)&~(page-1);\n'
               ' NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}',
-              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1) {\n'
+              ' const uint32_t surfFourcc=IOSurfaceGetPixelFormat(surface);\n'
+              ' if(surfFourcc==0x62336138u || surfFourcc==0x77333072u) {\n'
+              '  static std::atomic<unsigned> nbB3Log{0};\n'
+              '  const unsigned bn=nbB3Log.fetch_add(1,std::memory_order_relaxed);\n'
+              '  if(bn<12){fprintf(stderr,"[NBM-B3 %u] %s sf=0x%x pl=%zu/%lu pf=%lu %lux%lu u=0x%lx row=%zu\\n",bn+1,getprogname(),surfFourcc,planes,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,row);fflush(stderr);}\n'
+              ' }\n'
+              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1 && !(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite))) {\n'
               '  NmbTextureDescriptor xd;\n'
               '  if(textureDescriptor(d,&xd)) {\n'
               '   xd.format=115 /* MTLPixelFormatRGBA16Float */;\n'
               '   xd.options=(xd.options&~MTLResourceStorageModeMask)|MTLResourceStorageModeShared;\n'
               '   xd.usage=(xd.usage&~MTLTextureUsagePixelFormatView)|MTLTextureUsageShaderRead;\n'
+              '   xd.framebuffer_only=0;xd.is_drawable=0;\n'
               '   if(NmbTexture *xh=nmb_texture_new(gDevice,&xd)) {\n'
               '    NBTexture *xt=[NBTexture new];xt.handle=xh;nmb_texture_describe(xh,&xd);xt.descriptor=xd;\n'
               '    xt.surface=(IOSurfaceRef)CFRetain(surface);xt.surfacePlane=plane;\n'
@@ -540,7 +550,7 @@ jobs:
               '    xt.lastSurfaceSeed=IOSurfaceGetSeed(surface);xt.hasSurfaceSeed=YES;\n'
               '    static std::atomic<unsigned> nbXrLog{0};\n'
               '    const unsigned ln=nbXrLog.fetch_add(1,std::memory_order_relaxed);\n'
-              '    if(ln<8){fprintf(stderr,"[NBM-XR10 %u] fmt=%lu %lux%lu row=%zu -> RGBA16F ok=%d\\n",ln+1,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,row,(int)ok);fflush(stderr);}\n'
+              '    if(ln<8){fprintf(stderr,"[NBM-XR10 %u] %s fmt=%lu %lux%lu row=%zu -> RGBA16F ok=%d\\n",ln+1,getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,row,(int)ok);fflush(stderr);}\n'
               '    gSurfaceTextures++;[xt countUse];return (id<MTLTexture>)xt;\n'
               '   }\n'
               '  }\n'
