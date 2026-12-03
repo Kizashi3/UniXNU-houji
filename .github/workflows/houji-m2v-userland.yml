@@ -241,6 +241,14 @@ jobs:
           #    - Only run background shader primer if NativeAdrenoMetal.primelist exists or gpu-prime=1 is explicitly set.
           replace_once(
               "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '    // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.\n'
+              '    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
+              '    // IOSurfaces this GPU reads or writes must be plain 8-bit rows (no XR10/deep/compressed), as in the render server.\n'
+              '    CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
+              '    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
               '        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
               '        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);',
               '        CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);\n'
@@ -269,23 +277,19 @@ jobs:
               '        if (requestedPath("NativeAdrenoMetal.primelist", primePath, sizeof primePath) || bootArgSet("gpu-prime=1"))\n'
               '            pthread_create(&primer, &attributes, [](void *) -> void * {',
           )
-          # 5. Withhold MTLGPUFamilyApple3+ (XR10 / RGB10A8_2P_XR10 format 550) from QuartzCore, RenderBox, and backboardd:
-          #    metal2vulkan@87a869f7 (commit 81ced9a1) refuses blended XR10 pipelines (c0=550 bl=1) and XR10 textures (Gap::TextureFormat);
-          #    on iOS 16.7.16, advertising Apple3 via supportsFamily:/supportsFeatureSet: causes backboardd QuartzCore to build
-          #    downsample_4_frag_lph with c0=550 c1=550 bl=1 and abort with OS_REASON_COREANIMATION.
+          # 5. Honestly withhold MTLGPUFamilyApple3+ and ExtendedXR10Formats across ALL processes on metal2vulkan@87a869f7:
+          #    metal2vulkan@87a869f7 (commit 81ced9a1) refuses XR10 formats (BGR10_XR/554, RGB10A8_2P_XR10/550, BGRA10_XR/552).
+          #    On iOS 16.7.16, advertising Apple3 to SpringBoard causes it to allocate 'w30r' (BGR10XR, 300x668 App Library backdrop)
+          #    which backboardd refuses 32+ times causing an App Library black frame, plus 16 MB 'b3a8' & 12.5 MB 'RGhA' surfaces;
+          #    exempting Poster extensions from supportsExtendedXR10Formats=0 also causes AegirPoster to crash-loop every 10 s.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];',
               ' if(raw<sizeof families) {\n'
               '  const NSUInteger fam=(NSUInteger)(MTLGPUFamilyApple1+families[raw]-1);\n'
               '  if(fam>=1003 && fam<2000) {\n'
-              '   Dl_info caller;\n'
-              '   const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
-              '   if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) {\n'
-              '    static unsigned nbFsLog=0;\n'
-              '    if(nbFsLog<12){++nbFsLog;const char *bn=strrchr(fn,\'/\');fprintf(stderr,"[NBM-FS %u] set=%lu fam=%lu -> NO (%s)\\n",nbFsLog,(unsigned long)raw,(unsigned long)fam,bn?bn+1:fn);fflush(stderr);}\n'
-              '    return NO;\n'
-              '   }\n'
+              '   static const bool allowA3=[]{const char *v=getenv("METAL2VULKAN_APPLE3");return v && strcmp(v,"0")!=0;}();\n'
+              '   if(!allowA3) return NO;\n'
               '  }\n'
               '  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)fam];\n'
               ' }',
@@ -300,17 +304,17 @@ jobs:
               ' return gFamilyAnswer(self,_cmd,family);\n'
               '}',
               'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
-              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up (XR10/550 refused in m2v@87a869f7)\n'
-              '  Dl_info caller;\n'
-              '  const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
-              '  if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) {\n'
-              '   static unsigned nbFamLog=0;\n'
-              '   if(nbFamLog<12){++nbFamLog;const char *bn=strrchr(fn,\'/\');fprintf(stderr,"[NBM-FAM %u] fam=%lu -> NO (%s)\\n",nbFamLog,(unsigned long)family,bn?bn+1:fn);fflush(stderr);}\n'
-              '   return NO;\n'
-              '  }\n'
+              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3+ (XR10 refused in m2v@87a869f7)\n'
+              '  static const bool allowA3=[]{const char *v=getenv("METAL2VULKAN_APPLE3");return v && strcmp(v,"0")!=0;}();\n'
+              '  if(!allowA3) return NO;\n'
               ' }\n'
               ' return gFamilyAnswer(self,_cmd,family);\n'
               '}',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;',
+              'if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;',
           )
           # 6. Bounded SHORT stderr diagnostic (< 180 B/line so kernel stderr pipe never drops it) for the first 32 real Metal frontend refusals.
           replace_once(
@@ -350,15 +354,13 @@ jobs:
               '  NSString *why=[NSString stringWithFormat:@"c0=%lu bl=%d | %@ | frag %@",\n'
               '      (unsigned long)c0d.pixelFormat,(int)c0d.blendingEnabled,lastError(),d.fragmentFunction.name];',
           )
-          # 7. houji SweetFramebuffer CPU-scanout GPU-completion sync + SM8650 IO-coherent surface-flush skip:
-          #    - houji uses SweetFramebuffer CPU memcpy scanout on IOMobileFramebufferSwapEnd (not NativeGOP serveScanout).
-          #      backboardd submits the swap when its Metal command buffer becomes scheduled (addScheduledHandler: / waitUntilScheduled).
-          #      Upstream didSchedule delivers scheduling before GPU completion, and waitUntilScheduled skips !isRenderServer(),
-          #      so AppleCLCD::present() reads IOSurface 2/3 mid-render-pass (causing mid-frame visual splitting and 4.2x copy_us
-          #      GPU-write vs CPU-read snoop contention). Deferring didSchedule to finish() for render-server IOSurface writes
-          #      guarantees exact Vulkan-fence completion before swap with zero scheduler-thread blocking (kill-switch: m2v-wait-sched-surface=0).
-          #    - On SM8650 (HOUJI-COH: io=1 owned=1 walk=1), all imported IOSurfaces are hardware WB+ISH IO-coherent and Apple's
-          #      userspace sys_dcache_flush is a DSB; disabling kSurfaceFlush removes per-commit/completion IOSurfaceGetBaseAddress+sort overhead.
+          # 7. houji SweetFramebuffer CPU-scanout direct Vulkan-fence waitUntilScheduled + SM8650 IO-coherent surface-flush skip:
+          #    - Boot 9 (p1g) proved backboardd uses waitUntilScheduled with sh=0 (zero scheduledHandlers), recovering copy_us
+          #      4.18 ms -> 1.008 ms and eliminating 100% of mid-frame splitting. Waiting directly on nmb_command_buffer_wait(_handle,0)
+          #      in waitUntilScheduled for ALL callers (matching verified houji-ref-sched sync contract, without completion-thread hop,
+          #      disown, or trimHeldImports latency) eliminates both tearing and extra per-frame latency while keeping commit async.
+          #    - If any caller registers scheduledHandlers on an IOSurface write, didSchedule still defers them to finish().
+          #    - On SM8650 (HOUJI-COH: io=1 owned=1 walk=1), disable redundant kSurfaceFlush overhead.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '#else\nstatic constexpr bool kSurfaceFlush=true;\n#endif',
@@ -366,38 +368,18 @@ jobs:
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              '  if(r.index==self.commitIndex)r.scheduledUs=took;\n }\n NSArray *handlers=nil;',
-              '  if(r.index==self.commitIndex)r.scheduledUs=took;\n }\n'
-              ' if(isRenderServer() && self.nativePresentation && waitSchedSurfaceEnabled()) {\n'
-              '  static std::atomic<unsigned> nbSyncDefer{0};\n'
-              '  const unsigned n=nbSyncDefer.fetch_add(1,std::memory_order_relaxed);\n'
-              '  if(n<4){fprintf(stderr,"[NBM-SYNC-D %u] cb=%u\\n",n+1,(unsigned)self.commitIndex);fflush(stderr);}\n'
-              '  return;\n'
-              ' }\n'
-              ' NSArray *handlers=nil;',
+              '  std::lock_guard<std::mutex> lock(_callbackLock);\n'
+              '  if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}',
+              '  std::lock_guard<std::mutex> lock(_callbackLock);\n'
+              '  if(!_schedulingDelivered) {\n'
+              '   if(self.nativePresentation && waitSchedSurfaceEnabled() && _scheduledHandlers.count>0) return;\n'
+              '   _schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];\n'
+              '  }',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              ' if(leaveScheduling){\n  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);\n  dispatch_group_leave(self->_schedulingHandlers);\n }',
-              ' if(leaveScheduling){\n'
-              '  if(isRenderServer() && self.nativePresentation) {\n'
-              '   static std::atomic<unsigned> nbSyncFin{0};\n'
-              '   const unsigned n=nbSyncFin.fetch_add(1,std::memory_order_relaxed);\n'
-              '   if(n<4){fprintf(stderr,"[NBM-SYNC-F %u] cb=%u sh=%lu\\n",n+1,(unsigned)self.commitIndex,(unsigned long)scheduledHandlers.count);fflush(stderr);}\n'
-              '  }\n'
-              '  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);\n'
-              '  dispatch_group_leave(self->_schedulingHandlers);\n'
-              ' }',
-          )
-          replace_once(
-              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              ' const uint32_t cpuStart=threadCpuUs();\n dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);',
-              ' if(isRenderServer() && self.nativePresentation) {\n'
-              '  static std::atomic<unsigned> nbSyncWs{0};\n'
-              '  const unsigned n=nbSyncWs.fetch_add(1,std::memory_order_relaxed);\n'
-              '  if(n<4){fprintf(stderr,"[NBM-SYNC-WS %u] cb=%u\\n",n+1,(unsigned)self.commitIndex);fflush(stderr);}\n'
-              ' }\n'
-              ' const uint32_t cpuStart=threadCpuUs();\n dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);',
+              ' if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {',
+              ' if(!self.failedLocally && waitSchedSurfaceEnabled()) {',
           )
           PY
 
