@@ -361,9 +361,15 @@ jobs:
               '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)\n'
               '- (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;',
               '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)\n'
-              '@property(nonatomic) uint32_t xrSurfaceFmt;   // XR10 IOSurface format (552..555) decoded into RGBA16Float (0: none)\n'
+              '@property(nonatomic) uint32_t xrSurfaceFmt;   // XR10 format (550..555) backed by native RGBA16Float (0: none)\n'
+              '@property(nonatomic) BOOL xrGpuWritten;       // YES once GPU rendered into this RGBA16F backing\n'
               '- (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;\n'
               '- (BOOL)refreshXrSurface;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}',
+              '- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:(_xrSurfaceFmt?_xrSurfaceFmt:_descriptor.format));}',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
@@ -511,7 +517,7 @@ jobs:
               '   }',
               '   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {\n'
               '    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;\n'
-              '    if(__builtin_expect(nt.xrSurfaceFmt!=0,0)) {[nt refreshXrSurface];}\n'
+              '    if(__builtin_expect(nt.xrSurfaceFmt!=0,0)) {if(!nt.xrGpuWritten)[nt refreshXrSurface];}\n'
               '    else {sendSeed=true;newSeed=seed;}\n'
               '   }',
           )
@@ -535,22 +541,54 @@ jobs:
               '  const unsigned bn=nbB3Log.fetch_add(1,std::memory_order_relaxed);\n'
               '  if(bn<12){fprintf(stderr,"[NBM-B3 %u] %s sf=0x%x pl=%zu/%lu pf=%lu %lux%lu u=0x%lx row=%zu\\n",bn+1,getprogname(),surfFourcc,planes,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,row);fflush(stderr);}\n'
               ' }\n'
-              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1 && (isRenderServer() || !(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite)))) {\n'
+              ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1) {\n'
+              '  struct XrSurfEntry {uint32_t sid,plane,fmt,w,h; CFTypeRef tex;};\n'
+              '  static std::mutex gXrCacheLock;\n'
+              '  static std::vector<XrSurfEntry> gXrCache;\n'
+              '  const uint32_t sid=IOSurfaceGetID(surface);\n'
+              '  const uint32_t seed=IOSurfaceGetSeed(surface);\n'
+              '  const BOOL writable=(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite))!=0;\n'
+              '  NBTexture *hit=nil;\n'
+              '  if(sid) {\n'
+              '   std::lock_guard<std::mutex> lk(gXrCacheLock);\n'
+              '   for(size_t i=0;i<gXrCache.size();++i) {\n'
+              '    auto e=gXrCache[i];\n'
+              '    if(e.sid==sid && e.plane==(uint32_t)plane && e.w==(uint32_t)d.width && e.h==(uint32_t)d.height && e.fmt==(uint32_t)d.pixelFormat) {\n'
+              '     hit=(__bridge NBTexture *)e.tex;\n'
+              '     if(i+1<gXrCache.size()){gXrCache.erase(gXrCache.begin()+i);gXrCache.push_back(e);}\n'
+              '     break;\n'
+              '    }\n'
+              '   }\n'
+              '  }\n'
+              '  if(hit) {\n'
+              '   if(!hit.xrGpuWritten && (!hit.hasSurfaceSeed || hit.lastSurfaceSeed!=seed)) {[hit refreshXrSurface];}\n'
+              '   hit.lastSurfaceSeed=seed;hit.hasSurfaceSeed=YES;\n'
+              '   static std::atomic<unsigned> nbXrHit{0};\n'
+              '   const unsigned hn=nbXrHit.fetch_add(1,std::memory_order_relaxed);\n'
+              '   if(hn<12){fprintf(stderr,"[NBM-XR10-HIT %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx gpuW=%d\\n",hn+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(int)hit.xrGpuWritten);fflush(stderr);}\n'
+              '   return (id<MTLTexture>)hit;\n'
+              '  }\n'
               '  NmbTextureDescriptor xd;\n'
               '  if(textureDescriptor(d,&xd)) {\n'
               '   xd.format=115 /* MTLPixelFormatRGBA16Float */;\n'
               '   xd.options=(xd.options&~MTLResourceStorageModeMask)|MTLResourceStorageModeShared;\n'
-              '   xd.usage=(xd.usage&~MTLTextureUsagePixelFormatView)|MTLTextureUsageShaderRead;\n'
+              '   xd.usage=(xd.usage&~MTLTextureUsagePixelFormatView)|MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;\n'
               '   xd.framebuffer_only=0;xd.is_drawable=0;\n'
               '   if(NmbTexture *xh=nmb_texture_new(gDevice,&xd)) {\n'
               '    NBTexture *xt=[NBTexture new];xt.handle=xh;nmb_texture_describe(xh,&xd);xt.descriptor=xd;\n'
               '    xt.surface=(IOSurfaceRef)CFRetain(surface);xt.surfacePlane=plane;\n'
               '    xt.offset=(NSUInteger)(start-(uintptr_t)base);xt.rowBytes=row;xt.xrSurfaceFmt=(uint32_t)d.pixelFormat;\n'
-              '    const BOOL ok=[xt refreshXrSurface];\n'
-              '    xt.lastSurfaceSeed=IOSurfaceGetSeed(surface);xt.hasSurfaceSeed=YES;\n'
+              '    BOOL ok=YES;\n'
+              '    if(!writable || seed>0) ok=[xt refreshXrSurface];\n'
+              '    xt.lastSurfaceSeed=seed;xt.hasSurfaceSeed=YES;\n'
+              '    if(sid) {\n'
+              '     std::lock_guard<std::mutex> lk(gXrCacheLock);\n'
+              '     if(gXrCache.size()>=12){CFRelease(gXrCache.front().tex);gXrCache.erase(gXrCache.begin());}\n'
+              '     gXrCache.push_back({sid,(uint32_t)plane,(uint32_t)d.pixelFormat,(uint32_t)d.width,(uint32_t)d.height,(__bridge_retained CFTypeRef)xt});\n'
+              '    }\n'
               '    static std::atomic<unsigned> nbXrLog{0};\n'
               '    const unsigned ln=nbXrLog.fetch_add(1,std::memory_order_relaxed);\n'
-              '    if(ln<8){fprintf(stderr,"[NBM-XR10 %u] %s fmt=%lu %lux%lu row=%zu -> RGBA16F ok=%d\\n",ln+1,getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,row,(int)ok);fflush(stderr);}\n'
+              '    if(ln<12){fprintf(stderr,"[NBM-XR10 %u] %s sid=%u fmt=%lu %lux%lu u=0x%lx seed=%u -> RGBA16F ok=%d\\n",ln+1,getprogname(),sid,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,seed,(int)ok);fflush(stderr);}\n'
               '    gSurfaceTextures++;[xt countUse];return (id<MTLTexture>)xt;\n'
               '   }\n'
               '  }\n'
@@ -558,36 +596,49 @@ jobs:
               ' const size_t bytes=(allocation+page-1)&~(page-1);\n'
               ' NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}',
           )
-          # 8b. XR10 (550..555) fallback -> RGBA16Float (115) for render pipelines & non-IOSurface textures when
-          #     MTLGPUFamilyApple3=YES causes iOS 16 QuartzCore to pre-warm c0=550 bl=1 blur pipelines at startup.
+          # 8b. Unconditional XR10 (550..555) -> RGBA16Float (115) mapping in renderDescriptor(), newTextureWithDescriptor:,
+          #     and xrGpuWritten marking in renderCommandEncoderWithDescriptor: so blended AND non-blended XR10 pipelines
+          #     100% match our RGBA16Float-backed XR10 IOSurface/scratch textures (eliminating AttachmentFormats mismatch!).
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              ' NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);',
-              ' NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);\n'
-              ' if(!handle) {\n'
-              '  bool remapped=false;\n'
-              '  for(unsigned ci=0;ci<8;++ci){if(isXr10SurfaceFmt(p->colors[ci].format)){p->colors[ci].format=115;remapped=true;}}\n'
-              '  if(remapped) {\n'
-              '   handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);\n'
-              '   static std::atomic<unsigned> nbRpXr{0};\n'
-              '   const unsigned rn=nbRpXr.fetch_add(1,std::memory_order_relaxed);\n'
-              '   if(rn<8){fprintf(stderr,"[NBM-RP-XR10 %u] %s f=%s -> RGBA16F ok=%d\\n",rn+1,getprogname(),d.fragmentFunction.name.UTF8String?:"-",handle!=nullptr);fflush(stderr);}\n'
-              '  }\n'
-              ' }\n'
-              ' gTimePipeline.add(pipelineBegan);',
+              ' for(unsigned i=0;i<8;i++) {\n'
+              '  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];\n'
+              '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,\n'
+              '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};\n'
+              ' }',
+              ' for(unsigned i=0;i<8;i++) {\n'
+              '  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];\n'
+              '  uint64_t pf=(uint64_t)a.pixelFormat;\n'
+              '  if(isXr10SurfaceFmt(pf)) pf=115 /* MTLPixelFormatRGBA16Float */;\n'
+              '  p->colors[i]={pf,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,\n'
+              '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};\n'
+              ' }',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);',
-              ' NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);\n'
-              ' if(!handle && isXr10SurfaceFmt(descriptor.format)) {\n'
-              '  const uint64_t origFmt=descriptor.format;descriptor.format=115;\n'
-              '  handle=nmb_texture_new(gDevice,&descriptor);\n'
-              '  static std::atomic<unsigned> nbTxXr{0};\n'
-              '  const unsigned tn=nbTxXr.fetch_add(1,std::memory_order_relaxed);\n'
-              '  if(tn<8){fprintf(stderr,"[NBM-TX-XR10 %u] %s fmt=%llu %llux%llu -> RGBA16F ok=%d\\n",tn+1,getprogname(),(unsigned long long)origFmt,(unsigned long long)descriptor.width,(unsigned long long)descriptor.height,handle!=nullptr);fflush(stderr);}\n'
-              ' }\n'
-              ' noteFormat((uint32_t)descriptor.format,handle!=nullptr);',
+              ' uint32_t origXrFmt=0;\n'
+              ' if(isXr10SurfaceFmt(descriptor.format)){origXrFmt=(uint32_t)descriptor.format;descriptor.format=115;}\n'
+              ' NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;\n'
+              ' return (id<MTLTexture>)texture;',
+              ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;\n'
+              ' if(origXrFmt)texture.xrSurfaceFmt=origXrFmt;\n'
+              ' return (id<MTLTexture>)texture;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' NmbRenderPassDescriptor pass={};\n'
+              ' std::vector<SingleSampleCopy> resolveCopies;',
+              ' NmbRenderPassDescriptor pass={};\n'
+              ' std::vector<SingleSampleCopy> resolveCopies;\n'
+              ' for(unsigned xi=0;xi<8;++xi) {\n'
+              '  id xtex=d.colorAttachments[xi].texture;\n'
+              '  if(xtex && [xtex isKindOfClass:[NBTexture class]] && ((NBTexture *)xtex).xrSurfaceFmt) ((NBTexture *)xtex).xrGpuWritten=YES;\n'
+              ' }',
           )
           PY
 
