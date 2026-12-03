@@ -365,13 +365,23 @@ jobs:
               '#else\nstatic constexpr bool kSurfaceFlush=false;\n#endif',
           )
           replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '        if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);\n'
+              '        else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");',
+              '        if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);\n'
+              '        else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");\n'
+              '        if (bootArgSet("m2v-wait-sched-sync=1")) setenv("METAL2VULKAN_WAIT_SCHED_SYNC", "1", 1);\n'
+              '        else unsetenv("METAL2VULKAN_WAIT_SCHED_SYNC");',
+          )
+          replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '- (void)waitUntilScheduled {\n'
               ' if(!self.committed)return;\n'
               ' encodeDrain();',
               '- (void)waitUntilScheduled {\n'
               ' if(!self.committed)return;\n'
-              ' if(waitSchedSurfaceEnabled()) {\n'
+              ' static const bool forceSync=(getenv("METAL2VULKAN_WAIT_SCHED_SYNC")!=nullptr);\n'
+              ' if(forceSync && waitSchedSurfaceEnabled()) {\n'
               '  [self waitUntilCompleted];\n'
               '  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);\n'
               '  return;\n'
