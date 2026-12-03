@@ -269,7 +269,50 @@ jobs:
               '        if (requestedPath("NativeAdrenoMetal.primelist", primePath, sizeof primePath) || bootArgSet("gpu-prime=1"))\n'
               '            pthread_create(&primer, &attributes, [](void *) -> void * {',
           )
-          # 5. Bounded SHORT stderr diagnostic (< 180 B/line so kernel stderr pipe never drops it) for the first 32 real Metal frontend refusals.
+          # 5. Withhold MTLGPUFamilyApple3+ (XR10 / RGB10A8_2P_XR10 format 550) from QuartzCore, RenderBox, and backboardd:
+          #    metal2vulkan@87a869f7 (commit 81ced9a1) refuses blended XR10 pipelines (c0=550 bl=1) and XR10 textures (Gap::TextureFormat);
+          #    on iOS 16.7.16, advertising Apple3 via supportsFamily:/supportsFeatureSet: causes backboardd QuartzCore to build
+          #    downsample_4_frag_lph with c0=550 c1=550 bl=1 and abort with OS_REASON_COREANIMATION.
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(raw<sizeof families)return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1+families[raw]-1)];',
+              ' if(raw<sizeof families) {\n'
+              '  const NSUInteger fam=(NSUInteger)(MTLGPUFamilyApple1+families[raw]-1);\n'
+              '  if(fam>=1003 && fam<2000) {\n'
+              '   Dl_info caller;\n'
+              '   const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
+              '   if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) {\n'
+              '    static unsigned nbFsLog=0;\n'
+              '    if(nbFsLog<12){++nbFsLog;const char *bn=strrchr(fn,\'/\');fprintf(stderr,"[NBM-FS %u] set=%lu fam=%lu -> NO (%s)\\n",nbFsLog,(unsigned long)raw,(unsigned long)fam,bn?bn+1:fn);fflush(stderr);}\n'
+              '    return NO;\n'
+              '   }\n'
+              '  }\n'
+              '  return [(id<MTLDevice>)self supportsFamily:(MTLGPUFamily)fam];\n'
+              ' }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
+              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up\n'
+              '  Dl_info caller;\n'
+              '  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;\n'
+              ' }\n'
+              ' return gFamilyAnswer(self,_cmd,family);\n'
+              '}',
+              'static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {\n'
+              ' if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up (XR10/550 refused in m2v@87a869f7)\n'
+              '  Dl_info caller;\n'
+              '  const char *fn=(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname)?caller.dli_fname:"";\n'
+              '  if(!strcmp(getprogname(),"backboardd") || strstr(fn,"/RenderBox.framework/") || strstr(fn,"/QuartzCore.framework/")) {\n'
+              '   static unsigned nbFamLog=0;\n'
+              '   if(nbFamLog<12){++nbFamLog;const char *bn=strrchr(fn,\'/\');fprintf(stderr,"[NBM-FAM %u] fam=%lu -> NO (%s)\\n",nbFamLog,(unsigned long)family,bn?bn+1:fn);fflush(stderr);}\n'
+              '   return NO;\n'
+              '  }\n'
+              ' }\n'
+              ' return gFamilyAnswer(self,_cmd,family);\n'
+              '}',
+          )
+          # 6. Bounded SHORT stderr diagnostic (< 180 B/line so kernel stderr pipe never drops it) for the first 32 real Metal frontend refusals.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' if(!harmlessProblem(what)) {\n  char line[sizeof gFirstProblem];',
