@@ -154,10 +154,10 @@ index 0000000..f4e239b
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..dd3b5df
+index 0000000..b92afee
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1660 @@
+@@ -0,0 +1,1802 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -346,6 +346,17 @@ index 0000000..dd3b5df
 +	uint32_t flushMask;
 +	uint32_t curBuf;
 +	uint32_t teSleepEvent;
++	uint32_t initFc;
++	uint32_t initRdFrame;
++	uint32_t flipFc;
++	uint32_t flipRdFrame;
++	bool fcLive;
++	bool rdFrameLive;
++	bool fpaLive;
++	bool hasPendingFlip;
++	uint32_t dpuRegLogs;
++	uint32_t winColl;
++	uint32_t collLogs;
 +	uint64_t lastVblankAbs;
 +	uint64_t lastFlipAbs;
 +	uint64_t t0;
@@ -409,9 +420,23 @@ index 0000000..dd3b5df
 +	gHoujiDb.flushMask = mask;
 +	gHoujiDb.bootStride = (p0St & 0xffffu) ? (p0St & 0xffffu) : 4800u;
 +	gHoujiDb.lastStride = gHoujiDb.bootStride;
++	/* Enable read-only INTF_FRAME_COUNT / INTF_LINE_COUNT telemetry if not already enabled. */
++	const uint32_t en0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x360a8u);
++	if ((en0 & 1u) == 0u) {
++		*reinterpret_cast<volatile uint32_t *>(mdss + 0x360a8u) = en0 | 1u;
++		__asm__ volatile("dsb st" ::: "memory");
++	}
++	const uint32_t fl0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
++	const uint32_t st0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
++	const uint32_t fc0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x360acu);
++	const uint32_t rd0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x36298u);
++	const uint32_t wr0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u);
++	const uint32_t fpa0 = *reinterpret_cast<volatile uint32_t *>(mdss + 0x160fcu);
++	gHoujiDb.initFc = fc0;
++	gHoujiDb.initRdFrame = (rd0 >> 16) & 0xffffu;
 +	IOLog("HOUJI-DB: p0=%x p1=%x m=%x\n", gHoujiDb.pipe0Off, gHoujiDb.pipe1Off, mask);
-+	IOLog("HOUJI-DB-DETAIL: p0d=%x p1d=%x p0st=%x p1st=%x\n",
-+	      gHoujiDb.pipe0Delta, gHoujiDb.pipe1Delta, p0St, p1St);
++	IOLog("HOUJI-DB-DETAIL: p0d=%x p1d=%x p0st=%x p1st=%x fl=%x st=%x en=%x fc=%u rd=%x wr=%u fpa=%x\n",
++	      gHoujiDb.pipe0Delta, gHoujiDb.pipe1Delta, p0St, p1St, fl0, st0, en0, fc0, rd0, wr0 & 0xffffu, fpa0);
 +
 +	/* Disable UEFI INTF_TEAR_AUTOREFRESH_CONFIG so on-demand CTL_START never collides. */
 +	*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b4u) = 0;
@@ -431,27 +456,77 @@ index 0000000..dd3b5df
 +}
 +
 +static uint64_t
-+houjiDblBufWaitTear(volatile uint8_t *mdss, uint64_t t1)
++houjiDblBufWaitTear(volatile uint8_t *mdss, uint32_t mask, bool isDirect, uint64_t t1)
 +{
-+	uint64_t budgetTicks = 0, sameVblankTicks = 0, napTicks = 0;
-+	nanoseconds_to_absolutetime(12000000ULL, &budgetTicks);
-+	nanoseconds_to_absolutetime(1500000ULL, &sameVblankTicks);
++	uint64_t budgetTicks = 0, teGuardTicks = 0, fallbackGuardTicks = 0, napTicks = 0;
++	nanoseconds_to_absolutetime(14000000ULL, &budgetTicks);
++	nanoseconds_to_absolutetime(9500000ULL, &teGuardTicks);
++	nanoseconds_to_absolutetime(2500000ULL, &fallbackGuardTicks);
 +	nanoseconds_to_absolutetime(200000ULL, &napTicks);
 +	const uint64_t deadline = t1 + budgetTicks;
++	volatile uint32_t *ctlFlush = reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
++	volatile uint32_t *ctlStart = reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
++	volatile uint32_t *ctlFpa   = reinterpret_cast<volatile uint32_t *>(mdss + 0x160fcu);
++	volatile uint32_t *intfFc   = reinterpret_cast<volatile uint32_t *>(mdss + 0x360acu);
++	volatile uint32_t *tearInt  = reinterpret_cast<volatile uint32_t *>(mdss + 0x36298u);
 +	volatile uint32_t *tearLine = reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u);
-+	uint32_t line = (*tearLine) & 0xffffu;
-+	/* Same-VBlank guard (essential for Stage 3B zero-copy where copy_us == 0):
-+	 * if we flipped < 1.5 ms ago and tearLine is still >= 2670, wait for the previous
-+	 * frame's active scanout to start (line < 2670) so we never double-flip in one VBlank
-+	 * or unpin fShownSurface before the DPU finishes scanning it out. */
-+	if (gHoujiDb.lastFlipAbs != 0 && line >= 2670u) {
-+		const uint64_t sameLimit = gHoujiDb.lastFlipAbs + sameVblankTicks;
-+		while (line >= 2670u && mach_absolute_time() < sameLimit) {
++
++	const auto sleepShort = [&](uint64_t limit) {
++		const uint64_t now = mach_absolute_time();
++		if (now + napTicks < limit) {
++			assert_wait_deadline((event_t)&gHoujiDb.teSleepEvent, THREAD_UNINT, now + napTicks);
++			thread_block(THREAD_CONTINUE_NULL);
++		} else {
 +			IODelay(20);
-+			line = (*tearLine) & 0xffffu;
++		}
++	};
++
++	if (gHoujiDb.hasPendingFlip) {
++		/* Step 1: Wait until previous CTL_FLUSH and CTL_START clear (hardware latched previous flip). */
++		while ((((*ctlFlush) & mask) != 0u) || (((*ctlStart) & 1u) != 0u)) {
++			if (mach_absolute_time() >= deadline) break;
++			sleepShort(deadline);
++		}
++		/* Step 2: While waiting for TE edge in command mode, wr_ptr stays >= 2670!
++		 * Ensure previous frame actually ran & completed before unpinning fShownSurface. */
++		uint32_t line = (*tearLine) & 0xffffu;
++		if (line >= 2670u) {
++			const uint64_t guard = isDirect ? teGuardTicks : fallbackGuardTicks;
++			const uint64_t cap = (gHoujiDb.lastFlipAbs + guard < deadline)
++			                     ? (gHoujiDb.lastFlipAbs + guard) : deadline;
++			while (line >= 2670u) {
++				const uint64_t now = mach_absolute_time();
++				if (now >= cap) break;
++				const uint32_t fc = *intfFc;
++				const uint32_t rdF = ((*tearInt) >> 16) & 0xffffu;
++				if (fc != gHoujiDb.initFc) gHoujiDb.fcLive = true;
++				if (rdF != gHoujiDb.initRdFrame) gHoujiDb.rdFrameLive = true;
++				if (gHoujiDb.fcLive) {
++					if (fc != gHoujiDb.flipFc) break;
++				} else if (gHoujiDb.rdFrameLive) {
++					if (rdF != gHoujiDb.flipRdFrame) {
++						/* TE just fired; give wr_ptr up to 160 us to drop below 2670 so Step 3 catches active scanout. */
++						for (unsigned s = 0; s < 8 && line >= 2670u; ++s) {
++							IODelay(20);
++							line = (*tearLine) & 0xffffu;
++						}
++						break;
++					}
++				} else if (now >= gHoujiDb.lastFlipAbs + fallbackGuardTicks) {
++					break;
++				}
++				sleepShort(cap);
++				line = (*tearLine) & 0xffffu;
++			}
 +		}
 +	}
++
++	/* Step 3: Wait for active MDP scanout (wr_ptr < 2670) to finish. */
++	uint32_t line = (*tearLine) & 0xffffu;
 +	const bool waited = (line < 2670u);
++	if (waited && (((*ctlFpa) & mask) != 0u)) {
++		gHoujiDb.fpaLive = true;
++	}
 +	while (line < 2670u) {
 +		const uint64_t now = mach_absolute_time();
 +		if (now >= deadline) {
@@ -465,6 +540,23 @@ index 0000000..dd3b5df
 +		}
 +		line = (*tearLine) & 0xffffu;
 +	}
++
++	/* Step 4 (Direct Scanout): ensure SSPP fetch pipes & CTL are completely idle before unpinning previous surface. */
++	if (isDirect) {
++		if (gHoujiDb.fpaLive) {
++			uint64_t drainTicks = 0;
++			nanoseconds_to_absolutetime(2000000ULL, &drainTicks);
++			const uint64_t drainEnd = mach_absolute_time() + drainTicks;
++			while (((((*ctlFpa) & mask) != 0u) || (((*ctlFlush) & mask) != 0u) || (((*ctlStart) & 1u) != 0u)) &&
++			       mach_absolute_time() < drainEnd) {
++				IODelay(20);
++			}
++		}
++		if (waited) {
++			IODelay(80);
++		}
++	}
++
 +	const uint64_t done = mach_absolute_time();
 +	if (waited && line >= 2670u) {
 +		__atomic_store_n(&gHoujiDb.lastVblankAbs, done, __ATOMIC_RELEASE);
@@ -491,7 +583,31 @@ index 0000000..dd3b5df
 +		gHoujiDb.winDirect++;
 +	}
 +
-+	(void)houjiDblBufWaitTear(mdss, t1);
++	const bool logReg = isDirect && (gHoujiDb.dpuRegLogs < 16u);
++	uint32_t preFl = 0, preSt = 0, preWr = 0, preFc = 0, preRd = 0, preFpa = 0;
++	if (logReg) {
++		preFl  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
++		preSt  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
++		preWr  = (*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u)) & 0xffffu;
++		preFc  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x360acu);
++		preRd  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x36298u);
++		preFpa = *reinterpret_cast<volatile uint32_t *>(mdss + 0x160fcu);
++	}
++
++	(void)houjiDblBufWaitTear(mdss, mask, isDirect, t1);
++
++	uint32_t midFl = 0, midSt = 0, midWr = 0, midFc = 0, midRd = 0, midFpa = 0;
++	if (logReg) {
++		midFl  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
++		midSt  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
++		midWr  = (*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u)) & 0xffffu;
++		midFc  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x360acu);
++		midRd  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x36298u);
++		midFpa = *reinterpret_cast<volatile uint32_t *>(mdss + 0x160fcu);
++	}
++
++	gHoujiDb.flipFc = *reinterpret_cast<volatile uint32_t *>(mdss + 0x360acu);
++	gHoujiDb.flipRdFrame = ((*reinterpret_cast<volatile uint32_t *>(mdss + 0x36298u)) >> 16) & 0xffffu;
 +
 +	*reinterpret_cast<volatile uint32_t *>(mdss + gHoujiDb.pipe0Off + 0x14u) = addrBase + gHoujiDb.pipe0Delta;
 +	if (stride != gHoujiDb.lastStride) {
@@ -512,6 +628,18 @@ index 0000000..dd3b5df
 +
 +	const uint64_t t2 = mach_absolute_time();
 +	gHoujiDb.lastFlipAbs = t2;
++	gHoujiDb.hasPendingFlip = true;
++	if (logReg) {
++		const uint32_t postFl = *reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
++		const uint32_t postSt = *reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
++		const uint32_t postWr = (*reinterpret_cast<volatile uint32_t *>(mdss + 0x362b0u)) & 0xffffu;
++		uint64_t wNs = 0;
++		absolutetime_to_nanoseconds(t2 - t1, &wNs);
++		gHoujiDb.dpuRegLogs++;
++		IOLog("HOUJI-DPU-REG: #%u pre(fl=%x st=%x wr=%u fc=%u rd=%x fpa=%x) mid(fl=%x st=%x wr=%u fc=%u rd=%x fpa=%x) post(fl=%x st=%x wr=%u) w=%uus\n",
++		      gHoujiDb.dpuRegLogs, preFl, preSt, preWr, preFc, preRd, preFpa,
++		      midFl, midSt, midWr, midFc, midRd, midFpa, postFl, postSt, postWr, (unsigned)(wNs / 1000ULL));
++	}
 +	gHoujiDb.waitTicks += (t2 - t1);
 +	gHoujiDb.frames++;
 +	gHoujiDb.winFrames++;
@@ -524,6 +652,7 @@ index 0000000..dd3b5df
 +		const uint32_t dir = gHoujiDb.winDirect;
 +		const uint32_t irqs = gHoujiDb.winIrqWakes;
 +		const uint32_t tmos = gHoujiDb.winTmoWakes;
++		const uint32_t coll = __atomic_exchange_n(&gHoujiDb.winColl, 0u, __ATOMIC_RELAXED);
 +		gHoujiDb.copyTicks = 0;
 +		gHoujiDb.waitTicks = 0;
 +		gHoujiDb.fenceTicks = 0;
@@ -532,10 +661,10 @@ index 0000000..dd3b5df
 +		gHoujiDb.winDirect = 0;
 +		gHoujiDb.winIrqWakes = 0;
 +		gHoujiDb.winTmoWakes = 0;
-+		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u fence_us=%u direct=%u irq=%u tmo=%u\n",
++		IOLog("HOUJI-FPS: n=%u copy_us=%u wait_us=%u dt_ms=%u fence_us=%u direct=%u irq=%u tmo=%u coll=%u\n",
 +		      gHoujiDb.frames, (unsigned)(copyNs / 120000ULL),
 +		      (unsigned)(waitNs / 120000ULL), (unsigned)(winNs / 1000000ULL),
-+		      (unsigned)(fenceNs / 120000ULL), dir, irqs, tmos);
++		      (unsigned)(fenceNs / 120000ULL), dir, irqs, tmos, coll);
 +		houji_phasegov_tick();
 +	}
 +}
@@ -976,13 +1105,13 @@ index 0000000..dd3b5df
 +void
 +AppleCLCD::releaseShownDirect()
 +{
-+	if (fShownSurface) {
++	SweetSurface *old = __atomic_exchange_n(&fShownSurface, static_cast<SweetSurface *>(nullptr), __ATOMIC_ACQ_REL);
++	if (old) {
 +		if (fShownPinned) {
-+			sweet_surface_adjust_use(fShownSurface, false);
++			sweet_surface_adjust_use(old, false);
 +			fShownPinned = false;
 +		}
-+		fShownSurface->release();
-+		fShownSurface = nullptr;
++		old->release();
 +	}
 +	fShownSlot = -1;
 +}
@@ -1085,7 +1214,7 @@ index 0000000..dd3b5df
 +	const uint64_t t0 = mach_absolute_time();
 +	uint64_t maxTicks = 0, stepTicks = 0;
 +	nanoseconds_to_absolutetime(150000000ULL, &maxTicks);
-+	nanoseconds_to_absolutetime(2000000ULL, &stepTicks);
++	nanoseconds_to_absolutetime(4000000ULL, &stepTicks);
 +	const uint64_t hardDeadline = t0 + maxTicks;
 +	for (;;) {
 +		__atomic_store_n(&fFenceSignaled, 0u, __ATOMIC_SEQ_CST);
@@ -1142,7 +1271,13 @@ index 0000000..dd3b5df
 +	}
 +
 +	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA. */
-+	if (fDpuScanout && mask == 1u && frame.surfaces[0] && frame.surfaces[0] != fScanout) {
++	bool layer0Only = ((mask & 1u) != 0u) && frame.surfaces[0] && frame.surfaces[0] != fScanout;
++	for (unsigned L = 1; layer0Only && L < SWEET_FB_LAYERS; ++L) {
++		if ((mask & (1u << L)) && frame.surfaces[L]) {
++			layer0Only = false;
++		}
++	}
++	if (fDpuScanout && layer0Only) {
 +		SweetSurface *s = frame.surfaces[0];
 +		const uint8_t *a = rec + 0x64;
 +		const uint8_t *b = rec + 0xc4;
@@ -1158,11 +1293,11 @@ index 0000000..dd3b5df
 +			if (slot >= 0) {
 +				const uint32_t iova = fDirectSlots[slot].iova;
 +				houjiDblBufFlipAndAccount(iova, s->bytesPerRow, true, 0ULL, fenceTicks, irqWakes, tmoWakes);
-+				/* Previous frame finished scanning out before tearLine>=2670; safe to unpin & release it now. */
++				/* Previous frame finished scanning out before CTL_START; safe to unpin & release it now. */
 +				releaseShownDirect();
 +				/* Transfer ownership + useCount pin of new frame's surface to fShownSurface while DPU scans it. */
 +				fShownSlot = slot;
-+				fShownSurface = frame.surfaces[0];
++				__atomic_store_n(&fShownSurface, frame.surfaces[0], __ATOMIC_RELEASE);
 +				fShownPinned = frame.usePinned[0];
 +				frame.surfaces[0] = nullptr;
 +				frame.usePinned[0] = false;
@@ -1331,6 +1466,13 @@ index 0000000..dd3b5df
 +  }
 + }
 + if (fAsyncPresent) {
++  if (fDpuScanout && frame.surfaces[0] && frame.surfaces[0] == __atomic_load_n(&fShownSurface, __ATOMIC_ACQUIRE)) {
++   __atomic_fetch_add(&gHoujiDb.winColl, 1u, __ATOMIC_RELAXED);
++   if (gHoujiDb.collLogs < 8u) {
++    gHoujiDb.collLogs++;
++    IOLog("HOUJI-DPU-COLL: #%u swap=%u sid=%u\n", gHoujiDb.collLogs, frame.id, frame.surfaces[0]->id);
++   }
++  }
 +  /* Pin IOSurfaceIsInUse so QuartzCore switches to its other backbuffer while this frame is in flight. */
 +  for (unsigned layer = 0; layer < SWEET_FB_LAYERS; ++layer) {
 +   SweetSurface *s = frame.surfaces[layer];

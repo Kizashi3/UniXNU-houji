@@ -373,6 +373,33 @@ jobs:
               '        if (bootArgSet("m2v-wait-sched-sync=1")) setenv("METAL2VULKAN_WAIT_SCHED_SYNC", "1", 1);\n'
               '        else unsetenv("METAL2VULKAN_WAIT_SCHED_SYNC");',
           )
+          # 7b. Enable QuartzCore CA_FORCE_TRIPLE_BUFFERED_LATENCY for backboardd when Stage 3B direct scanout
+          #     (houji-dpu-scanout=1) or ca-triple-buffer=1 is active, so backboardd allocates 3 swapchain IOSurfaces
+          #     (1 DPU direct scanout + 1 GPU render + 1 CPU encode = zero stalls, zero buffer starvation).
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '#if TARGET_OS_OSX\n#include <objc/runtime.h>',
+              '#if !TARGET_OS_OSX\n'
+              '__attribute__((constructor)) static void houjiIosTripleBufferFromBootArgs() {\n'
+              '    if (strcmp(getprogname(), "backboardd")) return;\n'
+              '    if (publish::bootArgSet("ca-triple-buffer=0")) return;\n'
+              '    if (!publish::bootArgSet("houji-dpu-scanout=1") && !publish::bootArgSet("ca-triple-buffer=1")) return;\n'
+              '    auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));\n'
+              '    auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));\n'
+              '    unsigned index = ~0u;\n'
+              '    for (unsigned i = 0; optionName && i < 1024; ++i) {\n'
+              '        const char *name = optionName(i);\n'
+              '        if (!name) break;\n'
+              '        if (!strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY")) { index = i; break; }\n'
+              '    }\n'
+              '    const bool set = setOption && index != ~0u;\n'
+              '    if (set) setOption(index, true);\n'
+              '    fprintf(stderr, "[NBM-TB] CA_FORCE_TRIPLE_BUFFERED_LATENCY %s (opt=%u)\\n", set ? "SET" : "NOT_FOUND", index);\n'
+              '    fflush(stderr);\n'
+              '}\n'
+              '#endif\n'
+              '#if TARGET_OS_OSX\n#include <objc/runtime.h>',
+          )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '- (void)waitUntilScheduled {\n'
