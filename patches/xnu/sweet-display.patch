@@ -154,10 +154,10 @@ index 0000000..f4e239b
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..2e7f857
+index 0000000..dd3b5df
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1659 @@
+@@ -0,0 +1,1660 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -220,8 +220,9 @@ index 0000000..2e7f857
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
-+#include <kern/sched.h>
 +#include "HoujiFrameQueue.h"
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
++static constexpr integer_t kHoujiPresentPri = 92; /* BASEPRI_PREEMPT */
 +#include <sys/proc.h>
 +
 +enum {
@@ -794,11 +795,11 @@ index 0000000..2e7f857
 +	IOLog("HOUJI FB: native panel canvas 1200x2670, no scaling, full-panel touch\n");
 +	if (fAsyncPresent) {
 +		thread_t thr = THREAD_NULL;
-+		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, BASEPRI_PREEMPT, &thr);
++		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, kHoujiPresentPri, &thr);
 +		if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
 +			thread_deallocate(thr);
 +			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d)\n",
-+			      BASEPRI_PREEMPT, fTePll, fDpuScanout);
++			      (int)kHoujiPresentPri, fTePll, fDpuScanout);
 +		} else {
 +			fAsyncPresent = 0;
 +			IOLog("HOUJI-P3: async thread start failed (%d); falling back to sync present\n", kr);
