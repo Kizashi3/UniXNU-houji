@@ -521,16 +521,14 @@ static void dpuProbeAndEnable (uintptr_t s)
     }
   }
   IOLog ("HOUJI-DPU-SMMU: grp=%u val=%u bnk=%u 1c00=(i=%u b=%u smr=%x s2cr=%x cbar=%x cba2r=%x sctlr=%x fsr=%x) "
-         "1c02=(i=%u b=%u) req=%u coh=%u state=%x
-",
+         "1c02=(i=%u b=%u) req=%u coh=%u state=%x\n",
          groups, valid, banks,
          found & 0xffffU, bank, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],
          native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[8], native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[22],
          native_ufs_dpu_smmu[13] & 0xffffU, native_ufs_dpu_smmu[13] >> 16,
          scanout, dpuCoh, native_ufs_dpu_state);
   if (scanout) {
-    IOLog ("HOUJI-DPU-SMMU-EN: state=%x ttbr0=%x tcr=%x fsr0=%x fsr1=%x far=%x:%x fsynr0=%x us=%u
-",
+    IOLog ("HOUJI-DPU-SMMU-EN: state=%x ttbr0=%x tcr=%x fsr0=%x fsr1=%x far=%x:%x fsynr0=%x us=%u\n",
            native_ufs_dpu_state, native_ufs_dpu_check[0], native_ufs_dpu_check[1],
            native_ufs_dpu_check[2], native_ufs_dpu_check[3], native_ufs_dpu_check[5],
            native_ufs_dpu_check[4], native_ufs_dpu_check[6], native_ufs_dpu_check[7]);
