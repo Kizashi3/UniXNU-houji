@@ -367,7 +367,7 @@ static bool dpuTlbFlush (uintptr_t cb)
   return false;
 }
 
-static void dpuEnable (uintptr_t cb, uint32_t bank, uint32_t oldSctlr, bool coherent)
+static void dpuEnable (uintptr_t cb, uint32_t bank, uint32_t oldSctlr, bool coherent, bool walkCoh)
 {
   const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
@@ -403,11 +403,13 @@ static void dpuEnable (uintptr_t cb, uint32_t bank, uint32_t oldSctlr, bool cohe
   const uint32_t old[5] = {
     read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)
   };
+  // TCR: T0SZ=32, 4 KiB granule, EPD1=1; when walkCoh=1 (apps_smmu IDR0.CTTW=1), enable WB-RWA ISH walks (0x3500).
+  const uint32_t tcrVal = 32U | (walkCoh ? 0x3500U : 0U) | (1U << 23);
   gDpuLiveCb = cb;
   write32 (cb, 0x20, static_cast<uint32_t> (pa));
   write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));
   write32 (cb, 0x10, 5U | (7U << 15));          // TCR2: 48-bit PA, SEP=7
-  write32 (cb, 0x30, 32U | (1U << 23));         // TCR: T0SZ=32, non-cacheable walks, 4 KiB granule, EPD1=1
+  write32 (cb, 0x30, tcrVal);
   write32 (cb, 0x38, mair0);
   __asm__ volatile ("dsb sy" ::: "memory");
 
@@ -436,7 +438,7 @@ static void dpuEnable (uintptr_t cb, uint32_t bank, uint32_t oldSctlr, bool cohe
     native_ufs_dpu_state = why;
   };
 
-  if (c[0] != static_cast<uint32_t> (pa) || c[1] != (32U | (1U << 23))) {
+  if (c[0] != static_cast<uint32_t> (pa) || c[1] != tcrVal) {
     undo (0xdead0003U);
     return;
   }
@@ -506,27 +508,28 @@ static void dpuProbeAndEnable (uintptr_t s)
   }
   native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
 
-  uint32_t scanout = 0, dpuCoh = 1;
+  uint32_t scanout = 0, dpuCoh = 1, walkCoh = 1;
   PE_parse_boot_argn ("houji-dpu-scanout", &scanout, sizeof (scanout));
   PE_parse_boot_argn ("houji-dpu-coh", &dpuCoh, sizeof (dpuCoh));
+  PE_parse_boot_argn ("houji-dpu-walk-coh", &walkCoh, sizeof (walkCoh));
   const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;
   if (scanout) {
     if (found != 0xffffffffU && bank < banks &&
         ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 &&
         !(native_ufs_dpu_smmu[9] & 1) &&
         ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
-      dpuEnable (s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9], dpuCoh != 0);
+      dpuEnable (s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9], dpuCoh != 0, walkCoh != 0);
     } else {
       native_ufs_dpu_state = 0xdead0001U;
     }
   }
   IOLog ("HOUJI-DPU-SMMU: grp=%u val=%u bnk=%u 1c00=(i=%u b=%u smr=%x s2cr=%x cbar=%x cba2r=%x sctlr=%x fsr=%x) "
-         "1c02=(i=%u b=%u) req=%u coh=%u state=%x\n",
+         "1c02=(i=%u b=%u) req=%u coh=%u wcoh=%u state=%x\n",
          groups, valid, banks,
          found & 0xffffU, bank, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[6],
          native_ufs_dpu_smmu[7], native_ufs_dpu_smmu[8], native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[22],
          native_ufs_dpu_smmu[13] & 0xffffU, native_ufs_dpu_smmu[13] >> 16,
-         scanout, dpuCoh, native_ufs_dpu_state);
+         scanout, dpuCoh, walkCoh, native_ufs_dpu_state);
   if (scanout) {
     IOLog ("HOUJI-DPU-SMMU-EN: state=%x ttbr0=%x tcr=%x fsr0=%x fsr1=%x far=%x:%x fsynr0=%x us=%u\n",
            native_ufs_dpu_state, native_ufs_dpu_check[0], native_ufs_dpu_check[1],

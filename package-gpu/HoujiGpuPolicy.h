@@ -7,12 +7,12 @@
 #include <stdint.h>
 
 enum {
-	HOUJI_GPU_OPP_COUNT = 11,
+	HOUJI_GPU_OPP_COUNT = 12,
 	HOUJI_GPU_BOOT_LEVEL = 5,
 	HOUJI_GPU_DEFAULT_CAP = HOUJI_GPU_OPP_COUNT,
 };
 
-/* Matches sheng_gpu_opps[1..11] in vendor/gpu/generated/ShengGmuVotesSource.h exactly. */
+/* Matches sheng_gpu_opps[1..12] in vendor/gpu/generated/ShengGmuVotesSource.h exactly (up to 903 MHz TURBO). */
 static const uint32_t houjiGpuOppKhz[HOUJI_GPU_OPP_COUNT] = {
 	231000u,
 	310000u,
@@ -25,6 +25,7 @@ static const uint32_t houjiGpuOppKhz[HOUJI_GPU_OPP_COUNT] = {
 	720000u,
 	770000u,
 	834000u,
+	903000u,
 };
 
 static inline uint32_t
