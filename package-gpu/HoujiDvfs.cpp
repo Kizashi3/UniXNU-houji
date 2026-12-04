@@ -501,8 +501,8 @@ worker(void *, wait_result_t)
 	if (!houjiGpuOppFreqKhz(level)) {
 		level = HOUJI_GPU_BOOT_LEVEL;
 	}
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..834 MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS\n",
-	    HOUJI_GPU_OPP_COUNT, level, houjiGpuOppFreqKhz(level) / 1000u, userCap, houjiGpuOppFreqKhz(userCap) / 1000u);
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS\n",
+	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u, userCap, houjiGpuOppFreqKhz(userCap) / 1000u);
 
 	HoujiGpuGovernorPolicy policy = {};
 	uint64_t lastUs = nowUs();

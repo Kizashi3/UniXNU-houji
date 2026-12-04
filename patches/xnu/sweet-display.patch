@@ -154,10 +154,10 @@ index 0000000..f4e239b
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..a63c8b7
+index 0000000..acb6909
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1899 @@
+@@ -0,0 +1,1930 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -684,12 +684,18 @@ index 0000000..a63c8b7
 +}
 +
 +static void
-+houjiDblBufCommit(uint64_t fenceDeltaTicks = 0, uint32_t irqWakes = 0, uint32_t tmoWakes = 0)
++houjiDblBufCommit(uint64_t fenceDeltaTicks = 0, uint32_t irqWakes = 0, uint32_t tmoWakes = 0, bool wasDirect = false)
 +{
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	const uint64_t copyDelta = mach_absolute_time() - gHoujiDb.t0;
 +	gHoujiDb.curBuf ^= 1u;
 +	const uint32_t physBase = gHoujiDb.curBuf ? 0xFD400000u : 0xFC400000u;
++	if (wasDirect && gHoujiDb.mdss != nullptr && gHoujiDb.flushMask != 0) {
++		/* Transitioning Direct -> Copy: wait for active direct surface to finish DPU scanout BEFORE unpin! */
++		(void)houjiDblBufWaitTear(gHoujiDb.mdss, gHoujiDb.flushMask, true, mach_absolute_time());
++		houjiDblBufFlipAndAccount(physBase, gHoujiDb.bootStride, false, copyDelta, fenceDeltaTicks, irqWakes, tmoWakes, true);
++		return;
++	}
 +	houjiDblBufFlipAndAccount(physBase, gHoujiDb.bootStride, false, copyDelta, fenceDeltaTicks, irqWakes, tmoWakes);
 +}
 +
@@ -729,6 +735,8 @@ index 0000000..a63c8b7
 +	HoujiFrameQueue<HoujiDisplayFrame,3> fFrames;
 +	int           fGpuSync=0,fGpuCache=0;
 +	int           fAsyncPresent=1,fTePll=1,fDpuScanout=0,fDpuVsyncGate=1;
++	uint32_t      fHybridFenceUs=5000u;
++	volatile uint32_t fHybridCopyHold=0u;
 +	uint32_t      fCacheLine=64;
 +	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 +	SweetSurface *fScanout;
@@ -852,6 +860,7 @@ index 0000000..a63c8b7
 +	PE_parse_boot_argn("houji-te-pll",&fTePll,sizeof(fTePll));
 +	PE_parse_boot_argn("houji-dpu-scanout",&fDpuScanout,sizeof(fDpuScanout));
 +	PE_parse_boot_argn("houji-dpu-vsync-gate",&fDpuVsyncGate,sizeof(fDpuVsyncGate));
++	PE_parse_boot_argn("houji-hybrid-us",&fHybridFenceUs,sizeof(fHybridFenceUs));
 +	if (fDpuScanout) {
 +		fDirectPages = (uint64_t *)IOMallocData(8192 * sizeof(uint64_t));
 +		if (!fDirectPages) {
@@ -947,8 +956,8 @@ index 0000000..a63c8b7
 +		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, kHoujiPresentPri, &thr);
 +		if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
 +			thread_deallocate(thr);
-+			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d)\n",
-+			      (int)kHoujiPresentPri, fTePll, fDpuScanout, fDpuVsyncGate);
++			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d hyb=%u)\n",
++			      (int)kHoujiPresentPri, fTePll, fDpuScanout, fDpuVsyncGate, fHybridFenceUs);
 +		} else {
 +			fAsyncPresent = 0;
 +			IOLog("HOUJI-P3: async thread start failed (%d); falling back to sync present\n", kr);
@@ -980,7 +989,9 @@ index 0000000..a63c8b7
 +	IOLockLock(fb->fLock);
 +	uint64_t deferLimit = 0;
 +	nanoseconds_to_absolutetime(25000000ULL, &deferLimit);
-+	const bool busyDirect = fb->fDpuScanout && fb->fAsyncPresent && fb->fDpuVsyncGate && (fb->fFrames.count() > 0);
++	const bool directActive = (fb->fDpuScanout == 1) ||
++	                          (fb->fDpuScanout == 2 && __atomic_load_n(&fb->fHybridCopyHold, __ATOMIC_RELAXED) == 0u);
++	const bool busyDirect = directActive && fb->fAsyncPresent && fb->fDpuVsyncGate && (fb->fFrames.count() > 0);
 +	if (busyDirect && (!fb->fVsyncDeferred || (now - fb->fVsyncDeferredSince) < deferLimit)) {
 +		if (!fb->fVsyncDeferred) {
 +			fb->fVsyncDeferredSince = now;
@@ -1327,14 +1338,29 @@ index 0000000..a63c8b7
 +		}
 +	}
 +
-+	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA. */
++	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA.
++	 * Mode 1 = always direct; Mode 2 = Smart Hybrid (direct for normal pages, auto Stage 3A 4-buffer
++	 * async copy with 24-frame hysteresis whenever heavy Control Center blur exceeds fHybridFenceUs). */
++	bool wantDirect = (fDpuScanout == 1);
++	if (fDpuScanout == 2) {
++		uint64_t fenceNs = 0;
++		if (fenceTicks) absolutetime_to_nanoseconds(fenceTicks, &fenceNs);
++		uint32_t hold = __atomic_load_n(&fHybridCopyHold, __ATOMIC_RELAXED);
++		if (fenceNs >= (uint64_t)fHybridFenceUs * 1000ULL) {
++			hold = 24u;
++		} else if (hold > 0u) {
++			--hold;
++		}
++		__atomic_store_n(&fHybridCopyHold, hold, __ATOMIC_RELAXED);
++		wantDirect = (hold == 0u);
++	}
 +	bool layer0Only = ((mask & 1u) != 0u) && frame.surfaces[0] && frame.surfaces[0] != fScanout;
 +	for (unsigned L = 1; layer0Only && L < SWEET_FB_LAYERS; ++L) {
 +		if ((mask & (1u << L)) && frame.surfaces[L]) {
 +			layer0Only = false;
 +		}
 +	}
-+	if (fDpuScanout && layer0Only) {
++	if (wantDirect && layer0Only) {
 +		SweetSurface *s = frame.surfaces[0];
 +		const uint8_t *a = rec + 0x64;
 +		const uint8_t *b = rec + 0xc4;
@@ -1446,10 +1472,14 @@ index 0000000..a63c8b7
 +				uintptr_t dstRow = dstBase + (uint64_t)py0 * fRowBytes + (uint64_t)px0 * 4;
 +				uintptr_t srcRow = src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4;
 +				const size_t rowBytes = (size_t)outWidth * 4;
-+				for (uint32_t y = 0; y < outHeight; y++) {
-+					memcpy((void *)dstRow, (const void *)srcRow, rowBytes);
-+					dstRow += fRowBytes;
-+					srcRow += s->bytesPerRow;
++				if (fullFrame && s->bytesPerRow == fRowBytes && fRowBytes == rowBytes) {
++					memcpy((void *)dstRow, (const void *)srcRow, (size_t)outHeight * rowBytes);
++				} else {
++					for (uint32_t y = 0; y < outHeight; y++) {
++						memcpy((void *)dstRow, (const void *)srcRow, rowBytes);
++						dstRow += fRowBytes;
++						srcRow += s->bytesPerRow;
++					}
 +				}
 +				if (fullFrame) {
 +					didFullFrameCopy = true;
@@ -1486,7 +1516,8 @@ index 0000000..a63c8b7
 +	releaseFrameSurfaces(frame);
 +
 +	if (didFullFrameCopy) {
-+		houjiDblBufCommit(fenceTicks, irqWakes, tmoWakes);
++		const bool wasDirect = (__atomic_load_n(&fShownSurface, __ATOMIC_ACQUIRE) != nullptr);
++		houjiDblBufCommit(fenceTicks, irqWakes, tmoWakes, wasDirect);
 +		releaseShownDirect();
 +	}
 +
