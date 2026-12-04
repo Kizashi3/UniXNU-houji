@@ -3,7 +3,7 @@ name: houji merged root
 on:
   workflow_dispatch:
   push:
-    branches: [kernel-cs-bypass]
+    branches: [kernel-cs-bypass, codex/houji-m2v-120hz]
     paths:
       - ".github/workflows/merged-root.yml"
       - "scripts/merged-root-*.py"
@@ -37,6 +37,53 @@ jobs:
           python3 scripts/merged-root-fwcache.py unpack "$STAGE" "$SRC"
           rm -rf "$STAGE"
           python3 scripts/merged-root-prep.py "$SRC" "$RUNNER_TEMP/dmgs.txt"
+          python3 - "$SRC/ipsw/20H392/087-86715-047.dmg" "$RUNNER_TEMP/dmgs.txt" <<'PY'
+          import hashlib, io, re, struct, subprocess, sys, zipfile, zlib
+          from pathlib import Path
+          dst = Path(sys.argv[1])
+          dmgs_txt = Path(sys.argv[2])
+          EXP_SZ = 10485760
+          EXP_SHA = "391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608"
+          URL = (
+              "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/"
+              "1158E502-D76D-4226-AA06-ED5E30CD1111/"
+              "iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+          )
+          def curl_range(start: int, end: int) -> bytes:
+              return subprocess.check_output([
+                  "curl", "-fsSL", "--retry", "5", "--retry-all-errors",
+                  "-r", f"{start}-{end}", URL,
+              ])
+          hdrs = subprocess.check_output(["curl", "-fsSLI", "--retry", "5", "--retry-all-errors", URL], text=True)
+          total = [int(m.group(1)) for m in re.finditer(r"(?im)^content-length:\s*(\d+)", hdrs)][-1]
+          class CurlRangeFile(io.RawIOBase):
+              def __init__(self, sz): self.sz, self.pos = sz, 0
+              def readable(self): return True
+              def seekable(self): return True
+              def seek(self, off, wh=io.SEEK_SET):
+                  self.pos = off if wh == io.SEEK_SET else (self.pos + off if wh == io.SEEK_CUR else self.sz + off)
+                  return self.pos
+              def tell(self): return self.pos
+              def readinto(self, b):
+                  if self.pos >= self.sz: return 0
+                  n = min(len(b), self.sz - self.pos)
+                  ch = curl_range(self.pos, self.pos + n - 1)
+                  b[:len(ch)] = ch; self.pos += len(ch); return len(ch)
+          with zipfile.ZipFile(io.BufferedReader(CurlRangeFile(total), buffer_size=131072)) as zf:
+              info = zf.getinfo("087-86715-047.dmg")
+              lh = curl_range(info.header_offset, info.header_offset + 29)
+              assert lh[:4] == b"PK\x03\x04"
+              fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
+              data_off = info.header_offset + 30 + fn_len + ex_len
+              comp = curl_range(data_off, data_off + info.compress_size - 1)
+              raw = comp if info.compress_type == zipfile.ZIP_STORED else zlib.decompress(comp, -15)
+          got_sha = hashlib.sha256(raw).hexdigest()
+          assert len(raw) == EXP_SZ and got_sha == EXP_SHA, f"AppOS mismatch len={len(raw)} sha={got_sha}"
+          dst.write_bytes(raw)
+          with dmgs_txt.open("a") as f:
+              f.write(f"{dst}\n")
+          print(f"Verified AppOS dmg: {dst} ({len(raw)} B sha256={got_sha})")
+          PY
 
       - name: Merge into a writable root volume
         run: |
@@ -44,12 +91,22 @@ jobs:
           exec > >(tee /tmp/merge_step.log) 2>&1
           OS_DMG=$(sed -n 1p "$RUNNER_TEMP/dmgs.txt")
           SYS_DMG=$(sed -n 2p "$RUNNER_TEMP/dmgs.txt")
+          APP_DMG=$(sed -n 3p "$RUNNER_TEMP/dmgs.txt")
           hdiutil attach -readonly -nobrowse "$OS_DMG" | tee /tmp/att_os.txt
           OSMNT=$(awk 'NF>=3 {print $NF}' /tmp/att_os.txt | tail -1)
           hdiutil attach -readonly -nobrowse "$SYS_DMG" | tee /tmp/att_sys.txt
           SYSMNT=$(awk 'NF>=3 {print $NF}' /tmp/att_sys.txt | tail -1)
+          APPMNT=/tmp/app_os_mnt
+          rm -rf "$APPMNT"; mkdir -p "$APPMNT"
+          if ! hdiutil attach -readonly -nobrowse -owners on -mountpoint "$APPMNT" "$APP_DMG" > /tmp/att_app.txt; then
+            if ! hdiutil attach -readonly -nobrowse -owners on -imagekey diskimage-class=CRawDiskImage -mountpoint "$APPMNT" "$APP_DMG" > /tmp/att_app.txt; then
+              hdiutil attach -readonly -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$APPMNT" "$APP_DMG" > /tmp/att_app.txt
+            fi
+          fi
+          cat /tmp/att_app.txt
           echo "OS at $OSMNT"; ls "$OSMNT" | head
           echo "SystemOS at $SYSMNT"; ls "$SYSMNT" | head
+          echo "AppOS at $APPMNT"; ls -la "$APPMNT"
           rm -f /tmp/root.dmg
           hdiutil create -size 10g -volname houjiRoot -fs APFS -type SPARSE /tmp/root.sparseimage
           hdiutil attach -nobrowse -owners on /tmp/root.sparseimage | tee /tmp/att_root.txt
@@ -62,6 +119,30 @@ jobs:
           # Merge the whole SystemOS volume: services on this platform fail when
           # their frameworks or daemons are missing from the merged root.
           sudo rsync -aH --numeric-ids "$SYSMNT/" "$ROOTMNT/" || true
+          # Merge Cryptex1,AppOS directly into a real /System/Cryptexes/App directory on md0 (MNT_ROOTFS)
+          # so Safari helper daemons satisfy Apple unmodified AMFI on-system-volume launch constraints.
+          sudo ls -ld "$ROOTMNT/System/Cryptexes" "$ROOTMNT/System/Cryptexes/App" || true
+          if sudo test -L "$ROOTMNT/System/Cryptexes/App"; then
+            sudo rm -f "$ROOTMNT/System/Cryptexes/App"
+          fi
+          sudo mkdir -p "$ROOTMNT/System/Cryptexes/App"
+          if ! sudo ditto "$APPMNT/" "$ROOTMNT/System/Cryptexes/App/"; then
+            echo "AppOS ditto failed, falling back to rsync"
+            sudo rsync -aH --numeric-ids --exclude '.file' "$APPMNT/" "$ROOTMNT/System/Cryptexes/App/"
+          fi
+          if [ "$(sudo stat -f %u:%g "$ROOTMNT/System/Cryptexes/App/usr/libexec/com.apple.Safari.History")" != "0:0" ]; then
+            sudo chown -Rh 0:0 "$ROOTMNT/System/Cryptexes/App"
+          fi
+          for rel in \
+              System/Cryptexes/App/usr/libexec/com.apple.Safari.History \
+              System/Cryptexes/App/usr/libexec/webbookmarksd \
+              System/Cryptexes/App/System/Library/CoreServices/SafariSupport.bundle/SafariBookmarksSyncAgent; do
+            sudo test -x "$ROOTMNT/$rel"
+            owner=$(sudo stat -f %u:%g "$ROOTMNT/$rel")
+            echo "AppOS verified $rel owner=$owner"
+            test "$owner" = "0:0"
+          done
+          sudo find "$ROOTMNT/System/Cryptexes/App" -maxdepth 4 | head -n 60
           df -h "$ROOTMNT"
           if [ -f "$OSMNT/usr/lib/dyld" ]; then sudo cp -p "$OSMNT/usr/lib/dyld" "$ROOTMNT/usr/lib/dyld"; fi
           echo "service inventory"
@@ -91,6 +172,7 @@ jobs:
           hdiutil detach "$ROOTMNT"
           hdiutil detach "$OSMNT" || true
           hdiutil detach "$SYSMNT" || true
+          hdiutil detach "$APPMNT" || true
           # Read the APFS partition straight off the attached image: converting the
           # sparse image first wrote two extra 10 GiB copies that this runner cannot hold.
           hdiutil attach -readonly -nobrowse /tmp/root.sparseimage | tee /tmp/att_root2.txt
@@ -113,6 +195,7 @@ jobs:
           total = block * count
           print("container", total, "file", p.stat().st_size)
           assert total <= p.stat().st_size
+          assert total <= 10527662080, f"merged-root {total} exceeds live win[0] OS window 10527662080"
           if total < p.stat().st_size:
               with p.open("r+b") as f:
                   f.truncate(total)

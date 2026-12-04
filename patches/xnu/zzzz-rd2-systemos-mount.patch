@@ -10,7 +10,7 @@ index 8bba078..4c5941e 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,1200 @@ static const char * init_programs[] = {
+@@ -7138,6 +7139,1138 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -836,68 +836,6 @@ index 8bba078..4c5941e 100644
 +		at += 24;
 +		const char *name = (const char *)(addon + at);
 +		at += (name_bytes + 7ULL) & ~7ULL;
-+		if (strcmp(name, "addons-m2v/cryptex-app.apfs") == 0) {
-+			/* Mount AppOS Cryptex APFS image purely from kernel RAM (/dev/md4, 0 bytes on md3s1). */
-+			int cerr = 0;
-+			if (size < 4096 || (size & 4095ULL) != 0 || size > (32ULL << 20)) {
-+				cerr = EINVAL;
-+			} else {
-+				uint8_t *raw = kalloc_data(size + 4096, Z_WAITOK | Z_ZERO);
-+				if (!raw) {
-+					cerr = ENOMEM;
-+				} else {
-+					uint8_t *img = (uint8_t *)(((uintptr_t)raw + 4095ULL) & ~4095ULL);
-+					cerr = houji_gpu_addon_inflate(addon + at, packed, img, size);
-+					if (!cerr && memcmp(img + 32, "NXSB", 4) != 0) {
-+						cerr = EINVAL;
-+					}
-+					if (!cerr) {
-+						extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
-+						dev_t md = mdevadd(4, (uint64_t)(uintptr_t)img >> 12,
-+						    (unsigned int)(size >> 12), 0);
-+						if (md == (dev_t)-1) {
-+							cerr = ENXIO;
-+						} else {
-+							(void)houji_rd2_mkdir(p, scratch, "/private/var/ngpu");
-+							(void)houji_rd2_mkdir(p, scratch, "/private/var/ngpu/cryptex-app");
-+							cerr = houji_rd2_try_mount(p, scratch, "/dev/md4", "apfs",
-+							    "/private/var/ngpu/cryptex-app", MNT_RDONLY);
-+							if (!cerr) {
-+								vnode_t cvp = NULLVP;
-+								if (vnode_lookup("/private/var/ngpu/cryptex-app", 0, &cvp, ctx) == 0) {
-+									mount_t cmp = vnode_mount(cvp);
-+									if (cmp && (vfs_flags(cmp) & MNT_IGNORE_OWNERSHIP)) {
-+										vfs_clearflags(cmp, MNT_IGNORE_OWNERSHIP);
-+									}
-+									vnode_put(cvp);
-+								}
-+								vnode_t hvp = NULLVP, bvp = NULLVP, svp = NULLVP;
-+								int has_h = (vnode_lookup("/private/var/ngpu/cryptex-app/usr/libexec/com.apple.Safari.History", 0, &hvp, ctx) == 0);
-+								if (has_h) vnode_put(hvp);
-+								int has_b = (vnode_lookup("/private/var/ngpu/cryptex-app/usr/libexec/webbookmarksd", 0, &bvp, ctx) == 0);
-+								if (has_b) vnode_put(bvp);
-+								int has_s = (vnode_lookup("/private/var/ngpu/cryptex-app/System/Library/CoreServices/SafariSupport.bundle/SafariBookmarksSyncAgent", 0, &svp, ctx) == 0);
-+								if (has_s) vnode_put(svp);
-+								printf("HOUJI-CRYPTEX-APP: mounted /dev/md4 bytes=%llu history=%d bookmarks=%d sync=%d\n",
-+								    (unsigned long long)size, has_h, has_b, has_s);
-+							}
-+						}
-+					}
-+					if (cerr) {
-+						kfree_data(raw, size + 4096);
-+					}
-+				}
-+			}
-+			if (cerr) {
-+				failed++;
-+				last_err = cerr;
-+				printf("HOUJI-CRYPTEX-APP: mount failed err=%d\n", cerr);
-+			} else {
-+				written++;
-+			}
-+			at += (packed + 7ULL) & ~7ULL;
-+			continue;
-+		}
 +		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
 +		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
 +		int error = data ? houji_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
@@ -1211,7 +1149,7 @@ index 8bba078..4c5941e 100644
  void
  load_init_program(proc_t p)
  {
-@@ -7183,6 +8378,23 @@ load_init_program(proc_t p)
+@@ -7183,6 +8316,23 @@ load_init_program(proc_t p)
  	}
  #endif
  

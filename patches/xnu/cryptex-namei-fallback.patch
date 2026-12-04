@@ -1,7 +1,7 @@
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -162,8 +162,121 @@
+@@ -162,8 +162,118 @@
   *		lookup: ???
   *		VNOP_READLINK:???
   */
@@ -9,13 +9,11 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 + * HOUJI-CRYPTEX: iOS 16 serves /usr/lib and friends from the SystemOS cryptex;
 + * this port mounts that volume at /private/preboot. When a plain lookup of a
 + * whitelisted absolute path returns ENOENT, retry it once under the preboot
-+ * prefix. Only LOOKUP, only ENOENT, never paths already under /private, and a
-+ * prefixed path cannot match the whitelist, so the retry cannot recurse.
-+ * Note: the resolved vnode lives at the preboot path, so sandbox profiles that
-+ * only allow /usr/lib may still deny it; bindfs at the real path is preferable.
++ * prefix (and for AppOS, redirect /private/preboot/Cryptexes/App directly to
++ * /System/Cryptexes/App on md0 root so on-system-volume AMFI constraints pass).
 + */
 +#define HOUJI_CRYPTEX_PREFIX "/private/preboot"
-+#define HOUJI_CRYPTEX_APP_PREFIX "/private/var/ngpu/cryptex-app"
++#define HOUJI_CRYPTEX_APP_PREFIX "/System/Cryptexes/App"
 +#define HOUJI_CRYPTEX_MAXPATH 768
 +
 +int namei_primary(struct nameidata *ndp);
@@ -96,12 +94,6 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +	if (error != ENOENT || !wanted) {
 +		return error;
 +	}
-+	if (strncmp(saved, "/System/Cryptexes/App", 21) == 0 &&
-+	    (saved[21] == '\0' || saved[21] == '/')) {
-+		strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
-+		strlcat(path, saved + 21, sizeof(path));
-+		return houji_cryptex_try(ndp, path) == 0 ? 0 : ENOENT;
-+	}
 +	if (strncmp(saved, "/private/preboot/Cryptexes/App", 30) == 0 &&
 +	    (saved[30] == '\0' || saved[30] == '/')) {
 +		strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
@@ -113,9 +105,14 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +	if (houji_cryptex_try(ndp, path) == 0) {
 +		return 0;
 +	}
-+	strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
-+	strlcat(path, saved, sizeof(path));
-+	return houji_cryptex_try(ndp, path) == 0 ? 0 : ENOENT;
++	if (strncmp(saved, HOUJI_CRYPTEX_APP_PREFIX, 21) != 0) {
++		strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
++		strlcat(path, saved, sizeof(path));
++		if (houji_cryptex_try(ndp, path) == 0) {
++			return 0;
++		}
++	}
++	return ENOENT;
 +}
 +
 +int
