@@ -508,7 +508,7 @@ static void dpuProbeAndEnable (uintptr_t s)
   }
   native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
 
-  uint32_t scanout = 0, dpuCoh = 1, walkCoh = 1;
+  uint32_t scanout = 0, dpuCoh = 1, walkCoh = 0;
   PE_parse_boot_argn ("houji-dpu-scanout", &scanout, sizeof (scanout));
   PE_parse_boot_argn ("houji-dpu-coh", &dpuCoh, sizeof (dpuCoh));
   PE_parse_boot_argn ("houji-dpu-walk-coh", &walkCoh, sizeof (walkCoh));

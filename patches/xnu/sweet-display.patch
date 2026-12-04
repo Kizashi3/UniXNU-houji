@@ -154,10 +154,10 @@ index 0000000..f4e239b
 +extern "C" __attribute__((weak)) void houji_start_watchdog_late(void) {}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..acb6909
+index 0000000..fe1af74
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,1930 @@
+@@ -0,0 +1,1938 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -494,12 +494,13 @@ index 0000000..acb6909
 +			sleepShort(deadline);
 +		}
 +		/* Step 2: While waiting for TE edge in command mode, wr_ptr stays >= 2670!
-+		 * Ensure previous frame actually ran & completed before unpinning fShownSurface. */
++		 * Always wait up to teGuardTicks (11 ms > 8.33 ms 120Hz TE period) in BOTH Direct and
++		 * 4-buffer Copy modes so fast-rendered 903MHz frames NEVER exit before TE fires and
++		 * NEVER overwrite the live DPU scanout buffer mid-frame (prevents half-screen tearing). */
 +		uint32_t line = (*tearLine) & 0xffffu;
 +		if (line >= 2670u) {
-+			const uint64_t guard = isDirect ? teGuardTicks : fallbackGuardTicks;
-+			const uint64_t cap = (gHoujiDb.lastFlipAbs + guard < deadline)
-+			                     ? (gHoujiDb.lastFlipAbs + guard) : deadline;
++			const uint64_t cap = (gHoujiDb.lastFlipAbs + teGuardTicks < deadline)
++			                     ? (gHoujiDb.lastFlipAbs + teGuardTicks) : deadline;
 +			while (line >= 2670u) {
 +				const uint64_t now = mach_absolute_time();
 +				if (now >= cap) break;
@@ -547,9 +548,18 @@ index 0000000..acb6909
 +		line = (*tearLine) & 0xffffu;
 +	}
 +
-+	/* Step 4 (Direct Scanout): ensure SSPP fetch pipes & CTL are completely idle before unpinning previous surface. */
-+	if (isDirect) {
-+		if (gHoujiDb.fpaLive) {
++	/* Step 4: Guarantee INTF_FRAME_COUNT advances past flipFc and DSI FIFO drains before
++	 * snapshotting the new flipFc or recycling/unpinning the previous scanout buffer. */
++	if (waited) {
++		if (gHoujiDb.fcLive) {
++			uint64_t fcDrainTicks = 0;
++			nanoseconds_to_absolutetime(1500000ULL, &fcDrainTicks);
++			const uint64_t fcEnd = mach_absolute_time() + fcDrainTicks;
++			while ((*intfFc == gHoujiDb.flipFc) && mach_absolute_time() < fcEnd) {
++				IODelay(20);
++			}
++		}
++		if (isDirect && gHoujiDb.fpaLive) {
 +			uint64_t drainTicks = 0;
 +			nanoseconds_to_absolutetime(2000000ULL, &drainTicks);
 +			const uint64_t drainEnd = mach_absolute_time() + drainTicks;
@@ -558,9 +568,7 @@ index 0000000..acb6909
 +				IODelay(20);
 +			}
 +		}
-+		if (waited) {
-+			IODelay(80);
-+		}
++		IODelay(80);
 +	}
 +
 +	const uint64_t done = mach_absolute_time();
@@ -589,7 +597,7 @@ index 0000000..acb6909
 +		gHoujiDb.winDirect++;
 +	}
 +
-+	const bool logReg = isDirect && (gHoujiDb.dpuRegLogs < 16u);
++	const bool logReg = (gHoujiDb.dpuRegLogs < 16u);
 +	uint32_t preFl = 0, preSt = 0, preWr = 0, preFc = 0, preRd = 0, preFpa = 0;
 +	if (logReg) {
 +		preFl  = *reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
@@ -956,7 +964,7 @@ index 0000000..acb6909
 +		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, kHoujiPresentPri, &thr);
 +		if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
 +			thread_deallocate(thr);
-+			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d hyb=%u)\n",
++			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d hyb=%u te11=1)\n",
 +			      (int)kHoujiPresentPri, fTePll, fDpuScanout, fDpuVsyncGate, fHybridFenceUs);
 +		} else {
 +			fAsyncPresent = 0;
