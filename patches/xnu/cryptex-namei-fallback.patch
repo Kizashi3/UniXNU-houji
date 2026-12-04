@@ -1,7 +1,7 @@
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -162,8 +162,88 @@
+@@ -162,8 +162,121 @@
   *		lookup: ???
   *		VNOP_READLINK:???
   */
@@ -15,6 +15,7 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 + * only allow /usr/lib may still deny it; bindfs at the real path is preferable.
 + */
 +#define HOUJI_CRYPTEX_PREFIX "/private/preboot"
++#define HOUJI_CRYPTEX_APP_PREFIX "/private/var/ngpu/cryptex-app"
 +#define HOUJI_CRYPTEX_MAXPATH 768
 +
 +int namei_primary(struct nameidata *ndp);
@@ -35,7 +36,14 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +	} else if (copyinstr(ndp->ni_dirp, saved, saved_size - 1, &len) != 0) {
 +		return FALSE;
 +	}
-+	if (saved[0] != '/' || strncmp(saved, "/private/", 9) == 0) {
++	if (saved[0] != '/') {
++		return FALSE;
++	}
++	if (strncmp(saved, "/private/preboot/Cryptexes/App", 30) == 0 &&
++	    (saved[30] == '\0' || saved[30] == '/')) {
++		return TRUE;
++	}
++	if (strncmp(saved, "/private/", 9) == 0) {
 +		return FALSE;
 +	}
 +	return strncmp(saved, "/usr/", 5) == 0 ||
@@ -44,22 +52,12 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +	       strncmp(saved, "/AppleInternal/", 15) == 0;
 +}
 +
- int
- namei(struct nameidata *ndp)
++static int
++houji_cryptex_try(struct nameidata *ndp, const char *path)
 +{
-+	char saved[HOUJI_CRYPTEX_MAXPATH];
-+	char path[sizeof(HOUJI_CRYPTEX_PREFIX) + HOUJI_CRYPTEX_MAXPATH];
 +	struct nameidata retry;
-+	boolean_t wanted;
 +	int error;
 +
-+	wanted = houji_cryptex_candidate(ndp, saved, sizeof(saved));
-+	error = namei_primary(ndp);
-+	if (error != ENOENT || !wanted) {
-+		return error;
-+	}
-+	strlcpy(path, HOUJI_CRYPTEX_PREFIX, sizeof(path));
-+	strlcat(path, saved, sizeof(path));
 +	memset(&retry, 0, sizeof(retry));
 +	NDINIT(&retry, LOOKUP, ndp->ni_op,
 +	    ndp->ni_cnd.cn_flags & ~(HASBUF | ISLASTCN), UIO_SYSSPACE, (user_addr_t)path,
@@ -83,6 +81,41 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +		ndp->ni_cnd.cn_pnbuf = ndp->ni_pathbuf;
 +	}
 +	return 0;
++}
++
+ int
+ namei(struct nameidata *ndp)
++{
++	char saved[HOUJI_CRYPTEX_MAXPATH];
++	char path[sizeof(HOUJI_CRYPTEX_APP_PREFIX) + HOUJI_CRYPTEX_MAXPATH];
++	boolean_t wanted;
++	int error;
++
++	wanted = houji_cryptex_candidate(ndp, saved, sizeof(saved));
++	error = namei_primary(ndp);
++	if (error != ENOENT || !wanted) {
++		return error;
++	}
++	if (strncmp(saved, "/System/Cryptexes/App", 21) == 0 &&
++	    (saved[21] == '\0' || saved[21] == '/')) {
++		strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
++		strlcat(path, saved + 21, sizeof(path));
++		return houji_cryptex_try(ndp, path) == 0 ? 0 : ENOENT;
++	}
++	if (strncmp(saved, "/private/preboot/Cryptexes/App", 30) == 0 &&
++	    (saved[30] == '\0' || saved[30] == '/')) {
++		strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
++		strlcat(path, saved + 30, sizeof(path));
++		return houji_cryptex_try(ndp, path) == 0 ? 0 : ENOENT;
++	}
++	strlcpy(path, HOUJI_CRYPTEX_PREFIX, sizeof(path));
++	strlcat(path, saved, sizeof(path));
++	if (houji_cryptex_try(ndp, path) == 0) {
++		return 0;
++	}
++	strlcpy(path, HOUJI_CRYPTEX_APP_PREFIX, sizeof(path));
++	strlcat(path, saved, sizeof(path));
++	return houji_cryptex_try(ndp, path) == 0 ? 0 : ENOENT;
 +}
 +
 +int

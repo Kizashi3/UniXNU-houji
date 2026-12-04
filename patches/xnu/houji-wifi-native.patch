@@ -2141,7 +2141,7 @@ new file mode 100644
 index 0000000..325bac2
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_apple.h
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,233 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * iOS 16.7.16 / 20H392 arm64 IO80211.framework proxy wire ABI, observed in
 + * Apple80211ScanAsync, Apple80211Scan and the IOConnectCallStructMethod calls.
@@ -2218,7 +2218,8 @@ index 0000000..325bac2
 +    gwq_w32(p,1);gwq_w32(p+4,GWW_SCAN_CHANNELS);
 +    for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++) {
 +        unsigned frequency=gww_scan_frequencies[i];uint8_t *c=p+8+i*12;
-+        gwq_w32(c,1);gwq_w32(c+4,gww_channel(frequency));gwq_w32(c+8,2|0x80|(frequency<3000?8:16));
++        unsigned passive=(frequency>=5260 && frequency<=5720)?0x80u:0u;
++        gwq_w32(c,1);gwq_w32(c+4,gww_channel(frequency));gwq_w32(c+8,2u|passive|(frequency<3000?8u:16u));
 +    }
 +    return 1;
 +}
@@ -6074,7 +6075,7 @@ new file mode 100644
 index 0000000..b272f25
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_regulatory.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,122 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Firmware regulatory rules: Linux v6.12 ath12k/wmi.{h,c}; legacy layout
 + * retained in ath11k/wmi.h. This table grants no permission without a valid
@@ -6171,8 +6172,8 @@ index 0000000..b272f25
 +    candidate.valid=1;candidate.error=0;*s=candidate;return 1;
 +}
 +#undef GWREG_REJECT
-+static inline int gwreg_channel(const struct gwreg_state *s,unsigned frequency,
-+    unsigned *power,unsigned *gain) {
++static inline int gwreg_channel_flags(const struct gwreg_state *s,unsigned frequency,
++    unsigned forbid_flags,unsigned *power,unsigned *gain) {
 +    if(!s || !s->valid || !power || !gain || s->count>GWREG_RULES ||
 +       !((frequency>=2412 && frequency<=2472 && !((frequency-2412)%5)) ||
 +         (frequency>=5180 && frequency<=5825 && !((frequency-5000)%5))))return 0;
@@ -6181,12 +6182,20 @@ index 0000000..b272f25
 +    for(unsigned i=0;i<s->count;i++) {
 +        const struct gwreg_rule *r=&s->rules[i];
 +        if(frequency-10<r->start || frequency+10>r->end)continue;
-+        /* Disabled, NO_IR, radar, NO_OFDM, indoor-only (environment is not
-+         * established), and NO_20MHz are not legal active TX permissions. */
-+        if(r->bandwidth<20 || (r->flags&(1|2|8|64|512|2048)))return 0;
++        if(r->bandwidth<20 || (r->flags&forbid_flags))return 0;
 +        if(r->power*2<p)p=r->power*2;if(r->gain*2<g)g=r->gain*2;allowed=1;
 +    }
 +    if(!allowed)return 0;*power=p;*gain=g;return 1;
++}
++static inline int gwreg_channel(const struct gwreg_state *s,unsigned frequency,
++    unsigned *power,unsigned *gain) {
++    /* Disabled, NO_IR, radar(DFS), NO_OFDM, indoor-only, NO_20MHz are not active probe TX. */
++    return gwreg_channel_flags(s,frequency,1u|2u|8u|64u|512u|2048u,power,gain);
++}
++static inline int gwreg_channel_passive(const struct gwreg_state *s,unsigned frequency,
++    unsigned *power,unsigned *gain) {
++    /* Passive RX scan & beacon-verified client STA join: only forbid DISABLED/NO_OFDM/NO_20MHz. */
++    return gwreg_channel_flags(s,frequency,1u|64u|2048u,power,gain);
 +}
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_rsn.h b/iokit/Kernel/arm/houji_wifi_rsn.h
@@ -7221,7 +7230,7 @@ index 0000000..46a76fb
 +}
 +static inline int gwt_channel_allowed(const struct gww_state *wmi,unsigned frequency,struct gwt_channel *out) {
 +    unsigned power=0,gain=0;
-+    if(!wmi || !out || !gwreg_channel(&wmi->regulatory,frequency,&power,&gain))return GWT_UNAVAILABLE;
++    if(!wmi || !out || !gwreg_channel_passive(&wmi->regulatory,frequency,&power,&gain))return GWT_UNAVAILABLE;
 +    out->max_power=power;out->max_reg_power=power;out->max_antenna_gain=gain;return GWT_OK;
 +}
 +struct gwt_request { struct gww_bss bss;unsigned security,pmf,h2e,has_pmkid;uint8_t pmkid[16]; }; /* PMF: 0 disabled, 1 capable, 2 required */
@@ -7721,7 +7730,7 @@ new file mode 100644
 index 0000000..5225283
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_wmi.h
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,554 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * HTC and WMI TLV transport for WCN7850. Wire definitions and
 + * resource defaults: Linux v6.12 ath12k/{htc.h,htc.c,wmi.h,wmi.c,hw.h}.
@@ -7732,10 +7741,10 @@ index 0000000..5225283
 +#define HOUJI_WIFI_WMI_H
 +#include "houji_wifi_qmi.h"
 +#include "houji_wifi_regulatory.h"
-+#define GWW_BSS_MAX 64u
++#define GWW_BSS_MAX 192u
 +#define GWW_IE_MAX 1024u
 +static const uint16_t gww_scan_frequencies[]={2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462,2467,2472,
-+    5180,5200,5220,5240,5745,5765,5785,5805,5825};
++    5180,5200,5220,5240,5260,5280,5300,5320,5745,5765,5785,5805,5825};
 +#define GWW_SCAN_CHANNELS (sizeof(gww_scan_frequencies)/sizeof(gww_scan_frequencies[0]))
 +#define GWW_SCAN_SSID_MAX 10u
 +#define GWW_SCAN_BSSID_MAX 4u
@@ -7868,10 +7877,27 @@ index 0000000..5225283
 +    unsigned named=0;for(unsigned i=0;i<ssid_len;i++)named|=ssid[i];
 +    if(!named)ssid_len=0;
 +    if(!ssid_seen || !gww_scan_match(&s->scan_request,freq,frame+16,ssid,ssid_len))return;
++    int16_t clamped_rssi=(int16_t)(rssi<=0&&rssi>=-127?rssi:-127);
 +    unsigned index=s->bss_count;
 +    for(unsigned i=0;i<s->bss_count;i++) {unsigned same=1;for(unsigned j=0;j<6;j++)same&=s->bss[i].bssid[j]==frame[16+j];
 +        if(same && s->bss[i].frequency==freq){index=i;break;} }
-+    if(index==GWW_BSS_MAX)return;
++    if(index==GWW_BSS_MAX) {
++        /* Band-fair RSSI eviction: 2.4 GHz beacons must never starve 5 GHz APs. */
++        unsigned count24=0;
++        for(unsigned i=0;i<GWW_BSS_MAX;i++)if(s->bss[i].frequency<3000)count24++;
++        unsigned evict=GWW_BSS_MAX;int16_t worst=127;
++        if(freq>=3000 && count24>GWW_BSS_MAX/2u) {
++            for(unsigned i=0;i<GWW_BSS_MAX;i++)if(s->bss[i].frequency<3000 && s->bss[i].rssi<worst){worst=s->bss[i].rssi;evict=i;}
++        } else {
++            for(unsigned i=0;i<GWW_BSS_MAX;i++) {
++                if(freq<3000 && s->bss[i].frequency>=3000 && (GWW_BSS_MAX-count24)<=GWW_BSS_MAX/2u)continue;
++                if(s->bss[i].rssi<worst){worst=s->bss[i].rssi;evict=i;}
++            }
++            if(evict==GWW_BSS_MAX || clamped_rssi<=worst)return;
++        }
++        if(evict==GWW_BSS_MAX)return;
++        index=evict;s->bss[index].ssid_len=0;
++    }
 +    if(index==s->bss_count)s->bss_count++;
 +    struct gww_bss *b=&s->bss[index];
 +    /* Retain the complete actually observed named response during this scan.
@@ -7960,7 +7986,20 @@ index 0000000..5225283
 +            s->radio_state=state;
 +        }
 +    }
-+    if(event==0x3a001 || event==0x3a003)(void)gwreg_receive(&s->regulatory,event,p,n);
++    if(event==0x3a001 || event==0x3a003) {
++        if(gwreg_receive(&s->regulatory,event,p,n)) {
++            s->scan_prepared=0;
++            IOLog("HOUJI WIFI REG: cc=%c%c n=%u bw2=%u/%u bw5=%u/%u gen=%u\n",
++                (char)s->regulatory.country[0],(char)s->regulatory.country[1],s->regulatory.count,
++                s->regulatory.min_bw[0],s->regulatory.max_bw[0],s->regulatory.min_bw[1],s->regulatory.max_bw[1],
++                s->regulatory.generation);
++            for(unsigned ri=0;ri<s->regulatory.count && ri<12u;ri++) {
++                const struct gwreg_rule *rr=&s->regulatory.rules[ri];
++                IOLog("HOUJI WIFI REG[%u]: %u..%u bw=%u pwr=%u flags=0x%x\n",
++                    ri,rr->start,rr->end,rr->bandwidth,rr->power,rr->flags);
++            }
++        }
++    }
 +    if(s->event)s->event(s->event_context,event,p,n);
 +    return 0;
 +}
@@ -8140,15 +8179,19 @@ index 0000000..5225283
 +        for(unsigned j=0;j<16;j++)p[j]=0;gwq_w32(p,0x9001);gww_tlv(p+4,108,8);
 +        gwq_w32(p+8,0);gwq_w32(p+12,0);int e=gww_send(s,io,s->endpoint,p,16);
 +        if(e)return e;
-+        uint8_t list[640]={0};const unsigned channels=GWW_SCAN_CHANNELS;
++        uint8_t list[1024]={0};const unsigned channels=GWW_SCAN_CHANNELS;
 +        gwq_w32(list,0x3003);gww_tlv(list+4,79,12);gwq_w32(list+8,channels);
 +        gwq_w32(list+12,0);gwq_w32(list+16,s->pdev);size_t at=20;
 +        gww_tlv(list+at,18,channels*28);at+=4;
 +        for(unsigned i=0;i<channels;i++) {
-+            unsigned freq=gww_scan_frequencies[i],info=(freq<3000?1u:0)|(1u<<7);
++            unsigned freq=gww_scan_frequencies[i],rp=0,rg=0;
++            unsigned can_active=gwreg_channel(&s->regulatory,freq,&rp,&rg);
++            unsigned info=(freq<3000?1u:0u)|(can_active?0u:(1u<<7));
++            unsigned pwr=gwreg_channel_passive(&s->regulatory,freq,&rp,&rg)?rp:40u;
++            if(pwr>60u)pwr=60u;
 +            gww_tlv(list+at,80,24);gwq_w32(list+at+4,freq);gwq_w32(list+at+8,freq);
 +            gwq_w32(list+at+12,0);gwq_w32(list+at+16,info);
-+            gwq_w32(list+at+20,(40u<<8)|(40u<<16));gwq_w32(list+at+24,40u<<8);at+=28;
++            gwq_w32(list+at+20,(pwr<<8)|(pwr<<16));gwq_w32(list+at+24,pwr<<8);at+=28;
 +        }
 +        e=gww_send(s,io,s->endpoint,list,at);if(e)return e;s->scan_prepared=1;
 +    }
@@ -8156,7 +8199,7 @@ index 0000000..5225283
 +       request->bssid_count>GWW_SCAN_BSSID_MAX || request->frequency_count>GWW_SCAN_FREQ_MAX ||
 +       (request->connected?!gww_channel(request->home_frequency):request->home_frequency!=0))return GWW_ARGUMENT;
 +    struct gww_scan_request q=*request;unsigned power=0,gain=0;
-+    if(q.connected && !gwreg_channel(&s->regulatory,q.home_frequency,&power,&gain))return GWW_STATE;
++    if(q.connected && !gwreg_channel_passive(&s->regulatory,q.home_frequency,&power,&gain))return GWW_STATE;
 +    for(unsigned i=0;i<q.ssid_count;i++) {
 +        if(q.ssids[i].length>32)return GWW_ARGUMENT;
 +        for(unsigned j=0;j<i;j++)if(q.ssids[i].length==q.ssids[j].length &&
@@ -8175,7 +8218,7 @@ index 0000000..5225283
 +    }
 +    unsigned channels=0;
 +    for(unsigned i=0;i<q.frequency_count;i++)
-+        if(!q.active || gwreg_channel(&s->regulatory,q.frequencies[i],&power,&gain))q.frequencies[channels++]=q.frequencies[i];
++        if(!q.active || gwreg_channel_passive(&s->regulatory,q.frequencies[i],&power,&gain))q.frequencies[channels++]=q.frequencies[i];
 +    if(!channels && q.active){q.active=0;channels=q.frequency_count;}
 +    if(!channels)return GWW_STATE;q.frequency_count=channels;
 +    /* Firmware constructs real probe requests. A wildcard BSSID must be all
@@ -29222,7 +29265,7 @@ new file mode 100644
 index 0000000..28aebbe
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ccopy.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/ccopy.c"
 diff --git a/libkern/crypto/houji_wifi_sae_crypto.c b/libkern/crypto/houji_wifi_sae_crypto.c
 new file mode 100644
@@ -29347,124 +29390,124 @@ new file mode 100644
 index 0000000..ffe3018
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_dec32be.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/dec32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_ec_p256_m31.c b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
 new file mode 100644
 index 0000000..46c593a
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/ec/ec_p256_m31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_enc32be.c b/libkern/crypto/houji_wifi_sae_enc32be.c
 new file mode 100644
 index 0000000..fadcbab
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_enc32be.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/codec/enc32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_add.c b/libkern/crypto/houji_wifi_sae_i31_add.c
 new file mode 100644
 index 0000000..ed397a4
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_add.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_add.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_bitlen.c b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
 new file mode 100644
 index 0000000..6cd0b49
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_bitlen.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decmod.c b/libkern/crypto/houji_wifi_sae_i31_decmod.c
 new file mode 100644
 index 0000000..0aa540e
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decmod.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decmod.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decode.c b/libkern/crypto/houji_wifi_sae_i31_decode.c
 new file mode 100644
 index 0000000..e23c212
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decode.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decred.c b/libkern/crypto/houji_wifi_sae_i31_decred.c
 new file mode 100644
 index 0000000..6934470
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decred.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decred.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_encode.c b/libkern/crypto/houji_wifi_sae_i31_encode.c
 new file mode 100644
 index 0000000..9fbc232
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_encode.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_encode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_modpow.c b/libkern/crypto/houji_wifi_sae_i31_modpow.c
 new file mode 100644
 index 0000000..b457cb7
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_modpow.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_modpow.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_montmul.c b/libkern/crypto/houji_wifi_sae_i31_montmul.c
 new file mode 100644
 index 0000000..929861c
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_montmul.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_montmul.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_muladd.c b/libkern/crypto/houji_wifi_sae_i31_muladd.c
 new file mode 100644
 index 0000000..88d0db6
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_muladd.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_muladd.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_ninv31.c b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
 new file mode 100644
 index 0000000..3361565
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_ninv31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_rshift.c b/libkern/crypto/houji_wifi_sae_i31_rshift.c
 new file mode 100644
 index 0000000..b976309
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_rshift.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_rshift.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_sub.c b/libkern/crypto/houji_wifi_sae_i31_sub.c
 new file mode 100644
 index 0000000..752a281
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_sub.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_sub.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_tmont.c b/libkern/crypto/houji_wifi_sae_i31_tmont.c
 new file mode 100644
 index 0000000..3e4e346
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_tmont.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i31_tmont.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i32_div32.c b/libkern/crypto/houji_wifi_sae_i32_div32.c
 new file mode 100644
 index 0000000..15c3c3d
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i32_div32.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/int/i32_div32.c"
 diff --git a/libkern/crypto/houji_wifi_sae_sha2small.c b/libkern/crypto/houji_wifi_sae_sha2small.c
 new file mode 100644
 index 0000000..eaa6fec
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_sha2small.c
-@@ -0,0 +1 @@
+@@ -0,0 +1,1 @@
 +#include "houji_wifi_bearssl/src/hash/sha2small.c"

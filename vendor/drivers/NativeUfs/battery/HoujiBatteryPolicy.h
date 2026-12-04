@@ -27,6 +27,24 @@ static inline void houji_battery_derive_state(const HoujiBattmgr *b, HoujiBatter
     const uint32_t raw_cap = b->value[HoujiBmCapacity] > 0 ? (uint32_t)b->value[HoujiBmCapacity] : 0u;
     uint32_t pct = raw_cap / 100u;
     if (pct > 100u) pct = 100u;
+    /* Hardware-verified on Xiaomi 14 (houji): while discharging on battery
+     * (usb=0), ADSP BATT_CAPACITY (prop 4) is slew-clamped to 1% per 480s,
+     * causing severe lag (e.g. reporting 76% when true SoC is 51%). Derive
+     * true SoC from the fuel-gauge coulomb counter (charge_now / (96% * full)),
+     * matching Xiaomi stock/TWRP capacity within <=1% across all 19 boots. */
+    if ((b->valid & (1u << HoujiBmCharge)) && (b->valid & (1u << HoujiBmFull)) &&
+        b->value[HoujiBmFull] > 0 && b->value[HoujiBmCharge] >= 0) {
+        const uint64_t full = (uint64_t)(uint32_t)b->value[HoujiBmFull];
+        const uint64_t usable_full = (full * 96u) / 100u;
+        if (usable_full > 0u) {
+            const uint64_t chg = (uint64_t)(uint32_t)b->value[HoujiBmCharge];
+            uint32_t chg_pct = (uint32_t)((chg * 100u + usable_full / 2u) / usable_full);
+            if (chg_pct > 100u) chg_pct = 100u;
+            if (b->value[HoujiBmStatus] == 4 && chg_pct >= 98u) chg_pct = 100u;
+            if ((b->valid & (1u << HoujiBmCapacity)) && raw_cap == 0u) chg_pct = 0u;
+            pct = chg_pct;
+        }
+    }
     const uint8_t present = b->value[HoujiBmPresent] != 0 ? 1u : 0u;
     const uint8_t charging = b->value[HoujiBmStatus] == 1 ? 1u : 0u;
     const uint8_t full = b->value[HoujiBmStatus] == 4 ? 1u : 0u;
