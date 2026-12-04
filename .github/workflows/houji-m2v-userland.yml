@@ -1403,18 +1403,13 @@ jobs:
               entries.append((f"addons-m2v/NativeAdrenoMetal.bundle/{rel}", mode, p.read_bytes()))
           # Enable published mode (backboardd render server + client Metal devices)
           entries.append(("addons-m2v/NativeAdrenoMetal.publish", 0o644, b""))
-          # Pack unsealed official 20H392 Cryptex1,AppOS APFS container for RAM-disk /dev/md4 mount
+          # Export official 20H392 Cryptex1,AppTrustCache (30 Apple CDHashes); AppOS itself lives on md0 /System/Cryptexes/App
           cryptex_app_dir = root / "out/cryptex-app-20H392"
-          cryptex_apfs_path = cryptex_app_dir / "cryptex-app.apfs"
           cryptex_tc_path = cryptex_app_dir / "cryptex-app.trustcache"
           cryptex_json_path = cryptex_app_dir / "cryptex-app.json"
-          cryptex_apfs = cryptex_apfs_path.read_bytes()
           cryptex_tc = cryptex_tc_path.read_bytes()
-          assert 4096 <= len(cryptex_apfs) <= (32 << 20) and (len(cryptex_apfs) % 4096) == 0
-          assert cryptex_apfs[32:36] == b"NXSB", "cryptex-app.apfs missing NXSB"
           tc_ver, _, tc_cnt = struct.unpack_from("<I16sI", cryptex_tc, 0)
           assert tc_ver == 2 and tc_cnt == 30 and len(cryptex_tc) == 24 + 24 * tc_cnt
-          entries.append(("addons-m2v/cryptex-app.apfs", 0o644, cryptex_apfs))
           cryptex_meta = json.loads(cryptex_json_path.read_text())
 
           body = bytearray()

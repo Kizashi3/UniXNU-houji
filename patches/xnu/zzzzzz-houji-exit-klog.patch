@@ -1,7 +1,17 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1892,6 +1892,15 @@
+@@ -1508,7 +1508,8 @@
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+ 	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
+ 	 */
+-	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
++	if (rv && p->p_comm[0] && panic_on_eexit_pcomms[0] &&
++	    strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
+ 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+@@ -1892,6 +1893,15 @@
  	task_t task = proc_task(p);
  
  
