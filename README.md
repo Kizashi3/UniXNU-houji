@@ -5,16 +5,16 @@
 > **项目状态 / Project status:** 实验性开发，不是日常可用系统。  
 > **Experimental development — not a daily-driver operating system.**
 >
-> 本文状态更新于 **2026-11-24**。  
-> Status updated on **2026-11-24**.
+> 本文状态更新于 **2026-12-04**。  
+> Status updated on **2026-12-04**.
 
 ## 简体中文
 
 ### 项目简介
 
-**UniXNU-houji** 是一个基于 [UniXNU](https://github.com/UniXNU/UniXNU) 的**小米 14 社区设备移植项目**，目标是在非 Apple ARM64 硬件上启动并运行 iOS 16。项目以小米 14 的设备代号 **`houji`**、SoC **Qualcomm Snapdragon 8 Gen 3（SM8650）** 和 **Adreno 750** GPU 为硬件基础，围绕 UEFI 启动、XNU 内核适配、存储与显示、触控输入和电源管理开展移植。
+**UniXNU-houji** 是一个基于 [UniXNU](https://github.com/UniXNU/UniXNU) 的**小米 14 社区设备移植项目**，目标是在非 Apple ARM64 硬件上启动并运行 iOS 16。项目以小米 14 的设备代号 **`houji`**、SoC **Qualcomm Snapdragon 8 Gen 3（SM8650）** 和 **Adreno 750** GPU 为硬件基础，围绕 UEFI 启动、XNU 内核适配、存储与显示、GPU 图形加速、无线网络、触控输入和电源管理开展移植。
 
-目前已在真机上进入并操作 **iOS 16.7.16（Build 20H392，Darwin 23.6）** 的锁屏与 SpringBoard 主屏，显示分辨率为 **1200 × 2670**。当前桌面基线使用 **CPU 合成**，不代表 GPU 加速已经完成。
+目前已在真机上进入并流畅操作 **iOS 16.7.16（Build 20H392，Darwin 23.6）** 的锁屏、SpringBoard 主屏及常用系统界面，显示分辨率为 **1200 × 2670 @ 120Hz**，并已支持**实验性 Adreno 750 GPU 硬件加速**与 **SM8650 DPU SMMU 零拷贝直扫**。
 
 这是一个独立的社区移植项目，**不由 UniXNU 组织官方维护**。
 
@@ -28,31 +28,31 @@
 | CPU | 1 × Cortex-X4 + 5 × Cortex-A720 + 2 × Cortex-A520 |
 | GPU | Qualcomm Adreno 750 |
 | 内存 | 12 GiB |
-| 面板 | 1200 × 2670 OLED |
+| 面板 | 1200 × 2670 OLED（120Hz） |
 | 存储 | UFS |
+| 无线芯片 | Qualcomm WCN7850（Wi‑Fi） |
 | 目标系统 | iOS 16.7.16 / Build 20H392 / Darwin 23.6 |
 | 兼容性用户态身份 | iPhone X（`d22ap` / `iPhone10,3`） |
-| 渲染方式 | CPU 合成；Adreno 750 加速正在开发 |
+| 渲染方式 | 实验性 Adreno 750 GPU 硬件加速（Metal → `metal2vulkan` → Turnip → NativeAdreno） |
 
 > 这里的 iPhone X 身份是移植环境使用的兼容性配置，并不表示小米 14 使用 iPhone X 的硬件，也不表示完整的 iPhone 功能兼容。
 
 ### 当前进展
 
-以下功能已在真机上验证，记录日期为 2026-11-23 至 2026-11-24。
+以下功能已在真机上验证（截至 2026-12-04）：
 
 | 功能 | 当前状态 |
 | --- | --- |
-| XNU 启动 | 可启动 XNU 并进入用户态 |
-| CPU / SMP | 八核在线；已记录各核用户态运行时间与跨核中断 |
-| 存储与根卷 | 原生 UFS、APFS 系统根卷和可写 Data 卷可完成启动 |
-| 桌面 | 可进入并操作锁屏与 SpringBoard 主屏 |
-| 显示 | 1200 × 2670 全屏显示；当前由 CPU 合成 |
-| 触控与手势 | 点按、底部上划回桌面、上划停顿进入多任务、左缘返回已通过真机验证 |
-| 音量键 | 物理音量加、音量减可用 |
-| 电池 | 启动后可读取实时电量与充电状态 |
-| 电源键 | 短按锁屏并关闭 OLED，再次短按可唤醒 |
-| 唤醒画面 | 已改为等待新画面写入后再点亮面板，减少上一帧闪现 |
-| 开机触控 | 驱动注册与首个触控数据包的等待时间已显著缩短 |
+| XNU 启动 | 可稳定启动 XNU 并进入 iOS 16 用户态 |
+| CPU / SMP 与调频 | 八核在线；支持 4 域 CPU EPSS 动态调频（DVFS）与 TSENS 温控 |
+| 存储与根卷 | 原生 UFS、APFS 系统根卷和可写 Data 卷正常启动 |
+| 桌面与系统界面 | 锁屏、SpringBoard 主屏、负一屏、控制中心、通知中心、App 资源库与系统设置均可正常进入与操作 |
+| 显示与背光 | 1200 × 2670 原生分辨率 **120Hz** 输出，支持 **DPU SMMU 零拷贝直扫**与 MIPI DSI 背光平滑调光 |
+| GPU 加速（实验性） | Adreno 750 硬件加速已可用（支持片上 GMEM、GMU 11 档动态调频与系统实时高斯模糊）；全页面无黑条闪烁，控制中心等重模糊场景的高刷异步直扫仍在持续优化 |
+| Wi‑Fi（实验性） | WCN7850 Wi‑Fi（`en0`）可用，支持联网及 Safari 网页浏览 |
+| 触控与手势 | 点按、底部上划回桌面、上划停顿进入多任务、左缘返回等全屏手势可用 |
+| 物理按键 | 电源键短按锁屏/熄屏与唤醒、物理音量加减键均可用 |
+| 电池与电量变化 | 支持系统设置内开启电池百分比显示，**充放电过程中的实时电量百分比与充电状态变化**已通过真机验证 |
 | 诊断与恢复 | 支持启动轮次标识、日志保留和自动返回 Recovery |
 
 ### 技术路线
@@ -68,33 +68,31 @@ UniXNU / DarwinBoot
    ↓
 原生 UFS + APFS 系统根卷 / Data 卷
    ↓
-显示、触控、输入与电源管理驱动
+Adreno 750 GPU / DPU 直扫 / Wi‑Fi / 触控 / 电源与电池驱动
    ↓
-iOS 16 用户态 / SpringBoard
+iOS 16 用户态 / SpringBoard（Metal → metal2vulkan → Turnip）
 ```
 
 主要工作包括：
 
 - **UEFI 与启动链：** 完成设备固件适配、启动载荷传递和 XNU 启动。
-- **平台与 SMP：** 适配 CPU、GIC、定时器、中断和跨核唤醒。
+- **平台、SMP 与调频：** 适配 8 核 CPU、GIC、定时器、跨核唤醒、EPSS CPU DVFS 与 TSENS 温控。
 - **存储：** 通过 NativeUfs 提供系统与 Data 存储窗口，并挂载 APFS 根卷。
-- **显示：** 实现 framebuffer / surface 服务和 CPU 合成上屏，保持面板原始分辨率。
-- **输入：** 适配触控控制器、手势坐标和物理按键。
-- **电源与续航信息：** 处理 OLED 开关、锁屏唤醒和电池状态读取。
-- **GPU：** 正在推进 Metal → `metal2vulkan` → Turnip Darwin → NativeAdreno 的 A750 用户态加速路线。
+- **GPU 与显示：** 打通 Metal → `metal2vulkan` → Turnip Darwin → NativeAdreno 的 Adreno 750 实验性硬件加速栈，支持 120Hz 刷新率、GPU 动态调频与 SM8650 DPU SMMU 零拷贝直扫。
+- **网络：** 适配 WCN7850 Wi‑Fi（PCIe/MHI/QMI/WMI）及网络协议栈接入。
+- **输入：** 适配触控控制器、全屏手势坐标和 PMIC 物理按键。
+- **电源与电池：** 实现 OLED 开关、MIPI DSI 背光调光以及基于 ADSP PMIC GLINK 只读协议的实时充放电电量上报。
 
 ### 尚未完成与限制
 
 | 方向 | 当前状态 |
 | --- | --- |
-| A750 GPU 加速 | 已开展 GMU、SMMU 与固件启动诊断；命令提交、fence 和 Metal UI 加速尚未完成 |
-| 预置应用恢复 | 尚未完成 |
-| 持续负载温控 | 仍需验证 iOS 运行中的峰值温度、动态调频和长期稳定性 |
-| 无线与外设 | Wi‑Fi、蜂窝网络、蓝牙、音频、相机和传感器等未纳入当前桌面基线的验证范围 |
-| 系统兼容性 | 以启动和核心交互为目标，不保证完整 iPhone 应用、服务或硬件兼容 |
+| A750 GPU 加速优化 | 实验性 GPU 加速与零拷贝直扫已可用；控制中心等重模糊场景在异步直扫下跑满 120Hz、三方应用兼容性及长时间高负载稳定性仍需进一步优化 |
+| 无线与外设 | Wi‑Fi 已可用；蜂窝网络、蓝牙、音频、相机和部分传感器尚未纳入当前验证范围 |
+| 系统细节与预置能力 | 部分系统功能（如“屏幕使用时间”进入较慢、自动锁定息屏策略等）及完整 iPhone 应用/服务兼容性仍待完善 |
 | 安装体验 | 没有通用的一键安装器；系统镜像、Data 和分区布局需要按开发记录准备 |
 
-因此，**“能够进入桌面”不等于“已经可以作为主力系统使用”**。当前成果应理解为设备移植和硬件适配的阶段性进展。
+因此，**“能够进入桌面并启用实验性 GPU 加速”不等于“已经可以作为主力系统使用”**。当前成果应理解为设备移植和硬件适配的阶段性进展。
 
 ### 仓库与资料
 
@@ -122,9 +120,7 @@ iOS 16 用户态 / SpringBoard
 
 **UniXNU-houji** is an independent community device port built on [UniXNU](https://github.com/UniXNU/UniXNU). Its goal is to boot and run iOS 16 on non-Apple ARM64 hardware, specifically the **Xiaomi 14** with codename **`houji`**, **Qualcomm Snapdragon 8 Gen 3 (SM8650)** and **Adreno 750** GPU.
 
-The project covers UEFI boot, XNU adaptation, storage and display, touch input, and power management. On physical hardware, it has reached an operable lock screen and SpringBoard home screen on **iOS 16.7.16 (Build 20H392, Darwin 23.6)** at the panel's native **1200 × 2670** resolution.
-
-The current desktop baseline uses **CPU composition**. This does **not** mean that GPU acceleration is complete.
+The project covers UEFI boot, XNU adaptation, storage and display, experimental GPU acceleration, Wi‑Fi, touch input, and power/battery management. On physical hardware, it runs **iOS 16.7.16 (Build 20H392, Darwin 23.6)** at the panel's native **1200 × 2670 @ 120Hz** resolution with operable SpringBoard, system views, **experimental Adreno 750 GPU hardware acceleration**, and **SM8650 DPU SMMU zero-copy direct scanout**.
 
 This is an independent community port and is **not officially maintained by the UniXNU organization**.
 
@@ -138,31 +134,31 @@ This is an independent community port and is **not officially maintained by the 
 | CPU | 1 × Cortex-X4 + 5 × Cortex-A720 + 2 × Cortex-A520 |
 | GPU | Qualcomm Adreno 750 |
 | Memory | 12 GiB |
-| Panel | 1200 × 2670 OLED |
+| Panel | 1200 × 2670 OLED (120Hz) |
 | Storage | UFS |
+| Wireless | Qualcomm WCN7850 (Wi‑Fi) |
 | Target OS | iOS 16.7.16 / Build 20H392 / Darwin 23.6 |
 | Compatibility userland identity | iPhone X (`d22ap` / `iPhone10,3`) |
-| Rendering | CPU composition; Adreno 750 acceleration is in development |
+| Rendering | Experimental Adreno 750 GPU acceleration (Metal → `metal2vulkan` → Turnip → NativeAdreno) |
 
 > The iPhone X identity is a compatibility configuration used by the porting environment. It does not mean the Xiaomi 14 uses iPhone X hardware or guarantees full iPhone feature compatibility.
 
 ### Current Progress
 
-The following features were verified on physical hardware in records dated 2026-11-23 to 2026-11-24.
+The following features are verified on physical hardware (as of 2026-12-04):
 
 | Feature | Current State |
 | --- | --- |
-| XNU boot | XNU starts and enters userland |
-| CPU / SMP | Eight cores online; per-core user time and cross-core interrupts recorded |
+| XNU boot | Starts XNU reliably and enters iOS 16 userland |
+| CPU / SMP & DVFS | Eight cores online with 4-domain EPSS CPU DVFS and TSENS thermal control |
 | Storage and root | Native UFS, APFS system root and writable Data volume support startup |
-| Desktop | Lock screen and SpringBoard home screen are accessible and operable |
-| Display | Full-screen 1200 × 2670 output; CPU-composited |
-| Touch and gestures | Taps, bottom swipe home, swipe-and-hold for multitasking, and left-edge back verified on hardware |
-| Volume buttons | Physical volume up and volume down work |
-| Battery | Live charge level and charging state are readable after startup |
-| Power button | Short press locks the screen and turns off the OLED; another short press wakes it |
-| Wake display | Panel activation waits for a new frame, reducing stale-frame flashes |
-| Early-boot touch | Driver registration and first touch-packet delays have been substantially shortened |
+| Desktop & system UI | Lock screen, SpringBoard home screen, Today View, Control Center, Notification Center, App Library and Settings are accessible and operable |
+| Display & backlight | Native 1200 × 2670 **120Hz** output with **DPU SMMU zero-copy direct scanout** and smooth MIPI DSI backlight dimming |
+| GPU acceleration (experimental) | Adreno 750 hardware acceleration is functional (on-chip GMEM, 11-level GMU DVFS, and live system blur); artifact-free across system pages, while full-120Hz async direct scanout under heavy blur (e.g. Control Center) is still being optimized |
+| Wi‑Fi (experimental) | WCN7850 Wi‑Fi (`en0`) works for network access and Safari browsing |
+| Touch and gestures | Taps, bottom swipe home, swipe-and-hold multitasking, and left-edge back gestures work |
+| Physical buttons | Short-press power button lock/sleep/wake and physical volume up/down buttons work |
+| Battery & live level changes | Battery percentage toggle in Settings works, and **real-time battery percentage and charging/discharging state updates** are verified on hardware |
 | Diagnostics and recovery | Run identification, retained logs and automatic return to Recovery are supported |
 
 ### Technical Approach
@@ -178,33 +174,31 @@ XNU adapted for SM8650 and houji
    ↓
 Native UFS + APFS system root / Data volume
    ↓
-Display, touch, input and power-management drivers
+Adreno 750 GPU / DPU direct scanout / Wi‑Fi / touch / power & battery drivers
    ↓
-iOS 16 userland / SpringBoard
+iOS 16 userland / SpringBoard (Metal → metal2vulkan → Turnip)
 ```
 
 Major work areas include:
 
 - **UEFI and boot chain:** device firmware adaptation, boot payload handoff and XNU startup.
-- **Platform and SMP:** CPU, GIC, timers, interrupts and secondary-core wake-up.
+- **Platform, SMP and DVFS:** 8-core CPU bring-up, GIC, timers, cross-core wake-up, EPSS CPU DVFS and TSENS thermal management.
 - **Storage:** NativeUfs-backed system and Data windows, with an APFS root volume.
-- **Display:** framebuffer/surface services and CPU-composited scanout at native panel resolution.
-- **Input:** touch-controller integration, gesture coordinates and physical buttons.
-- **Power and battery information:** OLED power control, lock-screen wake-up and battery-state reporting.
-- **GPU:** development of the Metal → `metal2vulkan` → Turnip Darwin → NativeAdreno route for Adreno 750 acceleration.
+- **GPU and display:** experimental Adreno 750 Metal → `metal2vulkan` → Turnip Darwin → NativeAdreno acceleration stack, 120Hz refresh rate, GMU GPU DVFS, and SM8650 DPU SMMU zero-copy direct scanout.
+- **Networking:** WCN7850 Wi‑Fi (PCIe/MHI/QMI/WMI) integration.
+- **Input:** touch-controller integration, full-screen gesture coordinates and PMIC physical buttons.
+- **Power and battery:** OLED power control, MIPI DSI backlight control, and read-only ADSP PMIC GLINK live charge/discharge battery reporting.
 
 ### Work in Progress and Limitations
 
 | Area | Current State |
 | --- | --- |
-| A750 GPU acceleration | GMU, SMMU and firmware-start diagnostics are underway; command submission, fences and Metal UI acceleration are not complete |
-| Bundled application restoration | Not complete |
-| Sustained-load thermal management | Peak temperature, dynamic frequency scaling and long-term stability under iOS workloads still require validation |
-| Wireless and peripherals | Wi‑Fi, cellular, Bluetooth, audio, camera and sensors are outside the verified desktop baseline |
-| OS compatibility | Targets boot and core interactions; full iPhone application, service and hardware compatibility is not guaranteed |
+| A750 GPU & 120Hz optimization | Experimental GPU acceleration and zero-copy direct scanout work; reaching locked 120Hz async direct scanout in heavy blur scenes (such as Control Center), broader third-party app compatibility and long-run stability remain work in progress |
+| Wireless and peripherals | Wi‑Fi is functional; cellular, Bluetooth, audio, camera and most sensors remain outside the verified baseline |
+| System details & compatibility | Some system settings/features (such as slow Screen Time loading and auto-lock behavior) and full iPhone app/service compatibility are still incomplete |
 | Installation experience | No universal one-click installer; system images, Data and partition layout must follow the relevant development records |
 
-Reaching the desktop is a porting milestone, not a daily-driver release.
+Reaching an accelerated desktop is a porting milestone, not a daily-driver release.
 
 ### Repositories and Documentation
 
