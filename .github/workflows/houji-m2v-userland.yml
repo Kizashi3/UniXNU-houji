@@ -128,6 +128,224 @@ jobs:
           key: houji-m2v-bridge-${{ env.UNIXNU_REV }}-${{ env.M2V_REV }}-ios16.7-p2-${{ hashFiles('houji-repo/patches/m2v-phase2/*.patch') }}
           save-always: true
 
+      - name: Cache unsealed 20H392 Cryptex1 AppOS image and trustcache
+        id: cache-cryptex-app
+        uses: actions/cache@v4
+        with:
+          path: |
+            unixnu/out/cryptex-app-20H392/cryptex-app.apfs
+            unixnu/out/cryptex-app-20H392/cryptex-app.trustcache
+            unixnu/out/cryptex-app-20H392/cryptex-app.json
+          key: houji-cryptex-app-20H392-v1
+          save-always: true
+
+      - name: Fetch and unseal official 20H392 Cryptex1 AppOS and AppTrustCache
+        if: steps.cache-cryptex-app.outputs.cache-hit != 'true'
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/cryptex-app-20H392"
+          OUT_APP="$PWD/out/cryptex-app-20H392"
+          rm -rf "$WORK" "$OUT_APP"
+          mkdir -p "$WORK" "$OUT_APP"
+
+          python3 - "$WORK" "$OUT_APP" <<'PY'
+          import hashlib, io, json, struct, subprocess, sys, zipfile, zlib
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          out_app = Path(sys.argv[2])
+
+          IPSW_URL = (
+              "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/"
+              "1158E502-D76D-4226-AA06-ED5E30CD1111/"
+              "iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+          )
+          TARGETS = {
+              "087-86715-047.dmg": (
+                  10485760,
+                  "391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608",
+                  work / "087-86715-047.dmg",
+              ),
+              "Firmware/087-86715-047.dmg.trustcache": (
+                  767,
+                  "4e5fc21a171e7fc0e05698c83b9c080307e7cf57a3e88b09cfe0b4e135674067",
+                  work / "087-86715-047.dmg.trustcache",
+              ),
+          }
+
+          def curl_range(start: int, end: int) -> bytes:
+              return subprocess.check_output([
+                  "curl", "-fsSL", "--retry", "5", "--retry-all-errors",
+                  "-r", f"{start}-{end}", IPSW_URL,
+              ])
+
+          import re
+          hdrs = subprocess.check_output(
+              ["curl", "-fsSLI", "--retry", "5", "--retry-all-errors", IPSW_URL],
+              text=True,
+          )
+          cl_vals = [int(m.group(1)) for m in re.finditer(r"(?im)^content-length:\s*(\d+)", hdrs)]
+          if not cl_vals:
+              raise SystemExit("Failed to get Content-Length for 20H392 IPSW")
+          total = cl_vals[-1]
+          print(f"20H392 IPSW size: {total} bytes")
+
+          class CurlRangeFile(io.RawIOBase):
+              def __init__(self, size: int):
+                  self.size = size
+                  self.pos = 0
+              def readable(self): return True
+              def seekable(self): return True
+              def seek(self, offset, whence=io.SEEK_SET):
+                  if whence == io.SEEK_SET: self.pos = offset
+                  elif whence == io.SEEK_CUR: self.pos += offset
+                  elif whence == io.SEEK_END: self.pos = self.size + offset
+                  else: raise ValueError(whence)
+                  return self.pos
+              def tell(self): return self.pos
+              def readinto(self, b):
+                  if self.pos >= self.size:
+                      return 0
+                  n = min(len(b), self.size - self.pos)
+                  if n <= 0:
+                      return 0
+                  chunk = curl_range(self.pos, self.pos + n - 1)
+                  b[:len(chunk)] = chunk
+                  self.pos += len(chunk)
+                  return len(chunk)
+
+          with zipfile.ZipFile(io.BufferedReader(CurlRangeFile(total), buffer_size=131072)) as zf:
+              for member, (exp_sz, exp_sha, dst) in TARGETS.items():
+                  info = zf.getinfo(member)
+                  lh = curl_range(info.header_offset, info.header_offset + 29)
+                  if lh[:4] != b"PK\x03\x04":
+                      raise SystemExit(f"{member}: bad local header magic {lh[:4]!r}")
+                  fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
+                  data_off = info.header_offset + 30 + fn_len + ex_len
+                  comp = curl_range(data_off, data_off + info.compress_size - 1)
+                  if info.compress_type == zipfile.ZIP_STORED:
+                      raw = comp
+                  elif info.compress_type == zipfile.ZIP_DEFLATED:
+                      raw = zlib.decompress(comp, -15)
+                  else:
+                      raise SystemExit(f"{member}: unsupported zip method {info.compress_type}")
+                  got_sha = hashlib.sha256(raw).hexdigest()
+                  if len(raw) != exp_sz or got_sha != exp_sha:
+                      raise SystemExit(
+                          f"{member}: mismatch len={len(raw)} (exp {exp_sz}) sha={got_sha} (exp {exp_sha})"
+                      )
+                  dst.write_bytes(raw)
+                  print(f"Verified {member}: {len(raw)} B sha256={got_sha}")
+
+          # Unwrap ASN.1 IM4P trca trustcache payload -> raw trustcache v2 module
+          tc = (work / "087-86715-047.dmg.trustcache").read_bytes()
+          def der_read(buf: bytes, pos: int):
+              tag = buf[pos]; pos += 1
+              ln = buf[pos]; pos += 1
+              if ln & 0x80:
+                  nb = ln & 0x7f
+                  ln = int.from_bytes(buf[pos:pos + nb], "big"); pos += nb
+              return tag, buf[pos:pos + ln], pos + ln
+
+          t, seq, _ = der_read(tc, 0); assert t == 0x30
+          p = 0
+          t, im4p, p = der_read(seq, p); assert t == 0x16 and im4p == b"IM4P"
+          t, kind, p = der_read(seq, p); assert t == 0x16 and kind == b"trca"
+          t, _desc, p = der_read(seq, p); assert t == 0x16
+          t, payload, p = der_read(seq, p); assert t == 0x04
+          ver, _uid, cnt = struct.unpack_from("<I16sI", payload, 0)
+          assert ver == 2 and cnt == 30 and len(payload) == 24 + 24 * cnt
+          (out_app / "cryptex-app.trustcache").write_bytes(payload)
+          print(f"Wrote cryptex-app.trustcache: {len(payload)} B ver={ver} entries={cnt}")
+          PY
+
+          SRCMNT="$WORK/src_mnt"
+          DSTMNT="$WORK/dst_mnt"
+          OUTCDR="$WORK/cryptex-app.cdr"
+          mkdir -p "$SRCMNT" "$DSTMNT"
+
+          if ! hdiutil attach -readonly -nobrowse -owners on -mountpoint "$SRCMNT" "$WORK/087-86715-047.dmg" > "$WORK/att_src.txt"; then
+            if ! hdiutil attach -readonly -nobrowse -owners on -imagekey diskimage-class=CRawDiskImage -mountpoint "$SRCMNT" "$WORK/087-86715-047.dmg" > "$WORK/att_src.txt"; then
+              hdiutil attach -readonly -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$SRCMNT" "$WORK/087-86715-047.dmg" > "$WORK/att_src.txt"
+            fi
+          fi
+          cat "$WORK/att_src.txt"
+          SRCDEV=$(awk 'NR==1 {print $1}' "$WORK/att_src.txt")
+
+          USED_KB=$(sudo du -sk "$SRCMNT" | awk '{print $1}')
+          SIZE_MB=$(( ((USED_KB / 1024 + 8) + 3) / 4 * 4 ))
+          if [ "$SIZE_MB" -lt 16 ]; then SIZE_MB=16; fi
+          if [ "$SIZE_MB" -gt 32 ]; then echo "AppOS too large: ${USED_KB} KB"; hdiutil detach "$SRCDEV" || true; exit 1; fi
+          echo "AppOS used=${USED_KB} KB -> creating unsealed ${SIZE_MB} MiB raw APFS container"
+
+          hdiutil create -size "${SIZE_MB}m" -layout NONE -fs APFS -volname AppCryptex -type UDTO "$OUTCDR"
+          hdiutil attach -nobrowse -owners on -mountpoint "$DSTMNT" "$OUTCDR" > "$WORK/att_dst.txt"
+          cat "$WORK/att_dst.txt"
+          DSTDEV=$(awk 'NR==1 {print $1}' "$WORK/att_dst.txt")
+
+          if ! sudo ditto "$SRCMNT/" "$DSTMNT/"; then
+            echo "ditto failed, falling back to rsync"
+            sudo rsync -aH --numeric-ids --exclude '.file' "$SRCMNT/" "$DSTMNT/"
+          fi
+          # Ensure root:wheel ownership across immutable AppOS tree (in case source mounted without owners)
+          if [ "$(sudo stat -f %u:%g "$DSTMNT/usr/libexec/com.apple.Safari.History")" != "0:0" ]; then
+            echo "Normalizing AppOS ownership to 0:0"
+            sudo chown -Rh 0:0 "$DSTMNT"
+          fi
+
+          for rel in               usr/libexec/com.apple.Safari.History               usr/libexec/webbookmarksd               System/Library/CoreServices/SafariSupport.bundle/SafariBookmarksSyncAgent; do
+            sudo test -x "$DSTMNT/$rel"
+            owner=$(sudo stat -f %u:%g "$DSTMNT/$rel")
+            echo "Verified $rel owner=$owner"
+            test "$owner" = "0:0"
+          done
+
+          sync
+          hdiutil detach "$DSTMNT" || hdiutil detach -force "$DSTDEV"
+          hdiutil detach "$SRCMNT" || hdiutil detach -force "$SRCDEV"
+
+          python3 - "$OUTCDR" "$OUT_APP" <<'PY'
+          import hashlib, json, shutil, struct, sys
+          from pathlib import Path
+
+          cdr = Path(sys.argv[1])
+          out_app = Path(sys.argv[2])
+          data = cdr.read_bytes()
+          assert len(data) >= 4096 and len(data) <= (32 << 20) and (len(data) % 4096) == 0
+          assert data[32:36] == b"NXSB", f"Missing NXSB magic: {data[32:36]!r}"
+          blk, cnt = struct.unpack_from("<IQ", data, 36)
+          total = blk * cnt
+          assert blk == 4096 and total <= len(data), f"Bad NXSB blk={blk} cnt={cnt} len={len(data)}"
+          if total < len(data):
+              data = data[:total]
+          apsb_count = 0
+          for off in range(0, len(data), 4096):
+              if data[off + 32:off + 36] == b"APSB":
+                  idx, feat, ro, incompat = struct.unpack_from("<IQQQ", data, off + 36)
+                  xid = struct.unpack_from("<Q", data, off + 16)[0]
+                  print(f"  unsealed APSB @ {off:#x} xid={xid} idx={idx} feat={feat:#x} ro={ro:#x} incompat={incompat:#x}")
+                  assert (incompat & 0x20) == 0, f"Volume still sealed! incompat={incompat:#x}"
+                  apsb_count += 1
+          assert apsb_count >= 1, "No APSB superblock found in unsealed container"
+          dst = out_app / "cryptex-app.apfs"
+          dst.write_bytes(data)
+          tc = (out_app / "cryptex-app.trustcache").read_bytes()
+          meta = {
+              "source_ipsw": "20H392",
+              "source_dmg_sha256": "391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608",
+              "source_trustcache_sha256": "4e5fc21a171e7fc0e05698c83b9c080307e7cf57a3e88b09cfe0b4e135674067",
+              "apfs_bytes": len(data),
+              "apfs_sha256": hashlib.sha256(data).hexdigest(),
+              "apfs_apsb_count": apsb_count,
+              "trustcache_bytes": len(tc),
+              "trustcache_sha256": hashlib.sha256(tc).hexdigest(),
+              "trustcache_entries": struct.unpack_from("<I", tc, 20)[0],
+          }
+          (out_app / "cryptex-app.json").write_text(json.dumps(meta, indent=2) + "\n")
+          print("Unsealed AppOS verified:", json.dumps(meta))
+          PY
+
       - name: Set up Mesa build venv
         if: steps.cache-turnip.outputs.cache-hit != 'true'
         working-directory: unixnu
@@ -403,8 +621,6 @@ jobs:
               '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)\n'
               '@property(nonatomic) uint32_t xrSurfaceFmt;   // XR10 format (550..555) backed by native RGBA16Float (0: none)\n'
               '@property(nonatomic) BOOL xrGpuWritten;       // YES while GPU render to this RGBA16F backing is pending writeback\n'
-              '@property(nonatomic,strong) NBBuffer *xrStaging; // reusable shared RGBA16F staging buffer for XR10 GPU->IOSurface writeback\n'
-              '@property(nonatomic) BOOL xrStagingBusy;      // YES while xrStaging is owned by an in-flight readback blit\n'
               '- (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;\n'
               '- (BOOL)refreshXrSurface;\n'
               '- (BOOL)writeBackXrSurfaceFrom:(const uint16_t *)halfPixels width:(size_t)w height:(size_t)h;',
@@ -554,6 +770,55 @@ jobs:
               '   }\n'
               '  }\n'
               ' }\n'
+              '}\n'
+              '@interface NBXrCacheSlot : NSObject\n'
+              '@property(nonatomic) uint32_t sid,plane,fmt,w,h;\n'
+              '@property(nonatomic,weak) NBTexture *tex;\n'
+              '@end\n'
+              '@implementation NBXrCacheSlot\n'
+              '@end\n'
+              'struct XrStagingSlot {NmbDevice *dev; CFTypeRef buf; uint64_t cap; bool busy;};\n'
+              'static std::mutex gXrStagingLock;\n'
+              'static XrStagingSlot gXrStagingPool[2]={};\n'
+              'static NBBuffer *acquireXrStaging(uint64_t needBytes,int *poolIdxOut) {\n'
+              ' *poolIdxOut=-1;\n'
+              ' NmbDevice *curDev=gDevice;\n'
+              ' {\n'
+              '  std::lock_guard<std::mutex> lk(gXrStagingLock);\n'
+              '  int best=-1;\n'
+              '  for(int i=0;i<2;++i) {\n'
+              '   if(gXrStagingPool[i].busy || !gXrStagingPool[i].buf || gXrStagingPool[i].dev!=curDev || gXrStagingPool[i].cap<needBytes) continue;\n'
+              '   if(best<0 || gXrStagingPool[i].cap<gXrStagingPool[best].cap) best=i;\n'
+              '  }\n'
+              '  if(best>=0) {\n'
+              '   gXrStagingPool[best].busy=true;\n'
+              '   *poolIdxOut=best;\n'
+              '   return (__bridge NBBuffer *)gXrStagingPool[best].buf;\n'
+              '  }\n'
+              ' }\n'
+              ' NmbBuffer *bh=nmb_buffer_new(curDev,needBytes,MTLResourceStorageModeShared,nullptr);\n'
+              ' if(!bh) return nil;\n'
+              ' NBBuffer *stg=[NBBuffer new];stg.handle=bh;stg.options=MTLResourceStorageModeShared;\n'
+              ' if(needBytes<=(32ull<<20)) {\n'
+              '  std::lock_guard<std::mutex> lk(gXrStagingLock);\n'
+              '  int dst=-1;\n'
+              '  for(int i=0;i<2;++i){if(!gXrStagingPool[i].busy && (!gXrStagingPool[i].buf || gXrStagingPool[i].dev!=curDev)){dst=i;break;}}\n'
+              '  if(dst<0){for(int i=0;i<2;++i){if(!gXrStagingPool[i].busy && gXrStagingPool[i].cap<needBytes){dst=i;break;}}}\n'
+              '  if(dst>=0) {\n'
+              '   if(gXrStagingPool[dst].buf) CFRelease(gXrStagingPool[dst].buf);\n'
+              '   gXrStagingPool[dst].dev=curDev;\n'
+              '   gXrStagingPool[dst].buf=(__bridge_retained CFTypeRef)stg;\n'
+              '   gXrStagingPool[dst].cap=needBytes;\n'
+              '   gXrStagingPool[dst].busy=true;\n'
+              '   *poolIdxOut=dst;\n'
+              '  }\n'
+              ' }\n'
+              ' return stg;\n'
+              '}\n'
+              'static void releaseXrStaging(int poolIdx) {\n'
+              ' if(poolIdx<0 || poolIdx>=2) return;\n'
+              ' std::lock_guard<std::mutex> lk(gXrStagingLock);\n'
+              ' gXrStagingPool[poolIdx].busy=false;\n'
               '}\n'
               'static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}',
           )
@@ -856,12 +1121,12 @@ jobs:
               '  for(NSDictionary *rb in _xrReadbacks) {\n'
               '   NBTexture *xt=rb[@"tex"];NBBuffer *stg=rb[@"buf"];\n'
               '   const size_t w=(size_t)[rb[@"w"] unsignedLongLongValue],h=(size_t)[rb[@"h"] unsignedLongLongValue];\n'
-              '   const bool cached=[rb[@"cached"] boolValue];\n'
+              '   const int poolIdx=[rb[@"pool"] intValue];\n'
               '   if(okComplete && xt && stg) {\n'
               '    const uint16_t *px=(const uint16_t *)[stg contents];\n'
               '    if(px) [xt writeBackXrSurfaceFrom:px width:w height:h];\n'
               '   }\n'
-              '   if(cached && xt){@synchronized(xt){xt.xrStagingBusy=NO;}}\n'
+              '   releaseXrStaging(poolIdx);\n'
               '  }\n'
               '  _xrReadbacks=nil;\n'
               ' }\n'
@@ -893,25 +1158,15 @@ jobs:
               '     const uint64_t w=xt.descriptor.width,h=xt.descriptor.height;\n'
               '     if(!w || !h || w>16384 || h>16384) continue;\n'
               '     const uint64_t rowBytes=w*8ull,imgBytes=rowBytes*h;\n'
-              '     NBBuffer *stg=nil; bool ownCacheSlot=false;\n'
-              '     @synchronized(xt) {\n'
-              '      if(xt.xrStaging && !xt.xrStagingBusy && xt.xrStaging.length>=imgBytes) {\n'
-              '       xt.xrStagingBusy=YES;stg=xt.xrStaging;ownCacheSlot=true;\n'
-              '      }\n'
-              '     }\n'
-              '     if(!stg) {\n'
-              '      NmbBuffer *bh=nmb_buffer_new(gDevice,imgBytes,MTLResourceStorageModeShared,nullptr);\n'
-              '      if(bh) {\n'
-              '       stg=[NBBuffer new];stg.handle=bh;stg.options=MTLResourceStorageModeShared;\n'
-              '       @synchronized(xt){if(!xt.xrStaging){xt.xrStaging=stg;xt.xrStagingBusy=YES;ownCacheSlot=true;}}\n'
-              '      }\n'
-              '     }\n'
+              '     int poolIdx=-1;\n'
+              '     NBBuffer *stg=acquireXrStaging(imgBytes,&poolIdx);\n'
               '     if(!stg) continue;\n'
+              '     [self own:stg];\n'
               '     const uint64_t origin[3]={0,0,0},size[3]={w,h,1};\n'
               '     if(nmb_blit_texture_to_buffer_options(xrBlit,xt.handle,0,0,origin,size,stg.handle,0,rowBytes,imgBytes,0)) {\n'
-              '      [_xrReadbacks addObject:@{@"tex":xt,@"buf":stg,@"w":@(w),@"h":@(h),@"cached":@(ownCacheSlot)}];\n'
-              '     } else if(ownCacheSlot) {\n'
-              '      @synchronized(xt){xt.xrStagingBusy=NO;}\n'
+              '      [_xrReadbacks addObject:@{@"tex":xt,@"buf":stg,@"w":@(w),@"h":@(h),@"pool":@(poolIdx)}];\n'
+              '     } else {\n'
+              '      releaseXrStaging(poolIdx);\n'
               '     }\n'
               '    }\n'
               '    nmb_encoder_end(xrBlit);\n'
@@ -956,22 +1211,25 @@ jobs:
               '  }\n'
               ' }\n'
               ' if(isXr10SurfaceFmt((uint64_t)d.pixelFormat) && d.textureType==MTLTextureType2D && d.width>0 && d.height>0 && d.depth<=1) {\n'
-              '  struct XrSurfEntry {uint32_t sid,plane,fmt,w,h; CFTypeRef tex;};\n'
               '  static std::mutex gXrCacheLock;\n'
-              '  static std::vector<XrSurfEntry> gXrCache;\n'
+              '  static NSMutableArray<NBXrCacheSlot *> *gXrCache=nil;\n'
               '  const uint32_t sid=IOSurfaceGetID(surface);\n'
               '  const uint32_t seed=IOSurfaceGetSeed(surface);\n'
               '  const BOOL writable=(d.usage&(MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite))!=0;\n'
               '  NBTexture *hit=nil;\n'
               '  if(sid) {\n'
               '   std::lock_guard<std::mutex> lk(gXrCacheLock);\n'
-              '   for(size_t i=0;i<gXrCache.size();++i) {\n'
-              '    auto e=gXrCache[i];\n'
-              '    if(e.sid==sid && e.plane==(uint32_t)plane && e.w==(uint32_t)d.width && e.h==(uint32_t)d.height && e.fmt==(uint32_t)d.pixelFormat) {\n'
-              '     hit=(__bridge NBTexture *)e.tex;\n'
-              '     if(i+1<gXrCache.size()){gXrCache.erase(gXrCache.begin()+i);gXrCache.push_back(e);}\n'
+              '   if(!gXrCache) gXrCache=[NSMutableArray array];\n'
+              '   for(NSUInteger i=0;i<gXrCache.count;) {\n'
+              '    NBXrCacheSlot *s=gXrCache[i];\n'
+              '    NBTexture *t=s.tex;\n'
+              '    if(!t) {[gXrCache removeObjectAtIndex:i];continue;}\n'
+              '    if(s.sid==sid && s.plane==(uint32_t)plane && s.w==(uint32_t)d.width && s.h==(uint32_t)d.height && s.fmt==(uint32_t)d.pixelFormat) {\n'
+              '     hit=t;\n'
+              '     if(i+1<gXrCache.count){[gXrCache removeObjectAtIndex:i];[gXrCache addObject:s];}\n'
               '     break;\n'
               '    }\n'
+              '    ++i;\n'
               '   }\n'
               '  }\n'
               '  if(hit) {\n'
@@ -999,8 +1257,18 @@ jobs:
               '    xt.lastSurfaceSeed=seed;xt.hasSurfaceSeed=YES;\n'
               '    if(sid) {\n'
               '     std::lock_guard<std::mutex> lk(gXrCacheLock);\n'
-              '     if(gXrCache.size()>=32){CFRelease(gXrCache.front().tex);gXrCache.erase(gXrCache.begin());}\n'
-              '     gXrCache.push_back({sid,(uint32_t)plane,(uint32_t)d.pixelFormat,(uint32_t)d.width,(uint32_t)d.height,(__bridge_retained CFTypeRef)xt});\n'
+              '     if(!gXrCache) gXrCache=[NSMutableArray array];\n'
+              '     for(NSUInteger i=0;i<gXrCache.count;) {\n'
+              '      NBXrCacheSlot *s=gXrCache[i];\n'
+              '      if(!s.tex || (s.sid==sid && s.plane==(uint32_t)plane && s.w==(uint32_t)d.width && s.h==(uint32_t)d.height && s.fmt==(uint32_t)d.pixelFormat)) {\n'
+              '       [gXrCache removeObjectAtIndex:i];continue;\n'
+              '      }\n'
+              '      ++i;\n'
+              '     }\n'
+              '     while(gXrCache.count>=64) [gXrCache removeObjectAtIndex:0];\n'
+              '     NBXrCacheSlot *ns=[NBXrCacheSlot new];\n'
+              '     ns.sid=sid;ns.plane=(uint32_t)plane;ns.fmt=(uint32_t)d.pixelFormat;ns.w=(uint32_t)d.width;ns.h=(uint32_t)d.height;ns.tex=xt;\n'
+              '     [gXrCache addObject:ns];\n'
               '    }\n'
               '    if(__builtin_expect(logGpuOn(),0)) {\n'
               '     static std::atomic<unsigned> nbXrLog{0};\n'
@@ -1135,6 +1403,19 @@ jobs:
               entries.append((f"addons-m2v/NativeAdrenoMetal.bundle/{rel}", mode, p.read_bytes()))
           # Enable published mode (backboardd render server + client Metal devices)
           entries.append(("addons-m2v/NativeAdrenoMetal.publish", 0o644, b""))
+          # Pack unsealed official 20H392 Cryptex1,AppOS APFS container for RAM-disk /dev/md4 mount
+          cryptex_app_dir = root / "out/cryptex-app-20H392"
+          cryptex_apfs_path = cryptex_app_dir / "cryptex-app.apfs"
+          cryptex_tc_path = cryptex_app_dir / "cryptex-app.trustcache"
+          cryptex_json_path = cryptex_app_dir / "cryptex-app.json"
+          cryptex_apfs = cryptex_apfs_path.read_bytes()
+          cryptex_tc = cryptex_tc_path.read_bytes()
+          assert 4096 <= len(cryptex_apfs) <= (32 << 20) and (len(cryptex_apfs) % 4096) == 0
+          assert cryptex_apfs[32:36] == b"NXSB", "cryptex-app.apfs missing NXSB"
+          tc_ver, _, tc_cnt = struct.unpack_from("<I16sI", cryptex_tc, 0)
+          assert tc_ver == 2 and tc_cnt == 30 and len(cryptex_tc) == 24 + 24 * tc_cnt
+          entries.append(("addons-m2v/cryptex-app.apfs", 0o644, cryptex_apfs))
+          cryptex_meta = json.loads(cryptex_json_path.read_text())
 
           body = bytearray()
           manifest_entries = []
@@ -1188,10 +1469,13 @@ jobs:
                       "sha256": hashlib.sha256(tu_bytes).hexdigest(),
                   },
               ],
+              "cryptex_app": cryptex_meta,
               "entries": manifest_entries,
           }
           (out_dir / "cdhashes.json").write_text(json.dumps(cdhashes, indent=2) + "\n")
           shutil.copyfile(plugin_out / "trust.json", out_dir / "trust.json")
+          shutil.copyfile(cryptex_tc_path, out_dir / "cryptex-app.trustcache")
+          shutil.copyfile(cryptex_json_path, out_dir / "cryptex-app.json")
           shutil.copyfile(bundle_src / "gpu-build.json", out_dir / "gpu-build.json")
           shutil.copytree(bundle_src, out_dir / "NativeAdrenoMetal.bundle")
           (out_dir / "build-summary.txt").write_text("\n".join(summary) + "\n")
