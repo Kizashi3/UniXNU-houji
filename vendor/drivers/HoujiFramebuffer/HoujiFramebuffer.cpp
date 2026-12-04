@@ -987,26 +987,32 @@ houjiAksInitSeed(void)
 	static const char kDomain[] = "houji-aks-device-seed-v1";
 	houjiAksSha256Update(&ctx, kDomain, sizeof(kDomain));
 	bool hasHwId = false;
-	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
-	if (root != nullptr) {
-		static const char *kProps[] = { "unique-chip-id", "serial-number", "model-number" };
+	static const char *kPaths[] = { "/chosen", "/" };
+	static const char *kProps[] = { "unique-chip-id", "serial-number", "model-number" };
+	for (unsigned pi = 0; pi < sizeof(kPaths) / sizeof(kPaths[0]); pi++) {
+		IORegistryEntry *entry = IORegistryEntry::fromPath(kPaths[pi], gIODTPlane);
+		if (entry == nullptr) {
+			continue;
+		}
 		for (unsigned i = 0; i < sizeof(kProps) / sizeof(kProps[0]); i++) {
-			OSObject *obj = root->getProperty(kProps[i]);
+			OSObject *obj = entry->getProperty(kProps[i]);
 			OSData *d = OSDynamicCast(OSData, obj);
 			if (d != nullptr && d->getLength() > 0) {
+				houjiAksSha256Update(&ctx, kPaths[pi], strlen(kPaths[pi]) + 1);
 				houjiAksSha256Update(&ctx, kProps[i], strlen(kProps[i]) + 1);
 				houjiAksSha256Update(&ctx, d->getBytesNoCopy(), d->getLength());
 				hasHwId = true;
 			} else {
 				OSString *s = OSDynamicCast(OSString, obj);
 				if (s != nullptr && s->getLength() > 0) {
+					houjiAksSha256Update(&ctx, kPaths[pi], strlen(kPaths[pi]) + 1);
 					houjiAksSha256Update(&ctx, kProps[i], strlen(kProps[i]) + 1);
 					houjiAksSha256Update(&ctx, s->getCStringNoCopy(), s->getLength());
 					hasHwId = true;
 				}
 			}
 		}
-		root->release();
+		entry->release();
 	}
 	houjiAksSha256Final(&ctx, gHoujiAksDeviceSeed);
 	gHoujiAksSeedReady = true;
@@ -1085,11 +1091,17 @@ static IOReturn
 houjiAksStructIn(IOExternalMethodArguments *args, void *buf, uint32_t maxLen, uint32_t *outLen)
 {
 	if (args->structureInputDescriptor != nullptr) {
-		uint64_t descLen = args->structureInputDescriptor->getLength();
+		IOMemoryDescriptor *md = args->structureInputDescriptor;
+		uint64_t descLen = md->getLength();
 		if (descLen == 0 || descLen > maxLen) {
 			return kIOReturnBadArgument;
 		}
-		IOByteCount got = args->structureInputDescriptor->readBytes(0, buf, (IOByteCount)descLen);
+		IOReturn pr = md->prepare(kIODirectionOut);
+		if (pr != kIOReturnSuccess) {
+			return pr;
+		}
+		IOByteCount got = md->readBytes(0, buf, (IOByteCount)descLen);
+		md->complete(kIODirectionOut);
 		if (got != (IOByteCount)descLen) {
 			return kIOReturnError;
 		}
@@ -1109,10 +1121,19 @@ static IOReturn
 houjiAksStructOut(IOExternalMethodArguments *args, const void *buf, uint32_t len)
 {
 	if (args->structureOutputDescriptor != nullptr) {
-		if (len > args->structureOutputDescriptor->getLength()) {
+		IOMemoryDescriptor *md = args->structureOutputDescriptor;
+		if (len > md->getLength()) {
 			return kIOReturnNoSpace;
 		}
-		args->structureOutputDescriptor->writeBytes(0, buf, len);
+		IOReturn pr = md->prepare(kIODirectionIn);
+		if (pr != kIOReturnSuccess) {
+			return pr;
+		}
+		IOByteCount wrote = md->writeBytes(0, buf, len);
+		md->complete(kIODirectionIn);
+		if (wrote != len) {
+			return kIOReturnError;
+		}
 		args->structureOutputDescriptorSize = len;
 		return kIOReturnSuccess;
 	}
