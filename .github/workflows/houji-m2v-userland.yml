@@ -388,22 +388,26 @@ jobs:
               ' }\n'
               ' encodeDrain();',
           )
-          # 8. CPU LUT decode of single-plane XR10 IOSurfaces (BGR10_XR 554, BGR10_XR_sRGB 555, BGRA10_XR 552, BGRA10_XR_sRGB 553)
-          #    into native RGBA16Float (115):
-          #    iOS 16 SpringBoard creates the 300x668 'w30r' (BGR10_XR) App Library wallpaper backdrop via CoreGraphics/ImageIO
-          #    regardless of Metal supportsFamily:, and metal2vulkan@87a869f7 refuses BGR10XR in texture_over_buffer
-          #    (Unsupported(TextureFormat { pixel_format: BGR10XR })), causing App Library to render black.
-          #    Precomputed 1024-entry IEEE 754 half LUT decodes 300x668 in <80 us with exact Display P3 extended-range precision
-          #    and auto-refreshes whenever IOSurfaceGetSeed changes.
+          # 8. Bidirectional XR10 IOSurface bridge (550..555: BGR10A8 / BGRA10_XR / BGR10_XR 'w30r') <-> RGBA16Float (115):
+          #    - Decode (IOSurface -> RGBA16Float): precomputed 1024-entry IEEE 754 half LUT (exact Display P3 XR range)
+          #      triggered on import and whenever IOSurfaceGetSeed changes (setTexture:, syncSurfaceSeed, render pass Load, cache hit).
+          #    - Encode writeback (RGBA16Float -> IOSurface): precomputed 65536-entry half->XR10 LUT (0-LSB round-trip error across all 6 formats).
+          #      When any GPU pass (e.g. com.apple.WebKit.GPU rendering Safari 'w30r' webpage tiles) writes to an XR10 IOSurface
+          #      (RenderPass color/resolve, Blit dst, ShaderWrite, or ResourceUsageWrite), submit() appends a single GPU blit to a
+          #      reusable shared staging buffer and finish() encodes back into the shared IOSurface + bumps IOSurfaceGetSeed via
+          #      IOSurfaceLock/Unlock before completedHandlers/waitUntilScheduled return, so backboardd composites real rendered pixels.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)\n'
               '- (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;',
               '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)\n'
               '@property(nonatomic) uint32_t xrSurfaceFmt;   // XR10 format (550..555) backed by native RGBA16Float (0: none)\n'
-              '@property(nonatomic) BOOL xrGpuWritten;       // YES once GPU rendered into this RGBA16F backing\n'
+              '@property(nonatomic) BOOL xrGpuWritten;       // YES while GPU render to this RGBA16F backing is pending writeback\n'
+              '@property(nonatomic,strong) NBBuffer *xrStaging; // reusable shared RGBA16F staging buffer for XR10 GPU->IOSurface writeback\n'
+              '@property(nonatomic) BOOL xrStagingBusy;      // YES while xrStaging is owned by an in-flight readback blit\n'
               '- (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;\n'
-              '- (BOOL)refreshXrSurface;',
+              '- (BOOL)refreshXrSurface;\n'
+              '- (BOOL)writeBackXrSurfaceFrom:(const uint16_t *)halfPixels width:(size_t)w height:(size_t)h;',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
@@ -428,6 +432,21 @@ jobs:
               ' mant+=0x1000u;\n'
               ' if(mant&0x800000u){mant=0;++exp;if(exp>=31)return (uint16_t)(sign|0x7c00u);}\n'
               ' return (uint16_t)(sign|((uint32_t)exp<<10)|(mant>>13));\n'
+              '}\n'
+              'static float xrHalfToFloat(uint16_t h) {\n'
+              ' const uint32_t sign=(uint32_t)(h&0x8000u)<<16;\n'
+              ' const uint32_t exp=(h>>10)&0x1fu,mant=h&0x3ffu;\n'
+              ' uint32_t x=0;\n'
+              ' if(exp==0) {\n'
+              '  if(mant==0) x=sign;\n'
+              '  else { float v=ldexpf((float)mant,-24); return sign?-v:v; }\n'
+              ' } else if(exp==31) {\n'
+              '  if(mant!=0) return NAN;\n'
+              '  return sign?-1e6f:1e6f;\n'
+              ' } else {\n'
+              '  x=sign|((exp+112u)<<23)|(mant<<13);\n'
+              ' }\n'
+              ' float f=0.0f; memcpy(&f,&x,4); return f;\n'
               '}\n'
               'static void xr10DecodeToHalf(const uint8_t *src,size_t row,const uint8_t *alphaSrc,size_t alphaRow,size_t w,size_t h,uint32_t fmt,uint16_t *dst) {\n'
               ' static uint16_t linLut[1024],srgbLut[1024],u8Lut[256];\n'
@@ -482,10 +501,67 @@ jobs:
               '  }\n'
               ' }\n'
               '}\n'
+              'static void xr10EncodeFromHalf(const uint16_t *src,size_t w,size_t h,uint32_t fmt,uint8_t *dst,size_t row,uint8_t *alphaDst,size_t alphaRow) {\n'
+              ' static uint16_t linEnc[65536],srgbEnc[65536];\n'
+              ' static uint8_t u8Enc[65536];\n'
+              ' static std::once_flag once;\n'
+              ' std::call_once(once,[]{\n'
+              '  for(unsigned i=0;i<65536;++i){\n'
+              '   const float v=xrHalfToFloat((uint16_t)i);\n'
+              '   if(std::isnan(v)){linEnc[i]=384u;srgbEnc[i]=384u;u8Enc[i]=0u;continue;}\n'
+              '   const float cl=v*510.0f+384.0f;\n'
+              '   int ql=(cl<=0.0f)?0:((cl>=1023.0f)?1023:(int)lrintf(cl));\n'
+              '   linEnc[i]=(uint16_t)ql;\n'
+              '   const float a=fabsf(v);\n'
+              '   const float e=(a<=0.0031308f)?(a*12.92f):(1.055f*powf(a,1.0f/2.4f)-0.055f);\n'
+              '   const float vs=(v<0.0f)?-e:e;\n'
+              '   const float cs=vs*510.0f+384.0f;\n'
+              '   int qs=(cs<=0.0f)?0:((cs>=1023.0f)?1023:(int)lrintf(cs));\n'
+              '   srgbEnc[i]=(uint16_t)qs;\n'
+              '   const float cu=(v<=0.0f)?0.0f:((v>=1.0f)?255.0f:v*255.0f);\n'
+              '   u8Enc[i]=(uint8_t)lrintf(cu);\n'
+              '  }\n'
+              ' });\n'
+              ' const bool srgb=(fmt==551 || fmt==553 || fmt==555);\n'
+              ' const uint16_t *lut=srgb?srgbEnc:linEnc;\n'
+              ' if(fmt==550 || fmt==551) {\n'
+              '  for(size_t y=0;y<h;++y){\n'
+              '   const uint16_t *sr=src+y*w*4;\n'
+              '   uint32_t *dr=reinterpret_cast<uint32_t *>(dst+y*row);\n'
+              '   uint8_t *ar=alphaDst?(alphaDst+y*alphaRow):nullptr;\n'
+              '   for(size_t x=0;x<w;++x){\n'
+              '    dr[x]=((uint32_t)lut[sr[x*4+0]]<<20)|((uint32_t)lut[sr[x*4+1]]<<10)|(uint32_t)lut[sr[x*4+2]];\n'
+              '    if(ar) ar[x]=u8Enc[sr[x*4+3]];\n'
+              '   }\n'
+              '  }\n'
+              ' } else if(fmt==554 || fmt==555) {\n'
+              '  for(size_t y=0;y<h;++y){\n'
+              '   const uint16_t *sr=src+y*w*4;\n'
+              '   uint32_t *dr=reinterpret_cast<uint32_t *>(dst+y*row);\n'
+              '   for(size_t x=0;x<w;++x){\n'
+              '    dr[x]=((uint32_t)lut[sr[x*4+0]]<<20)|((uint32_t)lut[sr[x*4+1]]<<10)|(uint32_t)lut[sr[x*4+2]];\n'
+              '   }\n'
+              '  }\n'
+              ' } else {\n'
+              '  for(size_t y=0;y<h;++y){\n'
+              '   const uint16_t *sr=src+y*w*4;\n'
+              '   uint16_t *dr=reinterpret_cast<uint16_t *>(dst+y*row);\n'
+              '   for(size_t x=0;x<w;++x){\n'
+              '    dr[x*4+0]=(uint16_t)(lut[sr[x*4+2]]<<6);\n'
+              '    dr[x*4+1]=(uint16_t)(lut[sr[x*4+1]]<<6);\n'
+              '    dr[x*4+2]=(uint16_t)(lut[sr[x*4+0]]<<6);\n'
+              '    dr[x*4+3]=(uint16_t)(linEnc[sr[x*4+3]]<<6);\n'
+              '   }\n'
+              '  }\n'
+              ' }\n'
+              '}\n'
               'static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}\n'
+              ' return (id<MTLTexture>)view;\n'
+              '}\n'
               '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {\n'
               ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
               ' return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];\n'
@@ -499,7 +575,15 @@ jobs:
               '}\n'
               '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {\n'
               ' const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};\n'
-              ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+              ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
+              ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];\n'
+              ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}\n'
+              ' return (id<MTLTexture>)v;\n'
+              '}',
+              ' if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}\n'
+              ' if(_xrSurfaceFmt)view.xrSurfaceFmt=_xrSurfaceFmt;\n'
+              ' return (id<MTLTexture>)view;\n'
+              '}\n'
               '- (BOOL)refreshXrSurface {\n'
               ' if(!_surface || !_handle || !_xrSurfaceFmt) return NO;\n'
               ' const size_t w=(size_t)_descriptor.width,h=(size_t)_descriptor.height;\n'
@@ -530,35 +614,324 @@ jobs:
               ' IOSurfaceUnlock(_surface,kIOSurfaceLockReadOnly,nullptr);\n'
               ' return ok?YES:NO;\n'
               '}\n'
+              '- (BOOL)writeBackXrSurfaceFrom:(const uint16_t *)halfPixels width:(size_t)w height:(size_t)h {\n'
+              ' if(!_surface || !halfPixels || !_xrSurfaceFmt || !w || !h) return NO;\n'
+              ' const size_t bpp=(_xrSurfaceFmt==552 || _xrSurfaceFmt==553)?8u:4u;\n'
+              ' if(_rowBytes<w*bpp) return NO;\n'
+              ' IOSurfaceLock(_surface,0,nullptr);\n'
+              ' uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(_surface);\n'
+              ' const size_t alloc=IOSurfaceGetAllocSize(_surface);\n'
+              ' bool ok=false;\n'
+              ' if(base && _offset<alloc && (alloc-_offset)>=(h-1)*_rowBytes+w*bpp) {\n'
+              '  uint8_t *alphaDst=nullptr;size_t alphaRow=0;\n'
+              '  if((_xrSurfaceFmt==550 || _xrSurfaceFmt==551) && IOSurfaceGetPlaneCount(_surface)>=2) {\n'
+              '   uint8_t *p1=(uint8_t *)IOSurfaceGetBaseAddressOfPlane(_surface,1);\n'
+              '   size_t r1=IOSurfaceGetBytesPerRowOfPlane(_surface,1);\n'
+              '   if(!r1 || !p1) {\n'
+              '    size_t sw=IOSurfaceGetWidth(_surface),sh=IOSurfaceGetHeight(_surface);\n'
+              '    size_t row0=(sw*4+63)&~(size_t)63,row1=(sw+63)&~(size_t)63;\n'
+              '    if(sw && sh && row0*sh+row1*sh<=alloc){p1=base+row0*sh;r1=row1;}\n'
+              '   }\n'
+              '   if(p1 && p1>=base && (size_t)(p1-base)<alloc && r1>=w && (alloc-(size_t)(p1-base))>=(h-1)*r1+w){alphaDst=p1;alphaRow=r1;}\n'
+              '  }\n'
+              '  xr10EncodeFromHalf(halfPixels,w,h,_xrSurfaceFmt,base+_offset,_rowBytes,alphaDst,alphaRow);\n'
+              '  ok=true;\n'
+              ' }\n'
+              ' IOSurfaceUnlock(_surface,0,nullptr);\n'
+              ' if(ok) {\n'
+              '  const uint32_t newSeed=IOSurfaceGetSeed(_surface);\n'
+              '  _lastSurfaceSeed=newSeed;_hasSurfaceSeed=YES;_xrGpuWritten=NO;\n'
+              '  if([_parent isKindOfClass:[NBTexture class]]) {\n'
+              '   NBTexture *pt=(NBTexture *)_parent;\n'
+              '   pt.lastSurfaceSeed=newSeed;pt.hasSurfaceSeed=YES;pt.xrGpuWritten=NO;\n'
+              '  }\n'
+              ' }\n'
+              ' return ok?YES:NO;\n'
+              '}\n'
               '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {\n'
+              ' const MTLPixelFormat reqFmt=format;\n'
               ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
               ' if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)format))format=MTLPixelFormatRGBA16Float;\n'
-              ' return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];\n'
+              ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];\n'
+              ' if(v && _xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)reqFmt))v.xrSurfaceFmt=(uint32_t)reqFmt;\n'
+              ' return (id<MTLTexture>)v;\n'
               '}\n'
               '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {\n'
+              ' const MTLPixelFormat reqFmt=format;\n'
               ' const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};\n'
               ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
               ' if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)format))format=MTLPixelFormatRGBA16Float;\n'
               ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];\n'
-              ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}\n'
+              ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)reqFmt))v.xrSurfaceFmt=(uint32_t)reqFmt;}\n'
               ' return (id<MTLTexture>)v;\n'
               '}\n'
               '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {\n'
+              ' const MTLPixelFormat reqFmt=format;\n'
               ' const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};\n'
               ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);\n'
-              ' if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)format))format=MTLPixelFormatRGBA16Float;',
+              ' if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)format))format=MTLPixelFormatRGBA16Float;\n'
+              ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];\n'
+              ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(_xrSurfaceFmt && isXr10SurfaceFmt((uint64_t)reqFmt))v.xrSurfaceFmt=(uint32_t)reqFmt;}\n'
+              ' return (id<MTLTexture>)v;\n'
+              '}',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(_pvrtc) {   // PVRTC blocks: decoded into the RGBA8 texture (the region taken as a whole level of its size)\n'
+              '  [self replacePvrtcRegion:r mipmapLevel:level slice:slice withBytes:bytes length:pvrtcLevelBytes((uint32_t)r.size.width,(uint32_t)r.size.height,\n'
+              '   _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];\n'
+              '  return;\n'
+              ' }',
+              ' if(_pvrtc) {   // PVRTC blocks: decoded into the RGBA8 texture (the region taken as a whole level of its size)\n'
+              '  [self replacePvrtcRegion:r mipmapLevel:level slice:slice withBytes:bytes length:pvrtcLevelBytes((uint32_t)r.size.width,(uint32_t)r.size.height,\n'
+              '   _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];\n'
+              '  return;\n'
+              ' }\n'
+              ' if(_xrSurfaceFmt && level==0 && slice==0 && r.size.depth==1 && r.size.width>0 && r.size.height>0 && bytes) {\n'
+              '  const size_t w=(size_t)r.size.width,h=(size_t)r.size.height;\n'
+              '  const size_t bpp=(_xrSurfaceFmt==552 || _xrSurfaceFmt==553)?8u:4u;\n'
+              '  if(row>=w*bpp) {\n'
+              '   std::vector<uint16_t> out(w*h*4);\n'
+              '   xr10DecodeToHalf((const uint8_t *)bytes,row,nullptr,0,w,h,_xrSurfaceFmt,out.data());\n'
+              '   if(!nmb_texture_replace(_handle,region,level,slice,out.data(),(uint64_t)w*8,(uint64_t)w*h*8,out.size()*2))\n'
+              '    NBLOG(@"native-metal: xr replaceRegion refused: %@",lastError());\n'
+              '   else if(_surface) {\n'
+              '    IOSurfaceLock(_surface,0,nullptr);\n'
+              '    uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(_surface);\n'
+              '    const size_t alloc=IOSurfaceGetAllocSize(_surface);\n'
+              '    if(base && _offset<alloc && _rowBytes>=(r.origin.x+w)*bpp && (alloc-_offset)>=(r.origin.y+h-1)*_rowBytes+(r.origin.x+w)*bpp) {\n'
+              '     for(size_t yy=0;yy<h;++yy)\n'
+              '      memcpy(base+_offset+(r.origin.y+yy)*_rowBytes+r.origin.x*bpp,(const uint8_t *)bytes+yy*row,w*bpp);\n'
+              '    }\n'
+              '    IOSurfaceUnlock(_surface,0,nullptr);\n'
+              '    _lastSurfaceSeed=IOSurfaceGetSeed(_surface);_hasSurfaceSeed=YES;_xrGpuWritten=NO;\n'
+              '   }\n'
+              '  }\n'
+              '  return;\n'
+              ' }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '- (void)noteSurfaceWrite:(NBTexture *)texture;\n'
+              '// The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.\n'
+              '@property(nonatomic,strong) NSMutableSet *sampled;\n'
+              '- (void)watchTexture:(NBTexture *)texture;\n'
+              '@property(nonatomic,strong) dispatch_group_t handlers;\n'
+              '@property(nonatomic,strong) dispatch_group_t schedulingHandlers;',
+              '- (void)noteSurfaceWrite:(NBTexture *)texture;\n'
+              '- (void)noteXrWrite:(NBTexture *)texture;\n'
+              '// The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.\n'
+              '@property(nonatomic,strong) NSMutableSet *sampled;\n'
+              '- (void)watchTexture:(NBTexture *)texture;\n'
+              '@property(nonatomic,strong) dispatch_group_t handlers;\n'
+              '@property(nonatomic,strong) dispatch_group_t schedulingHandlers;\n'
+              '@property(nonatomic,strong) NSMutableSet *xrWritten;\n'
+              '@property(nonatomic,strong) NSMutableArray *xrReadbacks;\n'
+              '@property(nonatomic,strong) dispatch_group_t xrWritebackGroup;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {\n'
+              '   nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;\n'
+              '   NmbTexture *tHandle=nt.handle;\n'
+              '   encodeLaterPinned(enc,[tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},\n'
+              '                     __func__,__LINE__,diagOn()?encodeCommandOf(enc):0);\n'
+              '  }',
+              '  if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {\n'
+              '   nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;\n'
+              '   if(__builtin_expect(nt.xrSurfaceFmt!=0,0)) {if(!nt.xrGpuWritten)[nt refreshXrSurface];}\n'
+              '   else {\n'
+              '    NmbTexture *tHandle=nt.handle;\n'
+              '    encodeLaterPinned(enc,[tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},\n'
+              '                      __func__,__LINE__,diagOn()?encodeCommandOf(enc):0);\n'
+              '   }\n'
+              '  }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if((usage&MTLResourceUsageWrite) && [(id)resource isKindOfClass:[NBTexture class]])\n'
+              '  [self.commandBuffer noteSurfaceWrite:(NBTexture *)resource];',
+              ' if((usage&MTLResourceUsageWrite) && [(id)resource isKindOfClass:[NBTexture class]]) {\n'
+              '  [self.commandBuffer noteSurfaceWrite:(NBTexture *)resource];\n'
+              '  [self.commandBuffer noteXrWrite:(NBTexture *)resource];\n'
+              ' }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))\n'
+              '   [_commandBuffer noteSurfaceWrite:nt];\n'
+              '  if(IOSurfaceRef surf=nt.surface) {\n'
+              '   [_commandBuffer.surfaces addObject:texture];\n'
+              '   const uint32_t seed=IOSurfaceGetSeed(surf);\n'
               '   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {\n'
               '    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;\n'
               '    sendSeed=true;newSeed=seed;\n'
-              '   }',
+              '   }\n'
+              '  }',
+              '  if(IOSurfaceRef surf=nt.surface) {\n'
+              '   [_commandBuffer.surfaces addObject:texture];\n'
+              '   const uint32_t seed=IOSurfaceGetSeed(surf);\n'
               '   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {\n'
               '    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;\n'
               '    if(__builtin_expect(nt.xrSurfaceFmt!=0,0)) {if(!nt.xrGpuWritten)[nt refreshXrSurface];}\n'
               '    else {sendSeed=true;newSeed=seed;}\n'
-              '   }',
+              '   }\n'
+              '  }\n'
+              '  if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite)) {\n'
+              '   [_commandBuffer noteSurfaceWrite:nt];\n'
+              '   if(texture.usage&MTLTextureUsageShaderWrite)[_commandBuffer noteXrWrite:nt];\n'
+              '  }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];\n'
+              ' const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};',
+              ' [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];\n'
+              ' [self.commandBuffer noteXrWrite:(NBTexture *)d];\n'
+              ' const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];\n'
+              ' ENCODE([self check:nmb_blit_buffer_to_texture_options(',
+              ' [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];\n'
+              ' [self.commandBuffer noteXrWrite:(NBTexture *)d];\n'
+              ' ENCODE([self check:nmb_blit_buffer_to_texture_options(',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '- (void)noteSurfaceWrite:(NBTexture *)texture {\n'
+              ' if(texture.surface)self.nativePresentation=YES;\n'
+              '}',
+              '- (void)noteSurfaceWrite:(NBTexture *)texture {\n'
+              ' if(texture.surface)self.nativePresentation=YES;\n'
+              '}\n'
+              '- (void)noteXrWrite:(NBTexture *)texture {\n'
+              ' if(__builtin_expect(texture.xrSurfaceFmt!=0,0)) {\n'
+              '  texture.xrGpuWritten=YES;\n'
+              '  if(texture.surface) {\n'
+              '   if(!_xrWritten)_xrWritten=[NSMutableSet set];\n'
+              '   [_xrWritten addObject:texture];\n'
+              '  }\n'
+              ' }\n'
+              '}',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '   if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {\n'
+              '    texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;\n'
+              '    NmbTexture *tHandle=texture.handle;\n'
+              '    if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);\n'
+              '    else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);\n'
+              '   }\n'
+              '  }\n'
+              '  [self own:texture];[self noteSurfaceWrite:texture];',
+              '   if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {\n'
+              '    texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;\n'
+              '    if(__builtin_expect(texture.xrSurfaceFmt!=0,0)) {\n'
+              '     if(!texture.xrGpuWritten && a.loadAction==MTLLoadActionLoad)[texture refreshXrSurface];\n'
+              '    } else {\n'
+              '     NmbTexture *tHandle=texture.handle;\n'
+              '     if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);\n'
+              '     else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);\n'
+              '    }\n'
+              '   }\n'
+              '  }\n'
+              '  [self own:texture];[self noteSurfaceWrite:texture];[self noteXrWrite:texture];',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
+              '   [self own:resolve];[self noteSurfaceWrite:resolve];',
+              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
+              '   [self own:resolve];[self noteSurfaceWrite:resolve];[self noteXrWrite:resolve];',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);\n'
+              ' if(_dumpAppIndex) {',
+              ' frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);\n'
+              ' if(__builtin_expect(_xrReadbacks.count>0,0)) {\n'
+              '  const bool okComplete=!self.failedLocally && self.status==MTLCommandBufferStatusCompleted;\n'
+              '  for(NSDictionary *rb in _xrReadbacks) {\n'
+              '   NBTexture *xt=rb[@"tex"];NBBuffer *stg=rb[@"buf"];\n'
+              '   const size_t w=(size_t)[rb[@"w"] unsignedLongLongValue],h=(size_t)[rb[@"h"] unsignedLongLongValue];\n'
+              '   const bool cached=[rb[@"cached"] boolValue];\n'
+              '   if(okComplete && xt && stg) {\n'
+              '    const uint16_t *px=(const uint16_t *)[stg contents];\n'
+              '    if(px) [xt writeBackXrSurfaceFrom:px width:w height:h];\n'
+              '   }\n'
+              '   if(cached && xt){@synchronized(xt){xt.xrStagingBusy=NO;}}\n'
+              '  }\n'
+              '  _xrReadbacks=nil;\n'
+              ' }\n'
+              ' _xrWritten=nil;\n'
+              ' if(__builtin_expect(_xrWritebackGroup!=nil,0)) dispatch_group_leave(_xrWritebackGroup);\n'
+              ' if(_dumpAppIndex) {',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' dispatch_group_enter(_handlers);\n'
+              ' dispatch_group_enter(_schedulingHandlers);',
+              ' dispatch_group_enter(_handlers);\n'
+              ' dispatch_group_enter(_schedulingHandlers);\n'
+              ' if(__builtin_expect(_xrWritten.count>0,0)) {\n'
+              '  _xrWritebackGroup=dispatch_group_create();\n'
+              '  dispatch_group_enter(_xrWritebackGroup);\n'
+              ' }',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  frontStage(traceNumber,self.commitIndex,6);\n'
+              '  if(nmb_command_buffer_on_completed(_handle,completed,context) &&',
+              '  if(__builtin_expect(_xrWritten.count>0,0)) {\n'
+              '   NmbEncoder *xrBlit=nmb_blit_encoder_new(_handle);\n'
+              '   if(xrBlit) {\n'
+              '    _xrReadbacks=[NSMutableArray arrayWithCapacity:_xrWritten.count];\n'
+              '    for(NBTexture *xt in _xrWritten) {\n'
+              '     if(!xt.surface || !xt.xrSurfaceFmt || !xt.handle) continue;\n'
+              '     const uint64_t w=xt.descriptor.width,h=xt.descriptor.height;\n'
+              '     if(!w || !h || w>16384 || h>16384) continue;\n'
+              '     const uint64_t rowBytes=w*8ull,imgBytes=rowBytes*h;\n'
+              '     NBBuffer *stg=nil; bool ownCacheSlot=false;\n'
+              '     @synchronized(xt) {\n'
+              '      if(xt.xrStaging && !xt.xrStagingBusy && xt.xrStaging.length>=imgBytes) {\n'
+              '       xt.xrStagingBusy=YES;stg=xt.xrStaging;ownCacheSlot=true;\n'
+              '      }\n'
+              '     }\n'
+              '     if(!stg) {\n'
+              '      NmbBuffer *bh=nmb_buffer_new(gDevice,imgBytes,MTLResourceStorageModeShared,nullptr);\n'
+              '      if(bh) {\n'
+              '       stg=[NBBuffer new];stg.handle=bh;stg.options=MTLResourceStorageModeShared;\n'
+              '       @synchronized(xt){if(!xt.xrStaging){xt.xrStaging=stg;xt.xrStagingBusy=YES;ownCacheSlot=true;}}\n'
+              '      }\n'
+              '     }\n'
+              '     if(!stg) continue;\n'
+              '     const uint64_t origin[3]={0,0,0},size[3]={w,h,1};\n'
+              '     if(nmb_blit_texture_to_buffer_options(xrBlit,xt.handle,0,0,origin,size,stg.handle,0,rowBytes,imgBytes,0)) {\n'
+              '      [_xrReadbacks addObject:@{@"tex":xt,@"buf":stg,@"w":@(w),@"h":@(h),@"cached":@(ownCacheSlot)}];\n'
+              '     } else if(ownCacheSlot) {\n'
+              '      @synchronized(xt){xt.xrStagingBusy=NO;}\n'
+              '     }\n'
+              '    }\n'
+              '    nmb_encoder_end(xrBlit);\n'
+              '   }\n'
+              '  }\n'
+              '  frontStage(traceNumber,self.commitIndex,6);\n'
+              '  if(nmb_command_buffer_on_completed(_handle,completed,context) &&',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '  if(nmb_command_buffer_wait(_handle,0)!=0)\n'
+              '   NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());\n'
+              ' }',
+              '  if(nmb_command_buffer_wait(_handle,0)!=0)\n'
+              '   NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());\n'
+              ' }\n'
+              ' if(__builtin_expect(_xrWritebackGroup!=nil,0)) {\n'
+              '  if(!self.failedLocally) (void)nmb_command_buffer_wait(_handle,0);\n'
+              '  dispatch_group_wait(_xrWritebackGroup,DISPATCH_TIME_FOREVER);\n'
+              ' }',
           )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
@@ -626,7 +999,7 @@ jobs:
               '    xt.lastSurfaceSeed=seed;xt.hasSurfaceSeed=YES;\n'
               '    if(sid) {\n'
               '     std::lock_guard<std::mutex> lk(gXrCacheLock);\n'
-              '     if(gXrCache.size()>=12){CFRelease(gXrCache.front().tex);gXrCache.erase(gXrCache.begin());}\n'
+              '     if(gXrCache.size()>=32){CFRelease(gXrCache.front().tex);gXrCache.erase(gXrCache.begin());}\n'
               '     gXrCache.push_back({sid,(uint32_t)plane,(uint32_t)d.pixelFormat,(uint32_t)d.width,(uint32_t)d.height,(__bridge_retained CFTypeRef)xt});\n'
               '    }\n'
               '    if(__builtin_expect(logGpuOn(),0)) {\n'
@@ -641,9 +1014,8 @@ jobs:
               ' const size_t bytes=(allocation+page-1)&~(page-1);\n'
               ' NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}',
           )
-          # 8b. Unconditional XR10 (550..555) -> RGBA16Float (115) mapping in renderDescriptor(), newTextureWithDescriptor:,
-          #     and xrGpuWritten marking in renderCommandEncoderWithDescriptor: so blended AND non-blended XR10 pipelines
-          #     100% match our RGBA16Float-backed XR10 IOSurface/scratch textures (eliminating AttachmentFormats mismatch!).
+          # 8b. Unconditional XR10 (550..555) -> RGBA16Float (115) mapping in renderDescriptor() and newTextureWithDescriptor:
+          #     so blended AND non-blended XR10 pipelines 100% match our RGBA16Float-backed XR10 textures.
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               ' for(unsigned i=0;i<8;i++) {\n'
@@ -673,24 +1045,6 @@ jobs:
               ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;\n'
               ' if(origXrFmt)texture.xrSurfaceFmt=origXrFmt;\n'
               ' return (id<MTLTexture>)texture;',
-          )
-          # Phase 2 hotpath fix: mark xrGpuWritten inside the existing attachment lambda (zero extra loops,
-          # zero lazy allocation of MTLRenderPassColorAttachmentDescriptorInternal, 100% preserving M4.7 Switch S5!).
-          replace_once(
-              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              '  NBTexture *texture=(NBTexture *)a.texture;\n'
-              '  if(IOSurfaceRef surf=texture.surface) {',
-              '  NBTexture *texture=(NBTexture *)a.texture;\n'
-              '  if(__builtin_expect(texture.xrSurfaceFmt!=0,0)) texture.xrGpuWritten=YES;\n'
-              '  if(IOSurfaceRef surf=texture.surface) {',
-          )
-          replace_once(
-              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
-              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
-              '   [self own:resolve];[self noteSurfaceWrite:resolve];',
-              '   NBTexture *resolve=(NBTexture *)a.resolveTexture;\n'
-              '   if(__builtin_expect(resolve.xrSurfaceFmt!=0,0)) resolve.xrGpuWritten=YES;\n'
-              '   [self own:resolve];[self noteSurfaceWrite:resolve];',
           )
           PY
 

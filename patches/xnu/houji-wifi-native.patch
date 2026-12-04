@@ -4522,7 +4522,7 @@ index 0000000..aabbeaf
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji_wifi_network_impl.h
 new file mode 100644
-index 0000000..846da45
+index 0000000..7ec2ae0
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
 @@ -0,0 +1,432 @@
@@ -4631,7 +4631,7 @@ index 0000000..846da45
 +    if(phase==GWT_RUN && !r->join_pending && r->net_result==GWN_RESULT_PENDING){r->net_result=GWN_RESULT_SUCCESS;r->net_status=0;r->assoc_notice=1;
 +        r->profile_connected=r->profile_valid;r->retry_count=0;r->retry_at=0;r->next_roam_scan=gw_now(r)+30000;}
 +    else if(phase==GWT_STOPPING || phase==GWT_FAILED) {
-+        if(!r->join_pending){
++        if(!r->join_pending && (r->net_result==GWN_RESULT_PENDING || r->net_result==GWN_RESULT_RSN_TIMEOUT)){
 +            if(r->net_result!=GWN_RESULT_RSN_TIMEOUT)r->net_result=error==GWT_TIMEOUT?GWN_RESULT_TIMEOUT:GWN_RESULT_FAILURE;
 +            r->net_status=r->station.status;r->assoc_notice=1;
 +        }
@@ -4911,7 +4911,7 @@ index 0000000..846da45
 +                    r->station.phase,r->join_pending,r->disconnect_pending,r->scan_pending,r->wmi.scanning);
 +            }
 +            const struct gww_bss *peer=gn_choose(r,&join);
-+            r->disconnect_pending=0;r->scan_pending=0;
++            r->disconnect_pending=0;r->scan_pending=0;r->assoc_notice=0;
 +            r->join=join;r->join_automatic=0;r->retry_count=0;r->retry_at=0;
 +            r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000;r->net_result=GWN_RESULT_PENDING;r->net_status=0;
 +            if(peer)(void)gwn_station_request(&r->join_request,&join,peer);
