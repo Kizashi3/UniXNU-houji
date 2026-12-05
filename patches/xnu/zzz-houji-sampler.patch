@@ -150,7 +150,7 @@ index 5c88e69..096be94 100644
  
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -926,3 +930,52 @@ sys_perf_notify(thread_t thread, int pid)
+@@ -926,3 +930,150 @@ sys_perf_notify(thread_t thread, int pid)
  
  	return ret;
  }
@@ -202,4 +202,102 @@ index 5c88e69..096be94 100644
 +		printf("%s\n", line);
 +	}
 +	task_unlock(task);
++}
++
++/*
++ * HOUJI-ABORT: dump 24-frame user backtrace + non-DSC code fingerprint for the
++ * crashing thread on SIGABRT (before proc_exit tears down vm_map).
++ */
++void
++houji_sample_abort(const char *name, int pid, task_t task, thread_t thread)
++{
++	static char seen_names[8][16];
++	static unsigned seen_counts[8];
++	static unsigned total_prints;
++	unsigned slot = 8;
++
++	if (task == TASK_NULL || thread == THREAD_NULL || total_prints >= 24) {
++		return;
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		if (seen_names[i][0] == '\0') {
++			if (slot == 8) {
++				slot = i;
++			}
++			break;
++		}
++		if (strncmp(seen_names[i], name, 15) == 0) {
++			if (seen_counts[i] >= 3) {
++				return;
++			}
++			seen_counts[i]++;
++			slot = i;
++			break;
++		}
++	}
++	if (slot < 8 && seen_names[slot][0] == '\0') {
++		strlcpy(seen_names[slot], name, sizeof(seen_names[slot]));
++		seen_counts[slot] = 1;
++	}
++	total_prints++;
++
++	arm_saved_state_t *ss = find_user_regs(thread);
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = 0;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	arm_saved_state64_t *ss64 = saved_state64(ss);
++	uint64_t pc = get_saved_state_pc(ss);
++	uint64_t lr = get_saved_state_lr(ss);
++	uint64_t sp = get_saved_state_sp(ss);
++	uint64_t fp = get_saved_state_fp(ss);
++	printf("HOUJI-ABORT: pid %d %s slide 0x%llx mh 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx x0 0x%llx x1 0x%llx\n",
++	    pid, name, slide, task->mach_header_vm_address, pc, lr, sp, fp,
++	    (unsigned long long)ss64->x[0], (unsigned long long)ss64->x[1]);
++
++	uint64_t bt[24];
++	int nbt = 0;
++	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
++		uint64_t frame[2];
++		if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++			break;
++		}
++		bt[nbt++] = frame[1];
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	char line[360];
++	int n = snprintf(line, sizeof(line), "HOUJI-ABORT-BT0: pid %d", pid);
++	for (int i = 0; i < nbt && i < 12 && n < (int)sizeof(line) - 20; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " 0x%llx", bt[i]);
++	}
++	printf("%s\n", line);
++	if (nbt > 12) {
++		n = snprintf(line, sizeof(line), "HOUJI-ABORT-BT1: pid %d", pid);
++		for (int i = 12; i < nbt && n < (int)sizeof(line) - 20; i++) {
++			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", bt[i]);
++		}
++		printf("%s\n", line);
++	}
++	/* Dump 4 instruction words around up to 3 non-DSC frames for ASLR matching. */
++	int code_dumped = 0;
++	for (int i = 0; i < nbt && code_dumped < 3; i++) {
++		uint64_t addr = bt[i] & 0x0000ffffffffffffULL;
++		if (addr >= 0x100000000ULL && addr < 0x180000000ULL && (addr & 3) == 0) {
++			uint32_t insns[4];
++			if (vm_map_read_user(map, addr - 8, insns, sizeof(insns)) == KERN_SUCCESS) {
++				printf("HOUJI-ABORT-CODE: pid %d f%d addr 0x%llx w %08x %08x %08x %08x\n",
++				    pid, i, addr, insns[0], insns[1], insns[2], insns[3]);
++				code_dumped++;
++			}
++		}
++	}
 +}
