@@ -2664,8 +2664,8 @@ index 0000000..21c841a
 +}
 +static inline void gwd_rate_observe(struct gwd_rate_sample *sample,const struct gwd_io *io,
 +                                   uint32_t raw,unsigned packet_type,unsigned code,unsigned bw) {
-+    sample->raw=raw;sample->kbps=gwd_legacy_rate_kbps(packet_type,code,bw);
-+    sample->valid=sample->kbps!=0;sample->observed_ms=io->now_ms(io->context);
++    uint32_t kbps=gwd_legacy_rate_kbps(packet_type,code,bw);sample->raw=raw;
++    if(kbps){sample->kbps=kbps;sample->valid=1;sample->observed_ms=io->now_ms(io->context);}
 +}
 +static inline void gwd_rate_reset(struct gwd_state *s) {
 +    gwd_zero(&s->tx_rate,sizeof(s->tx_rate));gwd_zero(&s->rx_rate,sizeof(s->rx_rate));
@@ -4621,12 +4621,12 @@ index 0000000..7ec2ae0
 +    IOLog("HOUJI WIFI NETWORK: phase=%u error=%u status=%u peer_mapped=%u authorized=%u\n",
 +        phase,error,r->station.status,r->station.peer_mapped,r->station.authorized);
 +    if(phase==GWT_KEY_WAIT || phase==GWT_RUN || phase==GWT_STOPPING || phase==GWT_FAILED) {
-+        IOLog("HOUJI WIFI DP-STAT: phase=%u aid=%u inst=0x%x rsn_ph=%u rsn_err=%u sae_ph=%u rx=%u drop=%u dmask=0x%x rxerr=%u rxerr_last=0x%x crypto=0x%x tx=%u bad=%u tx0=0x%08x tx1=0x%08x htt=0x%x ast=%u/%u\n",
++        IOLog("HOUJI WIFI DP-STAT: phase=%u aid=%u inst=0x%x rsn_ph=%u rsn_err=%u sae_ph=%u rx=%u drop=%u dmask=0x%x rxerr=%u rxerr_last=0x%x crypto=0x%x tx=%u bad=%u tx0=0x%08x tx1=0x%08x htt=0x%x ast=%u/%u txr=0x%x/%u/%u\n",
 +            phase,r->station.aid,r->station.installed,r->rsn.phase,r->rsn.error,r->security.sae.phase,
 +            r->dp.rx_packets,r->dp.rx_dropped,r->dp.rx_drop_mask,
 +            r->dp.rx_error_ring_packets,(unsigned)r->dp.rx_error_ring_last,(unsigned)r->dp.rx_crypto_reject,
 +            r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_first,(unsigned)r->dp.tx_info_second,
-+            r->dp.last_htt_type,r->dp.ast_index,r->dp.ast_hash);
++            r->dp.last_htt_type,r->dp.ast_index,r->dp.ast_hash,(unsigned)r->dp.tx_rate.raw,(unsigned)r->dp.tx_rate.kbps,(unsigned)r->dp.tx_rate.valid);
 +    }
 +    /* RUN can recur for the current AP during GTK rekey while a replacement
 +     * request is still selecting/scanning/leaving. Only the connection which

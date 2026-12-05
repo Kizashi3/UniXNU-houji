@@ -17,13 +17,14 @@ enum {
 #define HOUJI_BM_OWNER 32778u
 #define HOUJI_BM_REQUEST_BYTES 24u
 #define HOUJI_BM_FRESH_MS 15000u
-enum {HoujiBmIgnored=0, HoujiBmAnswer=1, HoujiBmCycleDone=2, HoujiBmNotification=4};
+enum {HoujiBmIgnored=0, HoujiBmAnswer=1, HoujiBmCycleDone=2, HoujiBmNotification=4, HoujiBmAck=8};
 typedef struct {
     int32_t value[HoujiBmFields], pending[HoujiBmFields];
     uint32_t valid, pending_valid, cursor;
     uint64_t sampled_ms, pending_first_ms;
     uint8_t active, awaiting;
     uint32_t responses, errors, ignored, timeouts, cycles, notifications;
+    uint32_t last_ack_prop, last_ack_ret;
 } HoujiBattmgr;
 void houji_battmgr_init(HoujiBattmgr *b);
 /* A new cycle is refused while one is active. Old readings are never mixed
@@ -32,6 +33,8 @@ int houji_battmgr_begin(HoujiBattmgr *b);
 uint32_t houji_battmgr_request(HoujiBattmgr *b, uint8_t out[HOUJI_BM_REQUEST_BYTES]);
 /* Register notifications only, without changing charge/current settings. */
 uint32_t houji_battmgr_subscribe(uint8_t out[28]);
+/* Report display blank state (XM_PROP_FB_BLANK_STATE=0x75, op=0x51): 0=on (fast FG poll), 1=off. */
+uint32_t houji_battmgr_set_fb_blank(uint8_t out[HOUJI_BM_REQUEST_BYTES], uint32_t blank);
 int houji_battmgr_receive(HoujiBattmgr *b, const uint8_t *data, uint32_t length, uint64_t now_ms);
 int houji_battmgr_timeout(HoujiBattmgr *b, uint64_t now_ms);
 /* A timed-out optional property must not be requested again in this channel

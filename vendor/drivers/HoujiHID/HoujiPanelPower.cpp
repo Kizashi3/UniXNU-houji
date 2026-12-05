@@ -20,6 +20,7 @@ void houji_panel_power_start(void);
 void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t scalarCount);
 void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 int houji_panel_try_set_properties(OSObject *obj);
+void houji_battery_set_display_blank(int blank);
 }
 
 namespace {
@@ -185,6 +186,7 @@ void panelProbeThread(void *, wait_result_t)
                   nextOn ? 1u : 0u, nextOn ? 0x29u : 0x28u, result);
             if (result == 1) {
                 panelOn = nextOn;
+                houji_battery_set_display_blank(nextOn ? 0 : 1);
                 /* Restore last user OLED brightness immediately after DCS 0x29 wake. */
                 if (nextOn && gBlCur <= HBL_MAX) {
                     IOLockLock(gPanelLock);

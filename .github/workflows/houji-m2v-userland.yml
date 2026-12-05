@@ -1314,11 +1314,46 @@ jobs:
               ' if(origXrFmt)texture.xrSurfaceFmt=origXrFmt;\n'
               ' return (id<MTLTexture>)texture;',
           )
-          # 9. iOS 16.7.16 CoreImage SPI: -[CIKernelLibrary newFunctionWithName:] dispatches
-          #    names listed in -[NBLibrary externFunctionNames] to -[NBLibrary newExternFunctionWithName:]
-          #    and immediately dereferences [fn bitCodeHash] (ldp q0, q1, [x0] @ CoreImage+0x1daac4).
-          #    Delegating to newFunctionWithName: returns ciKernelFunction() with a valid 32-byte
-          #    bitCodeHash, fixing mediaserverd SIGSEGV loop, SpringBoard FigXPC hang, and volume keys.
+          # 9. iOS 16.7.16 CoreImage SPI compatibility (fixes mediaserverd SIGSEGV @ CoreImage+0x1daac4,
+          #    SpringBoard FigXPC hang, Control Center 2s lag, slow first wake, and Volume HUD):
+          #    9a. -[NBFunction arguments] / -[NBFunction returnType]: iOS 16 CoreImage queries these on
+          #        every function returned by -[CIKernelLibrary initFunctionNames] (returning nil for
+          #        returnType safely skips unimplemented stitchable DAG compilation without crashing).
+          #    9b. -[NBLibrary nb_newFunctionWithName:constantValues:zeroRest:error:]: CoreImage passes an
+          #        NSDictionary* (lacking newIndexedConstantArray) instead of MTLFunctionConstantValues*;
+          #        fall back to [self newFunctionWithName:name] like stock _MTLLibrary.
+          #    9c. -[NBLibrary newExternFunctionWithName:]: forward to [self newFunctionWithName:name].
+          #    9d. ciKernelFunction(): recognize both file_type=1 TYPE=5 extern CI kernels (functionType=4)
+          #        and file_type=0 TYPE=4 stitchable visible functions (functionType=5, e.g.
+          #        ci_stdlib_stitchable / ci_filters_stitchable) so [fn bitCodeHash] is never nil.
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '- (MTLFunctionOptions)options {return MTLFunctionOptionNone;}\n'
+              '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+              '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+              '@end',
+              '- (MTLFunctionOptions)options {return MTLFunctionOptionNone;}\n'
+              '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+              '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+              '- (NSArray *)arguments {return @[];}\n'
+              '- (id)returnType {return nil;}\n'
+              '@end',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              ' if(NBFunction *kernel=ciKernelFunction(self,name)){if(error)*error=nil;return (id<MTLFunction>)kernel;}\n'
+              ' if(!values)values=[MTLFunctionConstantValues new];\n'
+              ' if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {\n'
+              '  if(error)*error=nbError(@"unqualified function constant values");return nil;\n'
+              ' }',
+              ' if(NBFunction *kernel=ciKernelFunction(self,name)){if(error)*error=nil;return (id<MTLFunction>)kernel;}\n'
+              ' if(!name){if(error)*error=nbError(@"a function name is required");return nil;}\n'
+              ' if(!values)values=[MTLFunctionConstantValues new];\n'
+              ' if(!values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {\n'
+              '  if(id<MTLFunction> plain=[self newFunctionWithName:name]){if(error)*error=nil;return plain;}\n'
+              '  if(error)*error=nbError(@"unqualified function constant values");return nil;\n'
+              ' }',
+          )
           replace_once(
               "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
               '- (id<MTLFunction>)newFunctionWithName:(NSString *)name {\n'
@@ -1328,6 +1363,37 @@ jobs:
               '}\n'
               '- (id<MTLFunction>)newFunctionWithName:(NSString *)name {\n'
               ' const uint64_t functionBegan=nowUs();',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {\n'
+              ' const uint8_t *file=library.bytes;const char *wanted=name.UTF8String;\n'
+              ' if(!file || !wanted || library.length<88 || file[10]!=1)return nil;\n'
+              ' NBFunction *found=nil;\n'
+              ' forEachLibraryEntry(library,[&](const std::string &entry,int type) {\n'
+              '  if(entry!=wanted)return true;\n'
+              '  if(type==5) {\n'
+              '   found=[NBFunction new];found.name=name;found.sourceName=name;found.functionType=(MTLFunctionType)4;found.library=library;\n'
+              '  }\n'
+              '  return false;\n'
+              ' });\n'
+              ' return found;\n'
+              '}',
+              'static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {\n'
+              ' const uint8_t *file=library.bytes;const char *wanted=name.UTF8String;\n'
+              ' if(!file || !wanted || library.length<88 || (file[10]!=1 && file[10]!=0))return nil;\n'
+              ' const int wantType=file[10]==1?5:4;\n'
+              ' const MTLFunctionType fnType=(MTLFunctionType)(file[10]==1?4:5);\n'
+              ' NBFunction *found=nil;\n'
+              ' forEachLibraryEntry(library,[&](const std::string &entry,int type) {\n'
+              '  if(entry!=wanted)return true;\n'
+              '  if(type==wantType) {\n'
+              '   found=[NBFunction new];found.name=name;found.sourceName=name;found.functionType=fnType;found.library=library;\n'
+              '  }\n'
+              '  return false;\n'
+              ' });\n'
+              ' return found;\n'
+              '}',
           )
           PY
 
