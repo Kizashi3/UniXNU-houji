@@ -234,7 +234,7 @@ def export_hjsprs(bundle: pathlib.Path, out_gz: pathlib.Path, volume_uuid: str, 
 
     uuid_bytes = volume_uuid.encode("ascii")[:36].ljust(36, b"\x00")
     hdr = struct.pack("<8sIIQII36s", MAGIC, 1, 4096, expected_bytes, len(runs), 0, uuid_bytes)
-    assert len(hdr) == 64
+    assert len(hdr) == 68
 
     with gzip.open(out_gz, "wb", compresslevel=9) as gz:
         gz.write(hdr)
@@ -282,7 +282,7 @@ def roundtrip_verify(out_gz: pathlib.Path, work_dir: pathlib.Path, expected_byte
         return open_bands[bidx]
 
     with gzip.open(out_gz, "rb") as gz:
-        hdr = gz.read(64)
+        hdr = gz.read(68)
         magic, ver, bsz, cbytes, rcnt, _, _ = struct.unpack("<8sIIQII36s", hdr)
         assert magic == MAGIC and ver == 1 and bsz == 4096 and cbytes == expected_bytes
         for _ in range(rcnt):
