@@ -133,6 +133,21 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
     for d in (target / "root", target / "root/Library", root_prefs):
         os.chmod(d, 0o755)
         os.chown(d, 0, 0)
+    lockdown_dir = target / "root/Library/Lockdown"
+    lockdown_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(lockdown_dir, 0o755)
+    os.chown(lockdown_dir, 0, 0)
+    ld_ark = lockdown_dir / "data_ark.plist"
+    ld_ark.write_bytes(plistlib.dumps({
+        "-UseRaptorCerts": True,
+        "-HasSiDP": True,
+        "-ProtocolVersion": "2",
+        "-DarkProductVersion": "16.7.16",
+        "-PairRecordProtectionClass": 4,
+        "-DeviceName": "iPhone",
+    }, fmt=plistlib.FMT_BINARY))
+    os.chmod(ld_ark, 0o644)
+    os.chown(ld_ark, 0, 0)
     for fn, vals in (
         ("com.apple.backboardd.plist", ca_prefs),
         (".GlobalPreferences.plist", {"CAEnableDeepFramebuffer": False, "ForceNoBuddy": True}),
@@ -175,51 +190,13 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
     }, fmt=plistlib.FMT_BINARY))
     for d in (ark, ark / "Library"):
         os.chmod(d, 0o755)
-        os.chown(d, 0, 0)
+        os.chown(d, MOBILE, MOBILE)
     os.chmod(internal, 0o755)
     os.chown(internal, MOBILE, MOBILE)
     os.chmod(meta, 0o644)
     os.chown(meta, 0, 0)
     os.chmod(internal / "data_ark.plist", 0o600)
     os.chown(internal / "data_ark.plist", MOBILE, MOBILE)
-
-    # Also seed the kernel-expected activation ark UUID and ManagedConfiguration LastMigratedBuild=20H392
-    for extra_ark_uuid in ("62339402-23CD-44D6-A850-53E6216F1EBC1",):
-        eark = target / "containers/Data/System" / extra_ark_uuid
-        eint = eark / "Library/internal"
-        eint.mkdir(parents=True, exist_ok=True)
-        emeta = eark / ".com.apple.mobile_container_manager.metadata.plist"
-        emeta.write_bytes(plistlib.dumps({
-            "MCMMetadataIdentifier": "com.apple.mobileactivationd",
-            "MCMMetadataUUID": extra_ark_uuid,
-            "MCMMetadataContentClass": 1,
-            "MCMMetadataSchemaVersion": 1,
-        }, fmt=plistlib.FMT_BINARY))
-        (eint / "data_ark.plist").write_bytes(plistlib.dumps({
-            "-ActivationState": "Activated",
-            "-BrickState": False,
-            "-BuildVersion": BUILD,
-            "-ProductVersion": "16.7.16",
-            "-DataMigrationCompleted": True,
-            "-PreSydroDataMigrationCompleted": True,
-        }, fmt=plistlib.FMT_BINARY))
-        for d in (eark, eark / "Library"):
-            os.chmod(d, 0o755)
-            os.chown(d, 0, 0)
-        os.chmod(eint, 0o755)
-        os.chown(eint, MOBILE, MOBILE)
-        os.chmod(emeta, 0o644)
-        os.chown(emeta, 0, 0)
-        os.chmod(eint / "data_ark.plist", 0o600)
-        os.chown(eint / "data_ark.plist", MOBILE, MOBILE)
-
-    mc_root = target / "containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles"
-    mc_pub = mc_root / "Library/ConfigurationProfiles/PublicInfo"
-    mc_pub.mkdir(parents=True, exist_ok=True)
-    mc_meta = mc_pub / "MCMeta.plist"
-    mc_meta.write_bytes(plistlib.dumps({"LastMigratedBuild": BUILD}, fmt=plistlib.FMT_BINARY))
-    os.chmod(mc_meta, 0o644)
-    os.chown(mc_meta, 0, 0)
 
     # Populate /private/var/ngpu/launchd with stock 20H392 LaunchDaemons (including
     # com.apple.mobileactivationd.plist) + com.houji.vktest.plist probe marker so
@@ -436,6 +413,8 @@ def roundtrip_verify(out_gz: pathlib.Path, work_dir: pathlib.Path, expected_byte
         assert bb.get("CAEnableDeepFramebuffer") is False
         gp = plistlib.loads((mnt / "mobile/Library/Preferences/.GlobalPreferences.plist").read_bytes())
         assert gp.get("CAEnableDeepFramebuffer") is False and gp.get("ForceNoBuddy") is True
+        st_ark = os.stat(mnt / "containers/Data/System/3F2A9C1E-5B7D-4A62-9E10-8C4D6B2F77A1")
+        assert st_ark.st_uid == MOBILE and st_ark.st_gid == MOBILE, f"Bad ark owner: {st_ark.st_uid}:{st_ark.st_gid}"
         for lp in ("ngpu/launchd/com.apple.mobileactivationd.plist", "ngpu/launchd/com.houji.vktest.plist"):
             st_lp = os.stat(mnt / lp)
             assert st_lp.st_uid == 0 and st_lp.st_gid == 0, f"Bad owner on {lp}: {st_lp.st_uid}:{st_lp.st_gid}"
