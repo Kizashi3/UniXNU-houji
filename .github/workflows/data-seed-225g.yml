@@ -1,0 +1,54 @@
+name: houji 225 GiB sparse Data seed
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/houji-m2v-120hz]
+    paths:
+      - ".github/workflows/data-seed-225g.yml"
+      - "scripts/make-data-seed-225g.py"
+
+permissions:
+  contents: write
+
+jobs:
+  seed:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build and round-trip verify 225 GiB sparse APFS Data seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          exec > >(tee /tmp/seed225g.log) 2>&1
+          SRC="$RUNNER_TEMP/system-source"
+          mkdir -p "$SRC/ipsw/20H392"
+          STAGE="$RUNNER_TEMP/fwstage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+          gh release download fw-cache-20H392 --repo "$GITHUB_REPOSITORY" --dir "$STAGE"
+          python3 scripts/merged-root-fwcache.py unpack "$STAGE" "$SRC"
+          rm -rf "$STAGE"
+          DMG="$SRC/ipsw/20H392/087-86698-044.dmg"
+          ls -la "$DMG"
+          MNT="$RUNNER_TEMP/os-mount"
+          mkdir -p "$MNT"
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"
+          OUT="$RUNNER_TEMP/data-seed-225g"
+          sudo "$(command -v python3)" scripts/make-data-seed-225g.py             --os-mount "$MNT" --output "$OUT" --size-gib 225
+          hdiutil detach "$MNT" || true
+          ls -lh "$OUT"
+
+      - name: Publish 225 GiB sparse Data seed release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          TAG="data-seed-225g-${{ github.run_number }}"
+          OUT="$RUNNER_TEMP/data-seed-225g"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY"             --title "houji 225 GiB sparse Data seed #${{ github.run_number }}"             --notes "Fresh 225 GiB (241.59 GB) APFS OwnerData sparse seed, fsck_apfs round-trip verified" || true
+          gh release upload "$TAG" "$OUT/owner-data-225g.hjsprs.gz" "$OUT/seed-225g.json" /tmp/seed225g.log             --repo "$GITHUB_REPOSITORY" --clobber
