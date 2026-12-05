@@ -1,0 +1,157 @@
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -939,6 +939,117 @@
+ }
+ 
+ 
++/*
++ * Houji dual-volume storage reporting:
++ *   "/" (win[0], read-only APFS root) and "/private/var" (win[1], writable
++ *   225 GiB APFS Data) live in separate md containers instead of a single
++ *   iPhone APFS container.  About queries getattrlist("/private/var",
++ *   ATTR_VOL_SIZE), while iPhone Storage queries getattrlist("/",
++ *   ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE).  Report 256 GB nominal total on
++ *   both mountpoints once the expanded "/private/var" container is mounted,
++ *   and mirror "/private/var"'s real writable free/avail bytes onto "/" so
++ *   both UIs show 256 GB total and true writable free space without altering
++ *   statfs(), APFS allocation, or "/private/var" free/avail reporting.
++ */
++#define HOUJI_REPORTED_DISK_BYTES       (256000000000ULL)
++#define HOUJI_MIN_DATA_VOL_BYTES        (100000000000ULL)
++
++struct houji_data_vol_info {
++	mount_t  root_mnt;
++	uint64_t free_bytes;
++	uint64_t avail_bytes;
++	int      found;
++};
++
++static int
++houji_find_data_vol_cb(mount_t mp, void *arg)
++{
++	struct houji_data_vol_info *info = (struct houji_data_vol_info *)arg;
++	struct vfs_attr data_vs;
++
++	if (mp == NULL || mp == info->root_mnt) {
++		return VFS_RETURNED;
++	}
++	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") != 0) {
++		return VFS_RETURNED;
++	}
++
++	VFSATTR_INIT(&data_vs);
++	VFSATTR_WANTED(&data_vs, f_bsize);
++	VFSATTR_WANTED(&data_vs, f_blocks);
++	VFSATTR_WANTED(&data_vs, f_bfree);
++	VFSATTR_WANTED(&data_vs, f_bavail);
++	if (vfs_getattr(mp, &data_vs, vfs_context_kernel()) == 0 &&
++	    VFSATTR_IS_SUPPORTED(&data_vs, f_blocks) &&
++	    VFSATTR_IS_SUPPORTED(&data_vs, f_bfree) &&
++	    VFSATTR_IS_SUPPORTED(&data_vs, f_bavail)) {
++		uint64_t bsize = VFSATTR_IS_SUPPORTED(&data_vs, f_bsize) ?
++		    (uint64_t)data_vs.f_bsize : (uint64_t)mp->mnt_devblocksize;
++		if (bsize > 0) {
++			uint64_t total = bsize * (uint64_t)data_vs.f_blocks;
++			if (total >= HOUJI_MIN_DATA_VOL_BYTES &&
++			    total < HOUJI_REPORTED_DISK_BYTES) {
++				uint64_t free_b = bsize * (uint64_t)data_vs.f_bfree;
++				uint64_t avail_b = bsize * (uint64_t)data_vs.f_bavail;
++				if (free_b > HOUJI_REPORTED_DISK_BYTES) {
++					free_b = HOUJI_REPORTED_DISK_BYTES;
++				}
++				if (avail_b > HOUJI_REPORTED_DISK_BYTES) {
++					avail_b = HOUJI_REPORTED_DISK_BYTES;
++				}
++				info->free_bytes = free_b;
++				info->avail_bytes = avail_b;
++				info->found = 1;
++			}
++		}
++	}
++	return VFS_RETURNED_DONE;
++}
++
++static void
++houji_adjust_vol_space(mount_t mnt, attrgroup_t volattr,
++    struct vfs_attr *vsp, uint64_t *size_p,
++    uint64_t *free_p, uint64_t *avail_p)
++{
++	mount_t root_mnt;
++
++	if (mnt == NULL || rootvnode == NULL) {
++		return;
++	}
++	root_mnt = rootvnode->v_mount;
++	if (root_mnt == NULL) {
++		return;
++	}
++
++	if (mnt == root_mnt) {
++		struct houji_data_vol_info info = {
++			.root_mnt = root_mnt,
++			.free_bytes = 0,
++			.avail_bytes = 0,
++			.found = 0,
++		};
++		vfs_iterate(0, houji_find_data_vol_cb, &info);
++		if (info.found) {
++			*size_p = HOUJI_REPORTED_DISK_BYTES;
++			*free_p = info.free_bytes;
++			*avail_p = info.avail_bytes;
++		}
++		return;
++	}
++
++	if ((volattr & ATTR_VOL_SIZE) != 0 &&
++	    strcmp(mnt->mnt_vfsstat.f_mntonname, "/private/var") == 0 &&
++	    VFSATTR_IS_SUPPORTED(vsp, f_bsize) &&
++	    VFSATTR_IS_SUPPORTED(vsp, f_blocks) &&
++	    vsp->f_bsize > 0) {
++		uint64_t actual = (uint64_t)vsp->f_bsize * (uint64_t)vsp->f_blocks;
++		if (actual >= HOUJI_MIN_DATA_VOL_BYTES &&
++		    actual < HOUJI_REPORTED_DISK_BYTES) {
++			*size_p = HOUJI_REPORTED_DISK_BYTES;
++		}
++	}
++}
++
+ static int
+ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+     user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
+@@ -1436,17 +1547,25 @@
+ 		ATTR_PACK_CAST(&ab, uint32_t, vs.f_signature);
+ 		ab.actual.volattr |= ATTR_VOL_SIGNATURE;
+ 	}
+-	if (alp->volattr & ATTR_VOL_SIZE) {
+-		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_blocks);
+-		ab.actual.volattr |= ATTR_VOL_SIZE;
+-	}
+-	if (alp->volattr & ATTR_VOL_SPACEFREE) {
+-		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bfree);
+-		ab.actual.volattr |= ATTR_VOL_SPACEFREE;
+-	}
+-	if (alp->volattr & ATTR_VOL_SPACEAVAIL) {
+-		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bavail);
+-		ab.actual.volattr |= ATTR_VOL_SPACEAVAIL;
++	if (alp->volattr & (ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL)) {
++		uint64_t houji_vol_size = (uint64_t)vs.f_bsize * (uint64_t)vs.f_blocks;
++		uint64_t houji_vol_free = (uint64_t)vs.f_bsize * (uint64_t)vs.f_bfree;
++		uint64_t houji_vol_avail = (uint64_t)vs.f_bsize * (uint64_t)vs.f_bavail;
++
++		houji_adjust_vol_space(mnt, alp->volattr, &vs,
++		    &houji_vol_size, &houji_vol_free, &houji_vol_avail);
++		if (alp->volattr & ATTR_VOL_SIZE) {
++			ATTR_PACK_CAST(&ab, off_t, houji_vol_size);
++			ab.actual.volattr |= ATTR_VOL_SIZE;
++		}
++		if (alp->volattr & ATTR_VOL_SPACEFREE) {
++			ATTR_PACK_CAST(&ab, off_t, houji_vol_free);
++			ab.actual.volattr |= ATTR_VOL_SPACEFREE;
++		}
++		if (alp->volattr & ATTR_VOL_SPACEAVAIL) {
++			ATTR_PACK_CAST(&ab, off_t, houji_vol_avail);
++			ab.actual.volattr |= ATTR_VOL_SPACEAVAIL;
++		}
+ 	}
+ 	if (alp->volattr & ATTR_VOL_SPACEUSED) {
+ 		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bused);
