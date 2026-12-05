@@ -12,6 +12,8 @@ on:
       - codex/houji-m2v-120hz
     paths-ignore:
       - ".github/workflows/data-seed-2g.yml"
+      - ".github/workflows/data-seed-225g.yml"
+      - "scripts/make-data-seed-225g.py"
       - "scripts/make-data-seed.py"
       - "scripts/seed-skip-setup.py"
       - ".github/workflows/houji-m2v-userland.yml"
