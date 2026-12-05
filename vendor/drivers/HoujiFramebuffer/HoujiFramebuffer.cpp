@@ -2492,50 +2492,74 @@ houjiTouchBitBang(void)
 		    frame[4 + i], frame[5 + i], frame[6 + i], frame[7 + i]);
 	}
 
-	unsigned idle = 0, touch = 0;
+	volatile uint32_t *irq_io = (volatile uint32_t *)(tlmm + 0x1000ULL * 162 + 4);
+	unsigned idle = 0, touch = 0, quietPolls = 0, idleTick = 0;
 	unsigned lastFinger = 0, lastX = 0, lastY = 0;
-	bool lastDown = false;
+	bool lastDown = false, nativeDown = false;
 	for (unsigned n = 0; ; n++) {
-		memset(frame, 0xcc, 128);
-		houjiTouchFastRead(tlmm, frame, sizeof(frame));
-		if (frame[0] == 0xa5) {
-			unsigned len = frame[2] | ((unsigned)frame[3] << 8);
-			if (frame[1] == 0x11) {
-				touch++;
-				unsigned active = len > 17 ? frame[4 + 17] : 0;
-				if (touch <= 4) {
-					HOUJI_FB_LOG("touch v46: TOUCH%u len=%u active=%u", touch, len, active);
+		const bool isIdleMode = (quietPolls >= 250u) && !lastDown && !nativeDown;
+		bool doRead = true;
+		if (isIdleMode) {
+			/* Idle after 500 ms untouched: monitor active-low ATTN (GPIO 162) at 125 Hz,
+			 * running full SPI bit-bang immediately on ATTN LOW or every 32 ms failsafe. */
+			if ((*irq_io & 1u) != 0u) {
+				if ((++idleTick & 3u) != 0u) {
+					doRead = false;
 				}
-				if (useNativeTouch) {
-					houji_native_touch_report(frame, sizeof(frame));
-				} else if (len >= 27 && active > 0) {
-					unsigned finger = frame[4 + 18] & 0x0fu;
-					unsigned x = frame[4 + 19] | ((unsigned)frame[4 + 20] << 8);
-					unsigned y = frame[4 + 21] | ((unsigned)frame[4 + 22] << 8);
-					unsigned sx = x * 1079u / 1199u;
-					unsigned sy = y * 2399u / 2669u;
-					lastFinger = finger;
-					lastX = sx;
-					lastY = sy;
-					lastDown = true;
-					sweet_hid_touch((int)finger, 1, (int)sx, (int)sy);
-					HOUJI_FB_LOG("touch v46: HID down f=%u raw=%u,%u scaled=%u,%u",
-					    finger, x, y, sx, sy);
-				} else if (lastDown) {
-					sweet_hid_touch((int)lastFinger, 0, (int)lastX, (int)lastY);
-					HOUJI_FB_LOG("touch v46: HID up f=%u", lastFinger);
-					lastDown = false;
-				}
-			} else if (frame[1] != 0x00 && frame[1] != 0xc0) {
-				HOUJI_FB_LOG("touch v46: report%u code=%02x len=%u", n, frame[1], len);
-			} else if (frame[1] == 0x00) {
-				idle++;
-				if ((idle & 0xfffu) == 0) {
-					HOUJI_FB_LOG("touch v46: idle=%u touch=%u", idle, touch);
+			} else {
+				idleTick = 0;
+			}
+		}
+		if (doRead) {
+			memset(frame, 0xcc, 128);
+			houjiTouchFastRead(tlmm, frame, sizeof(frame));
+			if (frame[0] == 0xa5) {
+				unsigned len = frame[2] | ((unsigned)frame[3] << 8);
+				if (frame[1] == 0x11) {
+					touch++;
+					quietPolls = 0;
+					idleTick = 0;
+					unsigned active = len > 17 ? frame[4 + 17] : 0;
+					if (touch <= 4) {
+						HOUJI_FB_LOG("touch v46: TOUCH%u len=%u active=%u", touch, len, active);
+					}
+					if (useNativeTouch) {
+						nativeDown = (active > 0);
+						houji_native_touch_report(frame, sizeof(frame));
+					} else if (len >= 27 && active > 0) {
+						unsigned finger = frame[4 + 18] & 0x0fu;
+						unsigned x = frame[4 + 19] | ((unsigned)frame[4 + 20] << 8);
+						unsigned y = frame[4 + 21] | ((unsigned)frame[4 + 22] << 8);
+						unsigned sx = x * 1079u / 1199u;
+						unsigned sy = y * 2399u / 2669u;
+						lastFinger = finger;
+						lastX = sx;
+						lastY = sy;
+						lastDown = true;
+						sweet_hid_touch((int)finger, 1, (int)sx, (int)sy);
+						HOUJI_FB_LOG("touch v46: HID down f=%u raw=%u,%u scaled=%u,%u",
+						    finger, x, y, sx, sy);
+					} else if (lastDown) {
+						sweet_hid_touch((int)lastFinger, 0, (int)lastX, (int)lastY);
+						HOUJI_FB_LOG("touch v46: HID up f=%u", lastFinger);
+						lastDown = false;
+					}
+				} else if (frame[1] != 0x00 && frame[1] != 0xc0) {
+					quietPolls = 0;
+					idleTick = 0;
+					HOUJI_FB_LOG("touch v46: report%u code=%02x len=%u", n, frame[1], len);
+				} else if (frame[1] == 0x00) {
+					idle++;
+					if (quietPolls < 250u) {
+						quietPolls++;
+					}
+					if ((idle & 0xfffu) == 0) {
+						HOUJI_FB_LOG("touch v46: idle=%u touch=%u", idle, touch);
+					}
 				}
 			}
 		}
-		IOSleep(2);
+		IOSleep((quietPolls >= 250u && !lastDown && !nativeDown) ? 8 : 2);
 	}
 	if (useNativeTouch) {
 		houji_native_touch_release();
