@@ -2471,7 +2471,7 @@ index 0000000..682a883
 +    if(!s->quarantine)s->active=0;return !s->quarantine;
 +}
 +static inline int gwc_remote(struct gwc_state *s,const struct gwc_io *io,struct gwc_ring *r,uint32_t *slot) {
-+    io->sync(io->context,r->remote,4,0);uint32_t v=gwq_u32(io->memory+r->remote);
++    io->sync(io->context,r->remote,4,0);uint32_t v=__atomic_load_n((const volatile uint32_t *)(const void *)(io->memory+r->remote),__ATOMIC_ACQUIRE);
 +    if(v>=r->count*r->entry || v%r->entry) {
 +        s->invalid_cursor_register=r->reg;
 +        s->invalid_cursor_value=v;
@@ -2544,7 +2544,7 @@ new file mode 100644
 index 0000000..21c841a
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_dp.h
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,813 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 bounded single-station data transport. Hardware field definitions
 + * are from Linux v6.12 ath12k/{hal,hal_desc,hal_tx,hal_rx,dp,dp_rx,dp_tx}.
@@ -2624,6 +2624,7 @@ index 0000000..21c841a
 +    /* First rejected REO completion, kept for the diagnostic report. */
 +    uint32_t rx_fail_hi,rx_fail_lo;
 +    uint32_t rx_fail_off;unsigned diag;
++    unsigned fail_ring,fail_site,fail_head,fail_tail,fail_logged;uint32_t fail_words;
 +    /* Bit per gwd_rx_msdu rejection reason, reported by the probe. */
 +    unsigned rx_drop_mask;
 +    unsigned rx_data_seen,rx_data_protected,rx_error_ring_packets;
@@ -2694,14 +2695,18 @@ index 0000000..21c841a
 +static inline void gwd_address(uint8_t *p,uint64_t pa,unsigned rbm,uint32_t cookie) {
 +    gwq_w32(p,(uint32_t)pa);gwq_w32(p+4,(uint32_t)(pa>>32)|(rbm<<8)|(cookie<<12));
 +}
++static inline void gwd_note_ptr(struct gwd_state *s,const struct gwd_ring *r,unsigned site,uint32_t words) {
++    if(!s->error){s->fail_ring=r->id;s->fail_site=site;s->fail_words=words;s->fail_head=r->head;s->fail_tail=r->tail;}
++}
 +static inline int gwd_ring_remote(struct gwd_state *s,const struct gwd_io *io,struct gwd_ring *r,unsigned *slot) {
-+    io->sync(io->context,r->remote,4,0);uint32_t words=gwq_u32(io->memory+r->remote);
-+    if(words>=r->count*r->entry || words%r->entry)return gwd_fail(s,GWD_POINTER);
++    io->sync(io->context,r->remote,4,0);
++    uint32_t words=__atomic_load_n((const volatile uint32_t *)(const void *)(io->memory+r->remote),__ATOMIC_ACQUIRE);
++    if(words>=r->count*r->entry || words%r->entry){gwd_note_ptr(s,r,1,words);return gwd_fail(s,GWD_POINTER);}
 +    *slot=words/r->entry;return 0;
 +}
 +static inline void gwd_ring_publish(const struct gwd_io *io,struct gwd_ring *r) {
 +    unsigned value=(r->dst?r->tail:r->head)*r->entry;
-+    if(r->lmac){gwq_w32(io->memory+r->host,value);io->sync(io->context,r->host,4,1);}
++    if(r->lmac){__atomic_store_n((volatile uint32_t *)(void *)(io->memory+r->host),value,__ATOMIC_RELEASE);io->sync(io->context,r->host,4,1);}
 +    else io->write(io->context,r->ptr+(r->dst?4:0),value);
 +}
 +static inline void gwd_layout(struct gwd_state *s) {
@@ -2716,8 +2721,8 @@ index 0000000..21c841a
 +        4096,2048,2048,1024,1024,1024,1024,128,32768,64,128,2048};
 +    static const unsigned entries[GWD_RINGS]={8,8,8,8,8,8,8,8,2,2,2,2,2,8,8,8,2,8,12,28};
 +    static const unsigned ids[GWD_RINGS]={24,128,1,25,130,26,132,16,5,0,0,1,1,7,131,0,120,121,20,21};
-+    static const uint32_t descs[GWD_RINGS]={0x4F0800,0x4F4800,0x470000,0x5F8800,0x6F8800,
-+        0x6FC800,0x7FC800,0x7FCC00,0x10000,0x18000,0x1C000,0x28000,0x2A000,0x20000,0x804C00,0x805C00,
++    static const uint32_t descs[GWD_RINGS]={0x4F0800,0x4F4800,0x470000,0x5F4800,0x5F8800,
++        0x6F8800,0x6FC800,0x7FC800,0x10000,0x18000,0x1C000,0x28000,0x2A000,0x20000,0x7FCC00,0x804C00,
 +        0x30000,0x4F0000,0x805C00,0x807400};
 +    for(unsigned i=0;i<GWD_RINGS;i++) {
 +        struct gwd_ring *r=&s->ring[i];r->reg=regs[i];r->ptr=ptrs[i];r->count=counts[i];r->entry=entries[i];
@@ -2879,7 +2884,7 @@ index 0000000..21c841a
 +    struct gwd_ring *r=&s->ring[GWD_REFILL];unsigned remote=0;
 +    if(slot>=GWD_RX_COUNT || s->rx_owned[slot] || gwd_ring_remote(s,io,r,&remote))return gwd_fail(s,GWD_COOKIE);
 +    unsigned consumed=(remote-r->tail)&(r->count-1),pending=(r->head-r->tail)&(r->count-1);
-+    if(consumed>pending)return gwd_fail(s,GWD_POINTER);r->tail=remote;
++    if(consumed>pending){gwd_note_ptr(s,r,2,remote);return gwd_fail(s,GWD_POINTER);}r->tail=remote;
 +    unsigned next=(r->head+1)&(r->count-1);if(next==remote)return GWD_FULL;
 +    /* Reuse a generation only after a real DMA completion returned this slot.
 +     * The hardware cookie is 20 bits; exhausting it must not stop networking. */
@@ -2975,7 +2980,7 @@ index 0000000..21c841a
 +    if(!s->authorized && !eapol){s->diag=0x15;return GWD_NOT_READY;}
 +    struct gwd_ring *r=&s->ring[GWD_TCL];unsigned tail=0;if(gwd_ring_remote(s,io,r,&tail))return (int)s->error;
 +    unsigned consumed=(tail-r->tail)&(r->count-1),pending=(r->head-r->tail)&(r->count-1);
-+    if(consumed>pending)return gwd_fail(s,GWD_POINTER);r->tail=tail;
++    if(consumed>pending){gwd_note_ptr(s,r,3,tail);return gwd_fail(s,GWD_POINTER);}r->tail=tail;
 +    unsigned next=(r->head+1)&(r->count-1);if(next==tail)return GWD_FULL;
 +    unsigned slot;for(slot=0;slot<GWD_TX_COUNT;slot++)if(!s->tx_owned[slot])break;if(slot==GWD_TX_COUNT)return GWD_FULL;
 +    uint32_t cookie=(s->tx_cookie[slot]?s->tx_cookie[slot]+GWD_TX_COUNT:GWD_TX_COUNT+slot)&0xfffff;
@@ -3116,7 +3121,7 @@ index 0000000..21c841a
 +    } while(gwq_u32(next) || (gwq_u32(next+4)&255));
 +    struct gwd_ring *r=&s->ring[GWD_LINK_RELEASE];unsigned remote;
 +    if(gwd_ring_remote(s,io,r,&remote))return (int)s->error;
-+    if(((remote-r->tail)&(r->count-1))>((r->head-r->tail)&(r->count-1)))return gwd_fail(s,GWD_POINTER);
++    if(((remote-r->tail)&(r->count-1))>((r->head-r->tail)&(r->count-1))){gwd_note_ptr(s,r,4,remote);return gwd_fail(s,GWD_POINTER);}
 +    r->tail=remote;if(((remote-r->head-1)&(r->count-1))<nlinks)return GWD_FULL;
 +    for(unsigned i=0;i<nlinks;i++) {
 +        size_t at=r->desc+r->head*32;uint8_t *d=io->memory+at;gwd_zero(d,32);gwq_copy(d,links[i],8);
@@ -3137,7 +3142,7 @@ index 0000000..21c841a
 +    struct gwd_ring *r=&s->ring[GWD_REO_COMMAND];unsigned tail;
 +    if(s->reo_pending || (tag!=339 && tag!=283))return gwd_fail(s,GWD_ARGUMENT);
 +    if(gwd_ring_remote(s,io,r,&tail))return (int)s->error;
-+    if(((tail-r->tail)&(r->count-1))>((r->head-r->tail)&(r->count-1)))return gwd_fail(s,GWD_POINTER);
++    if(((tail-r->tail)&(r->count-1))>((r->head-r->tail)&(r->count-1))){gwd_note_ptr(s,r,5,tail);return gwd_fail(s,GWD_POINTER);}
 +    r->tail=tail;unsigned next=(r->head+1)&(r->count-1);if(next==tail)return GWD_FULL;
 +    size_t at=r->desc+r->head*r->entry*4;uint8_t *p=io->memory+at;gwd_zero(p,r->entry*4);
 +    s->reo_cmd_seq=(s->reo_cmd_seq+1)&0xffff;if(!s->reo_cmd_seq)s->reo_cmd_seq=1;
@@ -3170,7 +3175,7 @@ index 0000000..21c841a
 +        if(now-s->reo_since>=GWD_REO_TIMEOUT_MS)return gwd_fail(s,GWD_TIMEOUT);
 +        struct gwd_ring *cmd=&s->ring[GWD_REO_COMMAND];unsigned tail;
 +        if(gwd_ring_remote(s,io,cmd,&tail))return (int)s->error;
-+        if(((tail-cmd->tail)&(cmd->count-1))>((cmd->head-cmd->tail)&(cmd->count-1)))return gwd_fail(s,GWD_POINTER);
++        if(((tail-cmd->tail)&(cmd->count-1))>((cmd->head-cmd->tail)&(cmd->count-1))){gwd_note_ptr(s,cmd,6,tail);return gwd_fail(s,GWD_POINTER);}
 +        cmd->tail=tail;
 +        /* Status and source-tail DMA writes may become visible separately. */
 +        if(!s->reo_ack || tail!=s->reo_consumed)return 0;
@@ -3218,7 +3223,7 @@ index 0000000..21c841a
 +        }
 +        struct gwd_ring *release=&s->ring[GWD_LINK_RELEASE];unsigned consumed;
 +        if(gwd_ring_remote(s,io,release,&consumed))return (int)s->error;
-+        if(((consumed-release->tail)&(release->count-1))>((release->head-release->tail)&(release->count-1)))return gwd_fail(s,GWD_POINTER);
++        if(((consumed-release->tail)&(release->count-1))>((release->head-release->tail)&(release->count-1))){gwd_note_ptr(s,release,7,consumed);return gwd_fail(s,GWD_POINTER);}
 +        release->tail=consumed;if(consumed!=release->head)drained=0;
 +        if(!drained) {
 +            if(now-s->reclaim_since>=GWD_REO_TIMEOUT_MS)return gwd_fail(s,GWD_TIMEOUT);
@@ -4075,7 +4080,7 @@ index 0000000..8e407ad
 +        unsigned count=ring?256:32,at=ring?GWM_DATA:GWM_CONTROL;
 +        unsigned ctx=GWM_ECA+ring*44;
 +        gwm_sync(b,ctx,44,0);
-+        uint64_t producer=gwm_u64(b->memory+ctx+28),base=b->dma_base+at;
++        uint64_t producer=(uint64_t)__atomic_load_n((const volatile uint32_t *)(const void *)(b->memory+ctx+28),__ATOMIC_ACQUIRE)|((uint64_t)__atomic_load_n((const volatile uint32_t *)(const void *)(b->memory+ctx+32),__ATOMIC_ACQUIRE)<<32),base=b->dma_base+at;
 +        unsigned next=gwm_ring_index(producer,base,count);
 +        if(next==count) return gwm_fail(b,s,GWM_EVENT_CORRUPT);
 +        while(s->ev_cons[ring]!=next && budget) {
@@ -4527,7 +4532,7 @@ new file mode 100644
 index 0000000..7ec2ae0
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,435 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
@@ -4775,6 +4780,7 @@ index 0000000..7ec2ae0
 +#include "houji_wifi_session_impl.h"
 +static void gn_work(houji_wifi_runtime *r) {
 +    if(!r->network_available)return;
++    if(r->dp.error && !r->dp.fail_logged){r->dp.fail_logged=1;IOLog("HOUJI WIFI DP-FAIL: err=%u site=%u ring=%u words=0x%x head=%u tail=%u rx=%u tx=%u diag=0x%x\n",r->dp.error,r->dp.fail_site,r->dp.fail_ring,r->dp.fail_words,r->dp.fail_head,r->dp.fail_tail,r->dp.rx_packets,r->dp.tx_packets,r->dp.diag);}
 +    gn_session_tick(r);
 +    gns_tick(r);
 +    gwt_tick(&r->station);
@@ -6828,7 +6834,7 @@ new file mode 100644
 index 0000000..c36f3e2
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,194 @@
 +/* Worker-only connection scheduling. A live profile is a volatile session
 + * credential, never a disk store. Explicit leave/power-off erases it. */
 +static void gn_forget_profile(houji_wifi_runtime *r) {
@@ -6982,7 +6988,12 @@ index 0000000..c36f3e2
 +       !r->station.tx_pending && !r->wmi.scanning && (r->reclaim_pending || r->dp.queues || r->join_pending==GWN_JOIN_LEAVE)) {
 +        int error=gwd_reo_reclaim(&r->dp,&r->dio,1);
 +        if(error==GWD_NOT_READY){r->reclaim_pending=1;return;}
-+        if(error){gn_join_failed(r,GWN_RESULT_FAILURE,(unsigned)error);return;}
++        if(error){
++            r->reclaim_pending=0;
++            if(r->dp.error)r->dp.queues=0;
++            if(r->join_pending)gn_join_failed(r,GWN_RESULT_FAILURE,(unsigned)error);
++            return;
++        }
 +        r->reclaim_pending=0;
 +    }
 +    if(r->join_pending==GWN_JOIN_LEAVE && r->station.phase==GWT_IDLE && !r->wmi.scanning && !r->reclaim_pending) {
