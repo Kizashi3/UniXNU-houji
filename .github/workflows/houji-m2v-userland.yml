@@ -9,6 +9,7 @@ on:
       - "scripts/make-data-seed-225g.py"
       - ".github/workflows/merged-root.yml"
       - "scripts/merged-root-*.py"
+      - "patches/xnu/**"
   workflow_dispatch:
     inputs:
       xcode:
