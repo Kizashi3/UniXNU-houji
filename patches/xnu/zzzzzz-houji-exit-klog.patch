@@ -22,7 +22,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +		printf("HOUJI-EXIT: pid %d %s ns %d code 0x%llx desc %s\n",
 +		    proc_getpid(p), p->p_comm, p->p_exit_reason->osr_namespace,
 +		    p->p_exit_reason->osr_code, houji_desc ? houji_desc : "none");
-+		if (p->p_exit_reason->osr_namespace == 2 && p->p_exit_reason->osr_code == 6 && task != TASK_NULL) {
++		if (p->p_exit_reason->osr_namespace == 2 && (p->p_exit_reason->osr_code == 6 || p->p_exit_reason->osr_code == 5 || p->p_exit_reason->osr_code == 4) && task != TASK_NULL) {
 +			extern void houji_sample_abort(const char *, int, task_t, thread_t);
 +			houji_sample_abort(p->p_comm, proc_getpid(p), task, self);
 +		}
