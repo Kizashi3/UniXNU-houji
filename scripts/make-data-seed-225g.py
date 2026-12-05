@@ -9,7 +9,10 @@ HJSPRS01 gzip archive (~5-20 MiB), and round-trip verifies reconstruction via a
 second clean sparsebundle + fsck_apfs -n before publishing.
 """
 import argparse
+import base64
 import gzip
+import sqlite3
+import time
 import hashlib
 import json
 import os
@@ -34,6 +37,167 @@ MINI = (
 )
 MAGIC = b"HJSPRS01"
 ZERO_4K = b"\x00" * 4096
+
+TCC_MEDIA_CLIENTS = (
+    ("kTCCServiceMediaLibrary", "com.apple.Preferences"),
+    ("kTCCServiceMediaLibrary", "com.apple.Music.MusicWidgets"),
+    ("kTCCServiceMediaLibrary", "com.apple.Music"),
+)
+
+TCC_DDL_SQL = """
+CREATE TABLE admin (key TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL);
+CREATE TABLE policies (    id        INTEGER    NOT NULL PRIMARY KEY,     bundle_id    TEXT    NOT NULL,     uuid        TEXT    NOT NULL,     display        TEXT    NOT NULL,     UNIQUE (bundle_id, uuid));
+CREATE TABLE active_policy (    client        TEXT    NOT NULL,     client_type    INTEGER    NOT NULL,     policy_id    INTEGER NOT NULL,     PRIMARY KEY (client, client_type),     FOREIGN KEY (policy_id) REFERENCES policies(id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE access (    service        TEXT        NOT NULL,     client         TEXT        NOT NULL,     client_type    INTEGER     NOT NULL,     auth_value     INTEGER     NOT NULL,     auth_reason    INTEGER     NOT NULL,     auth_version   INTEGER     NOT NULL,     csreq          BLOB,     policy_id      INTEGER,     indirect_object_identifier_type    INTEGER,     indirect_object_identifier         TEXT NOT NULL DEFAULT 'UNUSED',     indirect_object_code_identity      BLOB,     flags          INTEGER,     last_modified  INTEGER     NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),     PRIMARY KEY (service, client, client_type, indirect_object_identifier),    FOREIGN KEY (policy_id) REFERENCES policies(id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE access_overrides (    service        TEXT    NOT NULL PRIMARY KEY);
+CREATE TABLE expired (    service        TEXT        NOT NULL,     client         TEXT        NOT NULL,     client_type    INTEGER     NOT NULL,     csreq          BLOB,     last_modified  INTEGER     NOT NULL ,     expired_at     INTEGER     NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),     PRIMARY KEY (service, client, client_type));
+CREATE INDEX active_policy_id ON active_policy(policy_id);
+"""
+
+MEDIA_LIBRARY_USER_VERSION = 2050080
+MEDIA_LIBRARY_DDL_GZ_B64 = (
+    "H4sIAGsSFGsC/+0dXW/cNvL9foUuL9kAwSHt4Z6KHODYm9SI6/hsp9c+CVwtd1ewvqqPTba//mZI"
+    "SqIkijNKnCLt5aHxej0ckvPF+SJ7frs+u18H92evrtaBSDZNGqzUj7CIt8Hl9f36zfo2uLm9/Ons"
+    "9tfg7frX5wbqfv3LfXD9Dv57f3UVXKxfn72/ug+ePn0eVHlZhz2QGRCKso6reoB2MvzF86CURSkr"
+    "mdWijo8yjGuZkmP2Zd4UcbYPH+QpeHX17tXzIEryZhtWgKWpvGObSpZhCZNley9cEj9IjVB64USS"
+    "hFGeFnECOPPMP/lOAs6mTAyhKimqPAuzJt3IkpgFSXqSwg/2IGURJnkkEiYYh2IT6LBU6+YOioAq"
+    "dSnirPbPI4oi3IpatBzNQSbirAqjRFRVjJg+5OWDFwUMl2GRiBOQmSaDJQphXIVbWYIE+iWvOmVR"
+    "SEhnv175sQCcMotkKI4CJGST+IVpJ455CSrAkDu11RaeWHSdl5JeNSpQEm9KUZ4QeF7hNWiTAbXK"
+    "CrbJGPTsh7+d25ZHqbm2EMHK+mXeCtkjCFs0BkVFAzZUYSZSSQ0eg36etWGR/lNM4F9J0/+USvXH"
+    "6ot9pLYHNqUxgzGc43uoM9/E/qsQ+8Wi82fWlbHYo2OVg0UOVu2neXHvYAlRH8B9npj/30kwLbJj"
+    "Du5lVspgpX6Ec6zTQPN8+8ajL8qjCDR5n5cn0DLzaZZTHeiQWe+vL//zfj3Gq0+BJM4eglX/eRZ3"
+    "Gxd1aMf4NqKSihgYaAWrwa+zWAtRH/xolUjIj0Bb44rOmpg6rhPSgeyBwEbGVQSMa7LayzKYOnrg"
+    "wOU1CEIdpzJMqwD2cOUEI8PEjobzW9nFCRwC8e/+MwCEUe7B/rdaCVGUaLYxnDLqZx5u8pwRsaX5"
+    "Nt7FxCGSym0swoc4I84aCBtB2zkh/hA0TORR+hUetqdiRmArnqT+hWyK1J/EkFkMRoByAPI0hTWO"
+    "DqtWvGQVlXHRsXLwDahGBxjlSSIj9e10TJQXpzLeH9pJCpltkR5mgdFBRg9V49+My3D4JE/xkQJG"
+    "n8cvpcAIjPZDGnKUROAApvlRdrTnAjO02DGIkQEC2YODLC+3XjinbcPjpqJsGzcvlkm5xaNLGXS/"
+    "aucfsiQXyGbYIyp463MpnilCKX3yYrFgSxlJgrYHUYUbKTOTBOImi2i46iEuCg6giCJZVQQk2slE"
+    "lH6dwim5VLJgGVQqQepQ4JR5TgWRVGuB6IPnEG+B1X7hP4DvnYWbExwQdR7CMZM8ShrWggOLJbI9"
+    "wYFPyP05psBw7o8PqGaUHPWRUHITlyNMzMkZdlEXC3ri5M+DotolmL3gQO9KOKgpyKIpgSngER5i"
+    "HHRaDF/nD4TsToaUsrNxhSgFqIZJN6o9VmIvqFWkoo4Os3j4+RZGKuGQg/ZWB1EqkSftE7iaYbth"
+    "DkdJxwwMo7JPxNQtJUDomCN2Io2TExdanaN5Dd6QpILAzq+oSECQ53qXl6RaISwLJPyecXax2KNA"
+    "S5lIEhJiIFlm4JfsG5OjmVSsRFmj/2TXsBT3P3YD9O+7BO3Y4Csl6nJB+rDXiiWjxiHmzEZLcBQm"
+    "AefAtzsWBZ4MSQzHKUU5hM1LUq1aMKoOgdrstgnuAa1PVkD8SflvVbPpQwT+eYAGe4NRKgQHRQ5x"
+    "X1ifCklpWioqEClgH+gGTNNkkkjWCAwakdcmpJ/fs9iCctZxpR3oJot/a+SSEZzlmwx7UxghNAEj"
+    "I9cJHr6smTlXmMhmCsPQZ2F6atOpjMUshdfFAEZJ4xOE4pMS2p1kLxBYzQE+PBq/DJncbUrUdRlv"
+    "GsJr68YlEERHFWuU04Fr56V8OJ1YwcNG+CVxE6vUBsGPfCsjBtsUGIgpCYkFDtoZUFD9IbJtSkHK"
+    "vvwtVKncNk9hSGAyI6JIIO4KD7IpQWdj1JJd7k/AmCEyg92hcG0lsGDhEEzIsoZA0F+HOzDkeLCh"
+    "Gh/IQPYIgXNOBHKJTmsf86RJO8aAnRApTKvZPxuugZ1V+UoiqgMdKmgovYIwQ6Yk8e/agstMlns/"
+    "ScEZ2wNBKpWbikudpVqqO5pShOIooPC3BpZXnyiLXGLFICFZBP5XUWNGEMt6XsPNbvWRRVyBtvkt"
+    "Yia1H0Z4Ep1xGmVF50ek+TGWWnfmgXDnIlHOYm0yvSSl0HZgZpwokSrjlkBw3Yi9ZIDq1DmYG/mR"
+    "D72lPCS1Ut4yOmjuSrRkhSyTZ2C7I+nTBgmdfiipiKddGRde5U1SmvWHpGLzRtW6vM7xIf8Q6kIL"
+    "dRS1mrQIMGxzypRqmTHAf70cKjULtEggrN7tIEKRPXcg3Kv66gkccGlM5drzBLzpSBRiE5OmDOdc"
+    "PIBvKRG6y+X44ynN5QWrWD5AuXxYIyVKpAiMYXYlS3BDiXW3wBEED0xQgxfzDDkQf1lXHJwUENaT"
+    "mTwFZYqNxMGDgLo/lwOoe4AYkF0jBXd6GreTIA9HsniBfQH8nhLVV6qbSszHecxbdCbhGIgrzF1w"
+    "/FoZRqUUNScrw6p7cssUhL3CPzNsFGb+PmQ+oO8UkNzGNRnZFgKPFLLdomXDNtQ1XtJeo+uTN6Dq"
+    "MsXEm2Tk/BilCYCK9+C/4rZMsqKzbX4OTUqqX67Axa2HVCn69vIokka74jTr9RCgwi5P2LDbEwhW"
+    "HDERx4lKB/Ggdf2Zs8tMVePDPEtOPNRJnNJd0wpYQdJ6bwNzKa2hkUMcVpYSMyZy4RwR1pLKuG05"
+    "VLLGMgJmui3jVgJYsGTLwFrKAuwiGj1iv4cGnCSdtal41V4zhKgTxImcdgMNjCSm4sRRslJ2JeZo"
+    "07yWLKOCSgtBP6clRZ9InPzkEDoUkcoFgOe+l34rkpfxPuQfQaYYqJOJWzoo7pKDDKnQwPsk30Do"
+    "wcg5YgVLEn6YWSmY72aTEMapgz3GVUzxvQM2CdsNq/EVOYWBGzjhrPPEZGGb+gAjFlzeMCOYAYxj"
+    "Fg5V0zgLsSQrq0OI7V/lkUiTmOZfoRLpSuYwl8RJEmPhmdNOYwlQf5jyx+CRyhjzp24K7Up7R5lt"
+    "sRYzbMmZzx7Zg7iR8WiYZaXE3m98x0NZ6sLvo0fFNQVwVgufHmWKwCGYNt/ZMb17RmrqQWTbRD7u"
+    "zRGVIWngQG65RWek1Mr7Wiuv0U+dOKmoHng3NVWKxBemfam7B2Q6YDY+hEgccHOCRFZTOWILl/bv"
+    "9ZOrOaz4iLMuZjhF2z7d3z2a08b/zL9we6Q/knfvyun/cIhe5FW8sKAQ/nR1ISC2FZW8KfMCS8ay"
+    "Clad7A5rCsp7x+/HaLYbnUVfwYfZ3RZlnKI+O3fd0leHY3YThjNJ7klcd83GUd/YsYk3JigozacJ"
+    "C3Vtg8q9DEogLjy6MEqjYbQZt63JLGAzr8dQ6oYRU7dl1epVGQwPHKvgyxg4JgkevjX2j6HTiXcZ"
+    "uk9O2hhwSti3MpH0VSxRURdm9FJou9FahX55o9HPHLeBlBjm2S7eg0TMVepMO3f7Rz0RbnAnmkS1"
+    "S2MRFT76t4K+Khd2VnzNmlNZCwWzmjbuDxbfUYC+TzDep7thliHq1OKrOAUZhcNSmTJiA7PI2uYv"
+    "3Sm5Gv7qSfwbuCpvyohRjenwkmUbnloYMLY4O9Y7XJQ98wD9RN43EqKeEdkeedVsanV2KuQybidr"
+    "MO6fN4LLdJctsUgw3OezGcn8cjLZNVoQCSQ2N1TojNJhXQgeC6DahHOtz2YOFN2WDiruNvNelcHr"
+    "a2oC9x81avfG2r/6DtvOhcSVDTWon3cwzWSTGi5YOdY5rI3pv1tPOKjsg4oTyYb9HnRyJtPnehuf"
+    "FdpxPAWr9hO5Wtvva31N27/sKdgNUIBTz1vFjKpo5vZZlxQnltyn4d8T6SAVnREcQr604GH/VN6Y"
+    "/nBwyKvZ1roCm6b8TaTgfigE3HIjcB/zOSv90+P/ttlVX9sNkS4gEjMQa+ypJJ+G8ZtPIkhtd+z8"
+    "mhP58SK7KTpe5Npit1FMD26QNnCmg5X58JmxP9Xwze5SXdIVzrnCO973E5WnSUXxJFg5Ft064o5i"
+    "8uBP1bCNz9yMbm/vT9fxcSpUT5AcT6iokZnh0GExXYyw4MZ7mM9BMB86s2EZJbgxNGs91uNFnBLh"
+    "GJo1x/S1uHkoeg0W3ILZmSQfAHPXspjozqdJvICMqtgAlLUM1u07DUTPb8GxJlcPHTCaW3WT34Iu"
+    "WP2gF+F4zD0EMXP3Na/54PJjlDSwjl2Zp22Z+a9bJuLfFFHV5+7VQ8a16C1VWVCNnayeMrxY1FRx"
+    "FOKQR6tsdAer8a+5mej+4Lq8vlj/Epy3494C/a+UILy7trvOLAk5uzufHX4JJwD+dwOz2whMQr07"
+    "F1040Jd8+/PdK+Mz34HLrHD0ocGcCw7YZn1tx0y4wDt8XuAG4oMLjK1gGvvRAbt7bXY8eD93Yi8u"
+    "L6zR6jbz8CLtzPgzZbDftE9jtCjax9IGjwc5ULxBUzfglXmziOKTltQRl9v3qvyDu20rTr1v63tX"
+    "WvGmdPDUAed2ZNOjfYSJoMSAmecqWBpxcxw6OpCc6WzFPUYQ9mdE5U0gzizoZ+xF/vHq7gybe+91"
+    "Ma9dlbn2Men99amVorimsKWTow6XmbWASr0F0rXTdzG2A/wV6JO9/bXKd9xcXugP9+ixAh4iQai0"
+    "0c4EelUI/7kxFfM5XbIv3nuk+nbwapYyQy3NWgmfe1iLsEeoGNq4XcFvTfGF7dKteeqiNYVjiZ4+"
+    "heGSaXQMtZkZqPvwVUamXfeovN2avEjjb1Qka4l2F4MTEq1kRp00M/LSBqUeWbEtTS8elLEZnHN6"
+    "/dX0nJtNJvi2BIzFo+isfYnFdSR1z7TMsXvKaI5RX+PN8jeqvmJR1Dwu1tddXAZDJxpaaoBEgWpp"
+    "HF0ywrd1hrH5PDtjKYHN8aEOUFxXSGaNiyHzAsuijrpZfObcW4BPC+LNUImsVJPXBRmIzMAH8QuO"
+    "IsqEplNiOqJf9e3wbiFpe96otrcZi9M3YvrU6z0eEfoq4Ui57GekSK1vmzMc7u3Q+1bb7Ho5vIeg"
+    "dZPeZ9zmX0HwsnhW1AbsXiBwllb51eJTkCOOe0xpXWZKUdqFWu9xKspaWTQ/Fmu1PS63UNI471T6"
+    "qcczTV5ZMm99MU4NqC/tDJ9j/nFoi0sK/vvj+nY9/IPL6RtrNecc6CWmHzVNAOqFjXKI1qZniOlM"
+    "YmgHaZwJmcwwTOn4KbMa/uXd7RSTU1NIIZlw94tu35PWc+9/kt2waTIlyhT/M0WrAQ4XodBJOTd3"
+    "xTpCWdmSi7VT/kfEsVNvWhXsHBtPOZYQlKs3ymT0+5qsYUYdHmG7nycurhrAUj2xcFDWdKwixWKj"
+    "TNmaBRhbl75HNMpZKzyDhLebaY8qcbPp8KVsGaLxkNRDhwXUVPx9dXo0e/j12IA/yqgusaZOD8fa"
+    "r8/lWbp7V3lkqTBaOGaFZywvX58EfB4NbC6PaHAH3t1PosAfb/GJBKBEW5vGFhhTTh5o3v3t5RvM"
+    "0eMis0q2/yeYSoJrjTu7Mls4x6dqYLGv7wH48vpufXs/ig9erd9cXgfvby4QrWLA3freRZ+XwSo4"
+    "P7tb4w6vg0x++Mf4mcW/vwxeBPf413++eBGsrwDWHnL5GqsJKxw58xbkc+y4QDRPn2o83xN46Gcq"
+    "bZRn1xeBc9Rg7d+55sRhnkBKjW7Rjx85a793P5em5vzX3JTu5/Fewnb6b/uNtdeD+s18vxyxcvZ9"
+    "OL8zOOHH9cWz+X+M79QGbS81ccyvPyCMS5zNxTmGOBuZffc6mBUnjnw4pGHygujcQ4W+NwZHb6NO"
+    "Hr+bez/vm3p+U8+vVz1Hp81l9tPJ5PU/9agZnpS0GMNZqoRrVDAdcHGAUzlVc4LVYTN0HNLViWby"
+    "YrAm+4Dqj2L75ojbG74Ftkt9WGSsBpt0vcfpfnTzG88X8RxN+VG2nRjA9RvzXNbaPDSqShoTxruf"
+    "IyVob75HDswgAFYMOTED9+/O3HiAtGnr8Q25p0Z7H1fVgwyTFPgL/Z2LqYYh6u9ubr3o/jiw//pE"
+    "nNpMBjv/B0D+5vpidgAA"
+)
+
+
+def seed_tcc_and_media(target: pathlib.Path):
+    """Pre-seed clean 20H392 TCC.db and MediaLibrary.sqlitedb so Settings -> iPhone Storage
+    and Music do not crash with MPMediaLibrary databasePath == nil on a fresh Data volume."""
+    tcc_dir = target / "mobile/Library/TCC"
+    tcc_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(tcc_dir, 0o700)
+    os.chown(tcc_dir, MOBILE, MOBILE)
+    tcc_db = tcc_dir / "TCC.db"
+    if tcc_db.exists():
+        tcc_db.unlink()
+    con = sqlite3.connect(str(tcc_db))
+    con.execute("PRAGMA page_size = 4096")
+    con.execute("PRAGMA journal_mode = WAL")
+    con.executescript(TCC_DDL_SQL)
+    con.execute("INSERT INTO admin (key, value) VALUES ('version', 27)")
+    now = int(time.time())
+    for service, client in TCC_MEDIA_CLIENTS:
+        con.execute(
+            "INSERT INTO access (service,client,client_type,auth_value,auth_reason,auth_version,"
+            "csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,"
+            "indirect_object_code_identity,flags,last_modified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (service, client, 0, 2, 4, 1, None, None, 0, "UNUSED", None, 0, now),
+        )
+    con.commit()
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+    for suf in ("", "-wal", "-shm"):
+        p = tcc_dir / ("TCC.db" + suf)
+        if p.exists():
+            os.chmod(p, 0o644)
+            os.chown(p, MOBILE, MOBILE)
+
+    media_root = target / "mobile/Media"
+    itunes_ctrl = media_root / "iTunes_Control"
+    itunes_dir = itunes_ctrl / "iTunes"
+    itunes_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(media_root, 0o750)
+    os.chown(media_root, MOBILE, MOBILE)
+    for d in (itunes_ctrl, itunes_dir):
+        os.chmod(d, 0o755)
+        os.chown(d, MOBILE, MOBILE)
+    media_db = itunes_dir / "MediaLibrary.sqlitedb"
+    if media_db.exists():
+        media_db.unlink()
+    media_ddl = gzip.decompress(base64.b64decode(MEDIA_LIBRARY_DDL_GZ_B64)).decode("utf-8")
+    con2 = sqlite3.connect(str(media_db))
+    con2.execute("PRAGMA page_size = 4096")
+    con2.execute("PRAGMA journal_mode = WAL")
+    con2.executescript(media_ddl)
+    con2.execute(f"PRAGMA user_version = {MEDIA_LIBRARY_USER_VERSION}")
+    con2.commit()
+    con2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con2.close()
+    for suf in ("", "-wal", "-shm"):
+        p = itunes_dir / ("MediaLibrary.sqlitedb" + suf)
+        if p.exists():
+            os.chmod(p, 0o644)
+            os.chown(p, MOBILE, MOBILE)
+    print(f"Pre-seeded TCC.db ({tcc_db.stat().st_size} B, {len(TCC_MEDIA_CLIENTS)} rows) + MediaLibrary.sqlitedb ({media_db.stat().st_size} B)")
 
 
 def merge_pref(root: pathlib.Path, name: str, values: dict):
@@ -244,6 +408,7 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
         {label: True for label in WATCHDOG_ONLY}, fmt=plistlib.FMT_BINARY))
     os.chmod(db / "disabled.plist", 0o644)
     os.chown(db / "disabled.plist", 0, 0)
+    seed_tcc_and_media(target)
     return count, total
 
 
@@ -420,6 +585,28 @@ def roundtrip_verify(out_gz: pathlib.Path, work_dir: pathlib.Path, expected_byte
             assert st_lp.st_uid == 0 and st_lp.st_gid == 0, f"Bad owner on {lp}: {st_lp.st_uid}:{st_lp.st_gid}"
         st = os.stat(mnt / "mobile/Library/Preferences/com.apple.purplebuddy.plist")
         assert st.st_uid == MOBILE and st.st_gid == MOBILE
+        tcc_mnt = mnt / "mobile/Library/TCC/TCC.db"
+        media_mnt = mnt / "mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb"
+        for dbp in (tcc_mnt, media_mnt):
+            st_db = os.stat(dbp)
+            assert st_db.st_uid == MOBILE and st_db.st_gid == MOBILE, f"Bad owner on {dbp}: {st_db.st_uid}:{st_db.st_gid}"
+        tcc_tmp = work_dir / "rt-TCC.db"
+        media_tmp = work_dir / "rt-MediaLibrary.sqlitedb"
+        shutil.copy2(tcc_mnt, tcc_tmp)
+        shutil.copy2(media_mnt, media_tmp)
+        c1 = sqlite3.connect(str(tcc_tmp))
+        assert c1.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert c1.execute("SELECT value FROM admin WHERE key='version'").fetchone()[0] == 27
+        for svc, cli in TCC_MEDIA_CLIENTS:
+            r = c1.execute("SELECT auth_value FROM access WHERE service=? AND client=? AND client_type=0", (svc, cli)).fetchone()
+            assert r == (2,), f"Bad TCC row for {svc}/{cli}: {r}"
+        c1.close()
+        c2 = sqlite3.connect(str(media_tmp))
+        assert c2.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == MEDIA_LIBRARY_USER_VERSION
+        c2.close()
+        tcc_tmp.unlink()
+        media_tmp.unlink()
         stvfs = os.statvfs(mnt)
         fs_bytes = stvfs.f_frsize * stvfs.f_blocks
         print(f"Round-trip mount PASSED! statvfs total={fs_bytes} B ({fs_bytes/1e9:.2f} GB / {fs_bytes/(1<<30):.2f} GiB)")

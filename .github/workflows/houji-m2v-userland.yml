@@ -7,6 +7,8 @@ on:
     paths-ignore:
       - ".github/workflows/data-seed-225g.yml"
       - "scripts/make-data-seed-225g.py"
+      - ".github/workflows/merged-root.yml"
+      - "scripts/merged-root-*.py"
   workflow_dispatch:
     inputs:
       xcode:
