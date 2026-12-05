@@ -1395,6 +1395,54 @@ jobs:
               ' return found;\n'
               '}',
           )
+          # 10. AegirPoster CAMetalLayerInvalid fix + NSException first-throw callStackReturnAddresses crash_info recorder:
+          #     10a. Force supportsExtendedXR10Formats=YES for Poster appexes (e.g. AegirPoster, which uses our Patch #8
+          #          bidirectional XR10<->RGBA16Float bridge), while keeping NO for backboardd and PosterBoard (8-bit BGRX scanout).
+          #     10b. Register NSUncaughtExceptionHandler (chaining any previous handler) to write callStackReturnAddresses +
+          #          gFirstProblem into Foundation/CoreFoundation __DATA,__crash_info (dumped verbatim by HOUJI-ABORT-CR).
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '   if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;',
+              '   if(!strcmp(name,"supportsExtendedXR10Formats"))\n'
+              '    value=(strstr(getprogname(),"Poster") && strcmp(getprogname(),"PosterBoard")!=0)?1:0;',
+          )
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              'static void installAnswers(Class cls) {',
+              'static NSUncaughtExceptionHandler *gNbPrevUncaught=nullptr;\n'
+              'static char gNbExcBt[640];\n'
+              'static void nbUncaughtExceptionHandler(NSException *e) {\n'
+              ' if(e) {\n'
+              '  int pos=snprintf(gNbExcBt,sizeof gNbExcBt,"BT:");\n'
+              '  NSArray<NSNumber *> *addrs=e.callStackReturnAddresses;\n'
+              '  NSUInteger lim=addrs.count<20?addrs.count:20;\n'
+              '  for(NSUInteger i=0;i<lim && pos<(int)sizeof(gNbExcBt)-22;i++)\n'
+              '   pos+=snprintf(gNbExcBt+pos,sizeof gNbExcBt-pos," 0x%llx",addrs[i].unsignedLongLongValue);\n'
+              '  if(gFirstProblem[0] && pos<(int)sizeof(gNbExcBt)-16)\n'
+              '   snprintf(gNbExcBt+pos,sizeof gNbExcBt-pos," | prob=%.140s",gFirstProblem);\n'
+              '  for(uint32_t i=0,n=_dyld_image_count();i<n;i++) {\n'
+              '   const char *nm=_dyld_get_image_name(i);\n'
+              '   if(!nm) continue;\n'
+              '   if(strstr(nm,"/Foundation.framework/Foundation")) {\n'
+              '    unsigned long sz=0;\n'
+              '    uint64_t *cr=(uint64_t *)(void *)getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i),"__DATA","__crash_info",&sz);\n'
+              '    if(cr && sz>=40 && cr[0]==5) cr[4]=(uint64_t)(uintptr_t)gNbExcBt;\n'
+              '   } else if(strstr(nm,"/CoreFoundation.framework/CoreFoundation")) {\n'
+              '    unsigned long sz=0;\n'
+              '    uint64_t *cr=(uint64_t *)(void *)getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i),"__DATA","__crash_info",&sz);\n'
+              '    if(cr && sz>=40 && cr[0]==5 && cr[3]==0) cr[3]=(uint64_t)(uintptr_t)gNbExcBt;\n'
+              '   }\n'
+              '  }\n'
+              ' }\n'
+              ' if(gNbPrevUncaught && gNbPrevUncaught!=nbUncaughtExceptionHandler) gNbPrevUncaught(e);\n'
+              '}\n'
+              'static void installAnswers(Class cls) {\n'
+              ' static dispatch_once_t nbExcOnce;\n'
+              ' dispatch_once(&nbExcOnce,^{\n'
+              '  gNbPrevUncaught=NSGetUncaughtExceptionHandler();\n'
+              '  NSSetUncaughtExceptionHandler(nbUncaughtExceptionHandler);\n'
+              ' });',
+          )
           PY
 
       - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)
