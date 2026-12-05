@@ -221,6 +221,46 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
     os.chmod(mc_meta, 0o644)
     os.chown(mc_meta, 0, 0)
 
+    # Populate /private/var/ngpu/launchd with stock 20H392 LaunchDaemons (including
+    # com.apple.mobileactivationd.plist) + com.houji.vktest.plist probe marker so
+    # houji-launchd-bind=1 succeeds on boot (exact Boot 46 behavior, zero Setup hang).
+    ngpu_dir = target / "ngpu"
+    launchd_dir = ngpu_dir / "launchd"
+    launchd_dir.mkdir(parents=True, exist_ok=True)
+    for d in (ngpu_dir, launchd_dir):
+        os.chmod(d, 0o755)
+        os.chown(d, 0, 0)
+    src_ld = source_root / "System/Library/LaunchDaemons"
+    ld_count = 0
+    for item in sorted(src_ld.iterdir()):
+        dst_item = launchd_dir / item.name
+        if item.is_symlink():
+            os.symlink(os.readlink(item), dst_item)
+            os.chown(dst_item, 0, 0, follow_symlinks=False)
+        elif item.is_file():
+            shutil.copy2(item, dst_item)
+            os.chmod(dst_item, 0o644)
+            os.chown(dst_item, 0, 0)
+            ld_count += 1
+    vk_plist = launchd_dir / "com.houji.vktest.plist"
+    vk_plist.write_bytes(plistlib.dumps({
+        "Label": "com.houji.vktest",
+        "ProgramArguments": ["/private/var/ngpu/bin/vktest"],
+        "RunAtLoad": False,
+        "KeepAlive": False,
+        "ThrottleInterval": 30,
+        "StandardOutPath": "/dev/console",
+        "StandardErrorPath": "/dev/console",
+        "EnvironmentVariables": {
+            "TU_DARWIN_OPEN_TYPE": "0x4147",
+            "TU_DARWIN_SERVICE": "IOAcceleratorES",
+            "TU_DEBUG": "sysmem,nocb",
+        },
+    }, fmt=plistlib.FMT_BINARY))
+    os.chmod(vk_plist, 0o644)
+    os.chown(vk_plist, 0, 0)
+    print(f"Populated /ngpu/launchd with {ld_count} OS plists + com.houji.vktest.plist")
+
     db = target / "db/com.apple.xpc.launchd"
     db.mkdir(parents=True, exist_ok=True)
     (db / "disabled.plist").write_bytes(plistlib.dumps(
@@ -396,6 +436,9 @@ def roundtrip_verify(out_gz: pathlib.Path, work_dir: pathlib.Path, expected_byte
         assert bb.get("CAEnableDeepFramebuffer") is False
         gp = plistlib.loads((mnt / "mobile/Library/Preferences/.GlobalPreferences.plist").read_bytes())
         assert gp.get("CAEnableDeepFramebuffer") is False and gp.get("ForceNoBuddy") is True
+        for lp in ("ngpu/launchd/com.apple.mobileactivationd.plist", "ngpu/launchd/com.houji.vktest.plist"):
+            st_lp = os.stat(mnt / lp)
+            assert st_lp.st_uid == 0 and st_lp.st_gid == 0, f"Bad owner on {lp}: {st_lp.st_uid}:{st_lp.st_gid}"
         st = os.stat(mnt / "mobile/Library/Preferences/com.apple.purplebuddy.plist")
         assert st.st_uid == MOBILE and st.st_gid == MOBILE
         stvfs = os.statvfs(mnt)
