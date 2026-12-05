@@ -458,7 +458,10 @@ bool gpuOn()
 
 void worker(void *, wait_result_t)
 {
-	IOSleep(8000);
+	if (houji_dvfs_flags() & 1u) {
+		(void)houji_cpu_dvfs_start();
+	}
+	IOSleep(4000);
 	powerStages();
 	if (gMode < 4 || !gmuContext() || gMode < 5) {
 		stage(0xf4);
