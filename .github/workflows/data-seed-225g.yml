@@ -2,6 +2,11 @@ name: houji 225 GiB sparse Data seed
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Job to run: seed or root29-delta"
+        required: true
+        default: "root29-delta"
   push:
     branches: [codex/houji-m2v-120hz]
     paths:
@@ -13,6 +18,7 @@ permissions:
 
 jobs:
   seed:
+    if: ${{ (github.event_name == 'push' && contains(toJSON(github.event.head_commit.modified), 'make-data-seed-225g.py')) || (github.event_name == 'workflow_dispatch' && inputs.mode == 'seed') }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +44,8 @@ jobs:
           mkdir -p "$MNT"
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"
           OUT="$RUNNER_TEMP/data-seed-225g"
-          sudo "$(command -v python3)" scripts/make-data-seed-225g.py             --os-mount "$MNT" --output "$OUT" --size-gib 225
+          sudo "$(command -v python3)" scripts/make-data-seed-225g.py \
+            --os-mount "$MNT" --output "$OUT" --size-gib 225
           hdiutil detach "$MNT" || true
           ls -lh "$OUT"
 
@@ -50,5 +57,306 @@ jobs:
           set -eux
           TAG="data-seed-225g-${{ github.run_number }}"
           OUT="$RUNNER_TEMP/data-seed-225g"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY"             --title "houji 225 GiB sparse Data seed #${{ github.run_number }}"             --notes "Fresh 225 GiB (241.59 GB) APFS OwnerData sparse seed, fsck_apfs round-trip verified" || true
-          gh release upload "$TAG" "$OUT/owner-data-225g.hjsprs.gz" "$OUT/seed-225g.json" /tmp/seed225g.log             --repo "$GITHUB_REPOSITORY" --clobber
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "houji 225 GiB sparse Data seed #${{ github.run_number }}" \
+            --notes "Fresh 225 GiB (241.59 GB) APFS OwnerData sparse seed, fsck_apfs round-trip verified" || true
+          gh release upload "$TAG" "$OUT/owner-data-225g.hjsprs.gz" "$OUT/seed-225g.json" /tmp/seed225g.log \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  root29-apps32-delta:
+    if: ${{ (github.event_name == 'push' && !contains(toJSON(github.event.head_commit.modified), 'make-data-seed-225g.py')) || (github.event_name == 'workflow_dispatch' && inputs.mode == 'root29-delta') }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build & round-trip verify root29 -> apps32 HJDIFF01 block delta (~2 MiB)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          exec > >(tee /tmp/root29-delta.log) 2>&1
+          WORK="$RUNNER_TEMP/r29delta"
+          rm -rf "$WORK"; mkdir -p "$WORK/parts" "$WORK/out"
+          gh release download merged-root-29 --repo "$GITHUB_REPOSITORY" --dir "$WORK/parts"
+          ls -lh "$WORK/parts"
+          cat "$WORK/parts/part-00" "$WORK/parts/part-01" "$WORK/parts/part-02" \
+              "$WORK/parts/part-03" "$WORK/parts/part-04" "$WORK/parts/part-05" > "$WORK/root29.cdr"
+          rm -rf "$WORK/parts"
+
+          sudo "$(command -v python3)" - "$WORK" <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import plistlib
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import time
+
+          WORK = pathlib.Path(sys.argv[1])
+          BASE_IMG = WORK / "root29.cdr"
+          MOD_IMG = WORK / "root29-apps32.cdr"
+          RT_IMG = WORK / "rt-check.cdr"
+          OUT_DIR = WORK / "out"
+          EXP_SIZE = 10527662080
+          EXP_BASE_SHA = "5f974c71b56e1071373971ab9fd798b0fb75224f77c0c863ca32175fc5af498d"
+          STAGED_APPS = {
+              "AppleTV.app": "com.apple.tv",
+              "Books.app": "com.apple.iBooks",
+              "Bridge.app": "com.apple.Bridge",
+              "Calculator.app": "com.apple.calculator",
+              "Compass.app": "com.apple.compass",
+              "Contacts.app": "com.apple.MobileAddressBook",
+              "FaceTime.app": "com.apple.facetime",
+              "Files.app": "com.apple.DocumentsApp",
+              "FindMy.app": "com.apple.findmy",
+              "Fitness.app": "com.apple.Fitness",
+              "Freeform.app": "com.apple.freeform",
+              "Health.app": "com.apple.Health",
+              "Home.app": "com.apple.Home",
+              "Magnifier.app": "com.apple.Magnifier",
+              "Maps.app": "com.apple.Maps",
+              "Measure.app": "com.apple.measure",
+              "MobileCal.app": "com.apple.mobilecal",
+              "MobileMail.app": "com.apple.mobilemail",
+              "MobileNotes.app": "com.apple.mobilenotes",
+              "MobileStore.app": "com.apple.MobileStore",
+              "MobileTimer.app": "com.apple.mobiletimer",
+              "Music.app": "com.apple.Music",
+              "News.app": "com.apple.news",
+              "Passbook.app": "com.apple.Passbook",
+              "Podcasts.app": "com.apple.podcasts",
+              "Reminders.app": "com.apple.reminders",
+              "SequoiaTranslator.app": "com.apple.Translate",
+              "Shortcuts.app": "com.apple.shortcuts",
+              "Stocks.app": "com.apple.stocks",
+              "Tips.app": "com.apple.tips",
+              "VoiceMemos.app": "com.apple.VoiceMemos",
+              "Weather.app": "com.apple.weather",
+          }
+
+          def sha256_file(p: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for ch in iter(lambda: f.read(16 << 20), b""):
+                      h.update(ch)
+              return h.hexdigest()
+
+          def attach_raw(img: pathlib.Path, mnt: pathlib.Path, readonly: bool = False):
+              mnt.mkdir(parents=True, exist_ok=True)
+              base_cmd = ["hdiutil", "attach", "-nobrowse", "-owners", "on", "-mountpoint", str(mnt), "-plist"]
+              if readonly:
+                  base_cmd.insert(2, "-readonly")
+              for extra in ([], ["-imagekey", "diskimage-class=CRawDiskImage"]):
+                  try:
+                      raw = subprocess.check_output(base_cmd + extra + [str(img)])
+                      pl = plistlib.loads(raw)
+                      return pl["system-entities"][0]["dev-entry"]
+                  except subprocess.CalledProcessError:
+                      continue
+              raise RuntimeError(f"Failed to attach {img}")
+
+          def fsck_raw(img: pathlib.Path):
+              pl = None
+              for extra in ([], ["-imagekey", "diskimage-class=CRawDiskImage"]):
+                  try:
+                      raw = subprocess.check_output([
+                          "hdiutil", "attach", "-nomount", "-readonly", "-nobrowse", "-plist", *extra, str(img)
+                      ])
+                      pl = plistlib.loads(raw)
+                      break
+                  except subprocess.CalledProcessError:
+                      continue
+              assert pl is not None
+              dev = pl["system-entities"][0]["dev-entry"]
+              rdev = dev.replace("/dev/disk", "/dev/rdisk", 1)
+              try:
+                  with open(rdev, "rb") as f:
+                      blk0 = f.read(4096)
+                  assert blk0[32:36] == b"NXSB", f"Missing NXSB on {rdev}"
+                  subprocess.run(["fsck_apfs", "-n", rdev], check=True)
+                  print(f"[PASS] fsck_apfs -n PASSED on {img.name} ({rdev})", flush=True)
+              finally:
+                  subprocess.run(["hdiutil", "detach", dev], check=True)
+
+          t0 = time.time()
+          assert BASE_IMG.stat().st_size == EXP_SIZE, f"Bad base size {BASE_IMG.stat().st_size}"
+          base_sha = sha256_file(BASE_IMG)
+          assert base_sha == EXP_BASE_SHA, f"Base SHA mismatch {base_sha}"
+          print(f"[PASS] Verified root29.cdr ({EXP_SIZE} B, sha256={base_sha}) in {time.time()-t0:.1f}s", flush=True)
+
+          # CoW clone root29.cdr -> root29-apps32.cdr (instant, 0 extra space)
+          subprocess.run(["cp", "-c", str(BASE_IMG), str(MOD_IMG)], check=True)
+          mnt = WORK / "mnt"
+          dev = attach_raw(MOD_IMG, mnt, readonly=False)
+          try:
+              ver = plistlib.loads((mnt / "System/Library/CoreServices/SystemVersion.plist").read_bytes())
+              assert ver.get("ProductBuildVersion") == "20H392"
+              staged_dir = mnt / "private/var/staged_system_apps"
+              apps_dir = mnt / "Applications"
+              sigs_dir = mnt / "System/Library/AppSignatures"
+              assert staged_dir.stat().st_dev == apps_dir.stat().st_dev
+              moved = []
+              for name, expected_id in sorted(STAGED_APPS.items()):
+                  src_app = staged_dir / name
+                  dst_app = apps_dir / name
+                  assert src_app.is_dir() and not src_app.is_symlink()
+                  assert not dst_app.exists()
+                  info = plistlib.loads((src_app / "Info.plist").read_bytes())
+                  assert info.get("CFBundleIdentifier") == expected_id
+                  exe = info.get("CFBundleExecutable", "")
+                  assert exe and "/" not in exe and (src_app / exe).is_file()
+                  assert (sigs_dir / expected_id).is_file()
+                  st0 = src_app.lstat()
+                  src_app.rename(dst_app)
+                  st1 = dst_app.lstat()
+                  assert (st1.st_ino, st1.st_uid, st1.st_gid) == (st0.st_ino, st0.st_uid, st0.st_gid)
+                  moved.append(name)
+              assert len(moved) == 32 and len(list(staged_dir.iterdir())) == 0
+              total_apps = sum(1 for p in apps_dir.iterdir() if p.name.endswith(".app"))
+              assert total_apps >= 173
+              # Re-verify root29's 3 compat fixes + AppOS untouched
+              for sub in ("D22", "D221", "Default"):
+                  pl = plistlib.loads((mnt / f"System/Library/Frameworks/MediaToolbox.framework/{sub}/SubServerConfiguration.plist").read_bytes())
+                  assert pl.get("StartRecorderServer") is False
+              assert (mnt / "Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin").is_dir()
+              assert (mnt / "private/var/db/houji-disabled-jobs/com.apple.mobileactivationd.plist").is_file()
+              assert (mnt / "System/Cryptexes/App/usr/libexec/com.apple.Safari.History").is_file()
+              print(f"[PASS] Moved 32 apps -> /Applications (total={total_apps}) in-place!", flush=True)
+              subprocess.run(["sync"], check=True)
+          finally:
+              subprocess.run(["hdiutil", "detach", dev], check=True)
+
+          assert MOD_IMG.stat().st_size == EXP_SIZE
+          fsck_raw(MOD_IMG)
+
+          # Stream-diff root29.cdr vs root29-apps32.cdr in 16 MiB windows -> 4 KiB changed runs
+          print("[DIFF] Scanning 10.53 GB for changed 4 KiB blocks...", flush=True)
+          t1 = time.time()
+          runs = []
+          cur_off = None
+          cur_buf = bytearray()
+
+          def flush():
+              global cur_off, cur_buf
+              if cur_off is not None and cur_buf:
+                  b = bytes(cur_buf)
+                  runs.append((cur_off, len(b), hashlib.sha256(b).digest(), b))
+              cur_off = None
+              cur_buf = bytearray()
+
+          h_target = hashlib.sha256()
+          WIN = 16 << 20
+          with BASE_IMG.open("rb") as fa, MOD_IMG.open("rb") as fb:
+              off = 0
+              while off < EXP_SIZE:
+                  ba = fa.read(WIN)
+                  bb = fb.read(WIN)
+                  assert len(ba) == len(bb) and len(ba) > 0
+                  h_target.update(bb)
+                  if ba != bb:
+                      mva = memoryview(ba)
+                      mvb = memoryview(bb)
+                      for rel in range(0, len(ba), 4096):
+                          if mva[rel:rel + 4096] != mvb[rel:rel + 4096]:
+                              boff = off + rel
+                              blk = bb[rel:rel + 4096]
+                              if cur_off is None:
+                                  cur_off = boff
+                                  cur_buf.extend(blk)
+                              elif cur_off + len(cur_buf) == boff:
+                                  cur_buf.extend(blk)
+                              else:
+                                  flush()
+                                  cur_off = boff
+                                  cur_buf.extend(blk)
+                          else:
+                              flush()
+                  else:
+                      flush()
+                  off += len(ba)
+          flush()
+          target_sha = h_target.hexdigest()
+          changed_bytes = sum(r[1] for r in runs)
+          print(f"[DIFF] Done in {time.time()-t1:.1f}s: runs={len(runs)}, changed={changed_bytes/1048576:.2f} MiB ({changed_bytes//4096} 4K blocks), target_sha={target_sha}", flush=True)
+
+          out_gz = OUT_DIR / "root29-apps32.hjdiff.gz"
+          hdr = struct.pack(
+              "<8sIIQII32s32s",
+              b"HJDIFF01", 1, 4096, EXP_SIZE, len(runs), 0,
+              bytes.fromhex(base_sha), bytes.fromhex(target_sha),
+          )
+          assert len(hdr) == 96
+          with gzip.open(out_gz, "wb", compresslevel=9) as gz:
+              gz.write(hdr)
+              for roff, rlen, rsha, rdata in runs:
+                  gz.write(struct.pack("<QQ32s", roff, rlen, rsha))
+                  gz.write(rdata)
+          gz_sha = sha256_file(out_gz)
+          print(f"[OUT] Wrote {out_gz.name}: {out_gz.stat().st_size} B (sha256={gz_sha})", flush=True)
+
+          # Round-trip self-verify: clone root29.cdr -> rt-check.cdr, apply hjdiff.gz, verify exact SHA + fsck_apfs + RO mount!
+          subprocess.run(["cp", "-c", str(BASE_IMG), str(RT_IMG)], check=True)
+          with gzip.open(out_gz, "rb") as gz, RT_IMG.open("r+b") as f:
+              rhdr = gz.read(96)
+              magic, ver, bsz, tbytes, rcnt, _, bsha, tsha = struct.unpack("<8sIIQII32s32s", rhdr)
+              assert magic == b"HJDIFF01" and ver == 1 and bsz == 4096 and tbytes == EXP_SIZE
+              assert bsha.hex() == base_sha and tsha.hex() == target_sha
+              for _ in range(rcnt):
+                  roff, rlen, rsha = struct.unpack("<QQ32s", gz.read(48))
+                  rdata = gz.read(rlen)
+                  assert len(rdata) == rlen and hashlib.sha256(rdata).digest() == rsha
+                  f.seek(roff)
+                  f.write(rdata)
+          rt_sha = sha256_file(RT_IMG)
+          assert rt_sha == target_sha, f"Round-trip SHA mismatch {rt_sha} != {target_sha}"
+          fsck_raw(RT_IMG)
+          rt_mnt = WORK / "rt-mnt"
+          rt_dev = attach_raw(RT_IMG, rt_mnt, readonly=True)
+          try:
+              rt_apps = sum(1 for p in (rt_mnt / "Applications").iterdir() if p.name.endswith(".app"))
+              assert rt_apps >= 173
+              for must in ("Calculator.app", "Weather.app", "Music.app", "MobileCal.app", "MobileNotes.app"):
+                  assert (rt_mnt / "Applications" / must / "Info.plist").is_file()
+              print(f"[PASS] Round-trip RO mount verified {rt_apps} /Applications bundles!", flush=True)
+          finally:
+              subprocess.run(["hdiutil", "detach", rt_dev], check=True)
+
+          report = {
+              "format": "HJDIFF01",
+              "base_run": "merged-root-29",
+              "base_bytes": EXP_SIZE,
+              "base_sha256": base_sha,
+              "target_bytes": EXP_SIZE,
+              "target_sha256": target_sha,
+              "moved_apps": 32,
+              "runs": len(runs),
+              "changed_bytes": changed_bytes,
+              "changed_blocks_4k": changed_bytes // 4096,
+              "gz_bytes": out_gz.stat().st_size,
+              "gz_sha256": gz_sha,
+              "roundtrip_fsck_apfs": "PASS",
+          }
+          (OUT_DIR / "delta-report.json").write_text(json.dumps(report, indent=2) + "\n")
+          print(json.dumps(report, indent=2), flush=True)
+          PY
+
+      - name: Publish root29 -> apps32 block delta release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          TAG="root29-apps32-delta-${{ github.run_number }}"
+          OUT="$RUNNER_TEMP/r29delta/out"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "houji root29 -> apps32 APFS block delta #${{ github.run_number }}" \
+            --notes "In-place Apple fsck_apfs round-trip verified HJDIFF01 delta moving all 32 staged_system_apps -> /Applications on merged-root-29" || true
+          gh release upload "$TAG" "$OUT/root29-apps32.hjdiff.gz" "$OUT/delta-report.json" /tmp/root29-delta.log \
+            --repo "$GITHUB_REPOSITORY" --clobber
