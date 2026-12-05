@@ -87,6 +87,7 @@ class HoujiBatteryManager:public OSObject {
     unsigned disabled=0;
     uint64_t deadline=0,nextRefresh=0,lastLogMs=0;
     int32_t lastLogPct=-1,lastLogStatus=-1,lastLogUsb=-1;
+    int32_t wantBlank=0,sentBlank=-1;
     static void state(void *ctx,int online) {
         auto self=static_cast<HoujiBatteryManager *>(ctx);
         IOSimpleLockLock(self->lock);self->up=online!=0;++self->generation;
@@ -156,15 +157,27 @@ class HoujiBatteryManager:public OSObject {
         deadline=now+2000;
     }
     void service() {
-        const uint64_t now=nowMs();unsigned gen;bool online;
-        IOSimpleLockLock(lock);gen=generation;online=up;IOSimpleLockUnlock(lock);
+        const uint64_t now=nowMs();unsigned gen;bool online;int32_t targetBlank;
+        IOSimpleLockLock(lock);gen=generation;online=up;targetBlank=wantBlank;IOSimpleLockUnlock(lock);
         if(gen!=handledGeneration) {
-            handledGeneration=gen;wasUp=online;faulted=false;disabled=0;
+            handledGeneration=gen;wasUp=online;faulted=false;disabled=0;sentBlank=-1;
             houji_battmgr_disconnect(&bm);withdraw();
             if(online) {
                 uint8_t subscribe[28];houji_battmgr_subscribe(subscribe);
                 if(houji_adsp_send(channel,subscribe,sizeof(subscribe)))++houji_battery_stats[11];
                 houji_battmgr_begin(&bm);pump(now);
+            }
+        }
+        if(wasUp && !faulted && targetBlank!=sentBlank) {
+            uint8_t blankMsg[HOUJI_BM_REQUEST_BYTES];
+            houji_battmgr_set_fb_blank(blankMsg,(uint32_t)targetBlank);
+            const int sendRc=houji_adsp_send(channel,blankMsg,sizeof(blankMsg));
+            if(sendRc) {
+                ++houji_battery_stats[11];
+                IOLog("HOUJI BATTERY FB-BLANK: send blank=%d failed rc=%d\n",(int)targetBlank,sendRc);
+            } else {
+                sentBlank=targetBlank;
+                IOLog("HOUJI BATTERY FB-BLANK: sent blank=%d\n",(int)targetBlank);
             }
         }
         for(unsigned i=0;i<kRing;i++) {
@@ -174,6 +187,10 @@ class HoujiBatteryManager:public OSObject {
             IOSimpleLockUnlock(lock);if(!have)break;
             if(packet.generation!=handledGeneration || !wasUp || faulted)continue;
             int result=houji_battmgr_receive(&bm,packet.data,packet.length,now);
+            if(result==HoujiBmAck){
+                IOLog("HOUJI BATTERY FB-BLANK: ack prop=0x%x ret=%u\n",(unsigned)bm.last_ack_prop,(unsigned)bm.last_ack_ret);
+                continue;
+            }
             if(result==HoujiBmNotification && !bm.active)houji_battmgr_begin(&bm);
             if(result){publish(now);pump(now);}
         }
@@ -201,6 +218,14 @@ class HoujiBatteryManager:public OSObject {
     }
 public:
     bool init() override {return OSObject::init();}
+    void setDisplayBlank(int blank) {
+        const int32_t next=blank?1:0;
+        bool changed=false;
+        IOSimpleLockLock(lock);
+        if(wantBlank!=next){wantBlank=next;changed=true;}
+        IOSimpleLockUnlock(lock);
+        if(changed && inbox)inbox->interruptOccurred(nullptr,nullptr,0);
+    }
     bool activate() {
         lock=IOSimpleLockAlloc();loop=IOWorkLoop::workLoop();
         if(!lock || !loop)return false;
@@ -216,10 +241,15 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(HoujiBatteryManager,OSObject)
+static HoujiBatteryManager *gBatteryManager=nullptr;
 extern "C" void houji_battery_start(void) {
-    static HoujiBatteryManager *manager=nullptr;if(manager)return;
-    manager=new HoujiBatteryManager;
+    if(gBatteryManager)return;
+    HoujiBatteryManager *manager=new HoujiBatteryManager;
     // Retain once initialized: callbacks registered with transport outlive the
     // startup function. Failure is bounded and reported; no source is published.
-    if(!manager || !manager->init() || !manager->activate())houji_battery_stats[0]=-1;
+    if(!manager || !manager->init() || !manager->activate()){houji_battery_stats[0]=-1;return;}
+    gBatteryManager=manager;
+}
+extern "C" void houji_battery_set_display_blank(int blank) {
+    if(gBatteryManager)gBatteryManager->setDisplayBlank(blank);
 }

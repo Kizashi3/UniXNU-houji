@@ -31,6 +31,13 @@ uint32_t houji_battmgr_subscribe(uint8_t out[28]){
      * payload. This differs from the older sheng request-type subscription. */
     header(out,4);put(out+4,2);put(out+12,0);put(out+16,0);put(out+20,0);put(out+24,0);return 28;
 }
+uint32_t houji_battmgr_set_fb_blank(uint8_t out[24],uint32_t blank){
+    if(!out)return 0;
+    /* Stock qti_battery_charger xm_prop_set_val(XM_PROP_FB_BLANK_STATE=0x75):
+     * owner=0x800a, type=1, op=0x51, reserved=0, prop=0x75, val=(0=on, 1=off). */
+    header(out,0x51);put(out+12,0);put(out+16,0x75);put(out+20,blank?1u:0u);
+    return 24;
+}
 static int advance(HoujiBattmgr *b,uint64_t now){
     b->awaiting=0;
     if(++b->cursor<HoujiBmFields)return HoujiBmAnswer;
@@ -63,6 +70,10 @@ int houji_battmgr_receive(HoujiBattmgr *b,const uint8_t *p,uint32_t n,uint64_t n
     if(n==16&&type==2&&op==7){
         uint32_t event=get(p+12);
         if(event==0x30||event==0x32||event==0x80){b->notifications++;return HoujiBmNotification;}
+    }
+    if(n==24&&type==1&&op==0x51){
+        b->last_ack_prop=get(p+12);b->last_ack_ret=get(p+20);
+        return HoujiBmAck;
     }
     if(n!=24||type!=1||!b->active||!b->awaiting||b->cursor>=HoujiBmFields||
        op!=fields[b->cursor].opcode||get(p+12)!=fields[b->cursor].property){b->ignored++;return 0;}
