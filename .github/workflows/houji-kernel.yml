@@ -18,6 +18,8 @@ on:
       - "scripts/seed-skip-setup.py"
       - ".github/workflows/houji-m2v-userland.yml"
       - "patches/m2v-phase2/**"
+      - ".github/workflows/merged-root.yml"
+      - "scripts/merged-root-*.py"
   workflow_dispatch:
     inputs:
       xcode:

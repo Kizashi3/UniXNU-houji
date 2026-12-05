@@ -186,6 +186,74 @@ jobs:
           os.chmod(ma_dst, 0o644)
           assert not ma_src.exists() and ma_dst.is_file(), "mobileactivationd move verify failed"
           print(f"Moved {ma_src} -> {ma_dst}")
+
+          # 4) Move all 32 verified 20H392 removable system apps from /private/var/staged_system_apps
+          #    into /Applications via atomic same-volume rename so mounting OwnerData on /private/var
+          #    does not hide them and lsd registers all 173 /Applications bundles on boot #1.
+          ver = plistlib.loads((root / "System/Library/CoreServices/SystemVersion.plist").read_bytes())
+          assert ver.get("ProductBuildVersion") == "20H392", f"Unexpected build {ver}"
+          STAGED_APPS = {
+              "AppleTV.app": "com.apple.tv",
+              "Books.app": "com.apple.iBooks",
+              "Bridge.app": "com.apple.Bridge",
+              "Calculator.app": "com.apple.calculator",
+              "Compass.app": "com.apple.compass",
+              "Contacts.app": "com.apple.MobileAddressBook",
+              "FaceTime.app": "com.apple.facetime",
+              "Files.app": "com.apple.DocumentsApp",
+              "FindMy.app": "com.apple.findmy",
+              "Fitness.app": "com.apple.Fitness",
+              "Freeform.app": "com.apple.freeform",
+              "Health.app": "com.apple.Health",
+              "Home.app": "com.apple.Home",
+              "Magnifier.app": "com.apple.Magnifier",
+              "Maps.app": "com.apple.Maps",
+              "Measure.app": "com.apple.measure",
+              "MobileCal.app": "com.apple.mobilecal",
+              "MobileMail.app": "com.apple.mobilemail",
+              "MobileNotes.app": "com.apple.mobilenotes",
+              "MobileStore.app": "com.apple.MobileStore",
+              "MobileTimer.app": "com.apple.mobiletimer",
+              "Music.app": "com.apple.Music",
+              "News.app": "com.apple.news",
+              "Passbook.app": "com.apple.Passbook",
+              "Podcasts.app": "com.apple.podcasts",
+              "Reminders.app": "com.apple.reminders",
+              "SequoiaTranslator.app": "com.apple.Translate",
+              "Shortcuts.app": "com.apple.shortcuts",
+              "Stocks.app": "com.apple.stocks",
+              "Tips.app": "com.apple.tips",
+              "VoiceMemos.app": "com.apple.VoiceMemos",
+              "Weather.app": "com.apple.weather",
+          }
+          staged_dir = root / "private/var/staged_system_apps"
+          apps_dir = root / "Applications"
+          sigs_dir = root / "System/Library/AppSignatures"
+          assert staged_dir.is_dir() and apps_dir.is_dir() and sigs_dir.is_dir()
+          assert staged_dir.stat().st_dev == apps_dir.stat().st_dev, "Not same filesystem"
+          moved_apps = []
+          for name, expected_id in sorted(STAGED_APPS.items()):
+              src_app = staged_dir / name
+              dst_app = apps_dir / name
+              assert src_app.is_dir() and not src_app.is_symlink(), f"Missing staged app {name}"
+              assert not dst_app.exists(), f"Destination already exists: {dst_app}"
+              info = plistlib.loads((src_app / "Info.plist").read_bytes())
+              assert info.get("CFBundleIdentifier") == expected_id, f"ID mismatch {name}: {info.get('CFBundleIdentifier')}"
+              exe = info.get("CFBundleExecutable", "")
+              assert exe and "/" not in exe and (src_app / exe).is_file(), f"Missing executable {name}/{exe}"
+              assert (sigs_dir / expected_id).is_file(), f"Missing AppSignature {expected_id}"
+              st_before = src_app.lstat()
+              src_app.rename(dst_app)
+              st_after = dst_app.lstat()
+              assert st_after.st_ino == st_before.st_ino and st_after.st_uid == 0 and st_after.st_gid == 0, (
+                  f"Inode/owner changed for {name}: before={st_before} after={st_after}"
+              )
+              moved_apps.append(name)
+          rem = list(staged_dir.iterdir())
+          assert len(moved_apps) == 32 and len(rem) == 0, f"Moved={len(moved_apps)} remaining={rem}"
+          total_apps = sum(1 for p in apps_dir.iterdir() if p.name.endswith(".app"))
+          print(f"Moved {len(moved_apps)} verified staged system apps -> /Applications (total .app bundles: {total_apps})")
+          assert total_apps >= 173, f"Unexpected /Applications count: {total_apps}"
           PY
           df -h "$ROOTMNT"
           if [ -f "$OSMNT/usr/lib/dyld" ]; then sudo cp -p "$OSMNT/usr/lib/dyld" "$ROOTMNT/usr/lib/dyld"; fi
