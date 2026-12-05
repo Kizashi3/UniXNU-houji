@@ -2544,7 +2544,7 @@ new file mode 100644
 index 0000000..21c841a
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_dp.h
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,808 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 bounded single-station data transport. Hardware field definitions
 + * are from Linux v6.12 ath12k/{hal,hal_desc,hal_tx,hal_rx,dp,dp_rx,dp_tx}.
@@ -2630,7 +2630,7 @@ index 0000000..21c841a
 +    uint32_t rx_error_ring_last,rx_crypto_reject;
 +    unsigned peer_maps,peer_unmaps,last_htt_type;
 +    unsigned tx_bad;
-+    uint32_t tx_info_first,tx_info_second;
++    uint32_t tx_info_first,tx_info_second,tx_info_last,tx_info_last2;
 +    uint32_t tx_trace[8][3];
 +    unsigned queue_bank,next_queue_bank;
 +    unsigned reclaim_phase,reclaim_tid,reclaim_part,reo_cmd_seq,reo_pending,reo_expected,reo_consumed,reo_ack;
@@ -3269,6 +3269,7 @@ index 0000000..21c841a
 +                unsigned source=info&7, status=(info>>13)&15;
 +                if((source!=0 && source!=3) || status!=0) s->tx_bad++;
 +                if(!s->tx_packets) { s->tx_info_first=info; s->tx_info_second=gwq_u32(d+12); }
++                s->tx_info_last=info; s->tx_info_last2=gwq_u32(d+12);
 +                if (s->tx_packets < sizeof(s->tx_trace) / sizeof(s->tx_trace[0])) {
 +                    uint32_t *trace = s->tx_trace[s->tx_packets];
 +                    trace[0] = info;
@@ -4230,7 +4231,7 @@ index 0000000..aabbeaf
 +    unsigned active_policy;
 +    uint32_t tx_kbps;unsigned tx_rate_valid;
 +};
-+#define GWN_QUEUE_COUNT 32u
++#define GWN_QUEUE_COUNT 64u
 +#define GWN_FRAME_BYTES 1518u
 +struct gwn_packet {size_t bytes;uint8_t data[GWN_FRAME_BYTES];};
 +struct gwn_queue {unsigned head,tail,count;struct gwn_packet packets[GWN_QUEUE_COUNT];};
@@ -4526,7 +4527,7 @@ new file mode 100644
 index 0000000..7ec2ae0
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,434 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
@@ -4557,9 +4558,9 @@ index 0000000..7ec2ae0
 +}
 +static void gd_complete(void *v,uint32_t token,unsigned status) {
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;if(status)r->net_tx_errors++;
-+    if(r->station.phase==GWT_KEY_WAIT || status) {
++    if(r->station.phase==GWT_KEY_WAIT || (status && (r->dp.tx_bad<=24 || (r->dp.tx_bad&63)==0))) {
 +        IOLog("HOUJI WIFI TX-COMP: tok=%u st=%u tx_p=%u bad=%u info0=0x%08x info1=0x%08x\n",
-+            (unsigned)token,status,r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_first,(unsigned)r->dp.tx_info_second);
++            (unsigned)token,status,r->dp.tx_packets,r->dp.tx_bad,(unsigned)r->dp.tx_info_last,(unsigned)r->dp.tx_info_last2);
 +    }
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +    if(token && token==r->m4_tx_token)r->m4_tx_completion=status+1;
@@ -4593,8 +4594,10 @@ index 0000000..7ec2ae0
 +    if(r->mapping_error)return 1;
 +    *iova=r->dio.dma+GWD_MGMT;r->mgmt_cookie=cookie;return 0;
 +}
-+static void gt_done(void *v,uint32_t cookie,unsigned) {
++static void gt_done(void *v,uint32_t cookie,unsigned status) {
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++    if(status)IOLog("HOUJI WIFI MGMT-TX-COMP: cookie=%u st=%u phase=%u retries=%u freq=%u\n",
++        (unsigned)cookie,status,r->station.phase,r->station.mgmt_retries,r->station.request.bss.frequency);
 +    if(r->mgmt_cookie==cookie)r->mgmt_cookie=0;
 +}
 +static int gt_queue(void *v,unsigned tid,uint64_t *iova) {
@@ -4630,7 +4633,7 @@ index 0000000..7ec2ae0
 +     * has actually entered the station state machine can complete its join.
 +     * A late rekey after a failed replacement must preserve that failure. */
 +    if(phase==GWT_RUN && !r->join_pending && r->net_result==GWN_RESULT_PENDING){r->net_result=GWN_RESULT_SUCCESS;r->net_status=0;r->assoc_notice=1;
-+        r->profile_connected=r->profile_valid;r->retry_count=0;r->retry_at=0;r->next_roam_scan=gw_now(r)+30000;}
++        r->profile_connected=r->profile_valid;r->retry_count=0;r->retry_at=0;r->next_roam_scan=gw_now(r)+120000;}
 +    else if(phase==GWT_STOPPING || phase==GWT_FAILED) {
 +        if(!r->join_pending && (r->net_result==GWN_RESULT_PENDING || r->net_result==GWN_RESULT_RSN_TIMEOUT)){
 +            if(r->net_result!=GWN_RESULT_RSN_TIMEOUT)r->net_result=error==GWT_TIMEOUT?GWN_RESULT_TIMEOUT:GWN_RESULT_FAILURE;
@@ -4801,7 +4804,7 @@ index 0000000..7ec2ae0
 +        gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
 +        gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
 +    }
-+    for(unsigned i=0;i<16 && r->tx_queue.count && r->dp.authorized;i++) {
++    for(unsigned i=0;i<16 && r->tx_queue.count && r->dp.authorized && !r->wmi.scanning;i++) {
 +        const struct gwn_packet *p=gwn_front(&r->tx_queue);
 +        int error=gwd_send(&r->dp,&r->dio,p->data,p->bytes,++r->net_token);
 +        if(error==GWD_FULL)break;if(error)r->net_tx_errors++;gwn_pop(&r->tx_queue);
@@ -6075,7 +6078,7 @@ new file mode 100644
 index 0000000..b272f25
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_regulatory.h
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,126 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Firmware regulatory rules: Linux v6.12 ath12k/wmi.{h,c}; legacy layout
 + * retained in ath11k/wmi.h. This table grants no permission without a valid
@@ -6183,7 +6186,7 @@ index 0000000..b272f25
 +        const struct gwreg_rule *r=&s->rules[i];
 +        if(frequency-10<r->start || frequency+10>r->end)continue;
 +        if(r->bandwidth<20 || (r->flags&forbid_flags))return 0;
-+        if(r->power*2<p)p=r->power*2;if(r->gain*2<g)g=r->gain*2;allowed=1;
++        if(r->power<p)p=r->power;if(r->gain<g)g=r->gain;allowed=1;
 +    }
 +    if(!allowed)return 0;*power=p;*gain=g;return 1;
 +}
@@ -6196,6 +6199,10 @@ index 0000000..b272f25
 +    unsigned *power,unsigned *gain) {
 +    /* Passive RX scan & beacon-verified client STA join: only forbid DISABLED/NO_OFDM/NO_20MHz. */
 +    return gwreg_channel_flags(s,frequency,1u|64u|2048u,power,gain);
++}
++static inline int gwreg_channel_dfs(const struct gwreg_state *s,unsigned frequency) {
++    unsigned p=0,g=0;
++    return gwreg_channel_passive(s,frequency,&p,&g) && !gwreg_channel_flags(s,frequency,1u|8u|64u|2048u,&p,&g);
 +}
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_rsn.h b/iokit/Kernel/arm/houji_wifi_rsn.h
@@ -7006,7 +7013,7 @@ index 0000000..c36f3e2
 +            if(error && r->wio.scan_done)r->wio.scan_done(r->wio.context,(unsigned)error,r->wmi.scan_id);
 +        } else if(r->profile_valid && r->profile_connected && !r->profile.has_bssid && r->station.phase==GWT_RUN && now>=r->next_roam_scan) {
 +            struct gww_scan_request scan;struct gwn_join desired=r->profile;desired.has_bssid=0;
-+            gn_directed_scan(&desired,&scan);gwn_clear(&desired,sizeof(desired));r->next_roam_scan=now+30000;
++            gn_directed_scan(&desired,&scan);gwn_clear(&desired,sizeof(desired));r->next_roam_scan=now+120000;
 +            (void)gn_begin_scan(r,GWN_SCAN_ROAM,&scan);
 +        }
 +    }
@@ -7197,7 +7204,7 @@ new file mode 100644
 index 0000000..46a76fb
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_station.h
-@@ -0,0 +1,527 @@
+@@ -0,0 +1,528 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 station control: Linux v6.12 ath12k wmi.h/wmi.c/mac.c/hw.c.
 + * Legacy 20 MHz, open authentication, PSK or SAE with CCMP-128. The kernel
@@ -7342,7 +7349,8 @@ index 0000000..46a76fb
 +    gwq_w32(c+20,s->request.pmf?2:0); /* WMI_VDEV_START_PMF_ENABLED */
 +    gwq_w32(c+76,1);gwq_w32(c+80,1);gwq_w32(c+100,1);gwq_w32(c+112,0xffffffffu);
 +    c=p+120;gww_tlv(c,80,24);gwq_w32(c+4,s->request.bss.frequency);
-+    gwq_w32(c+8,s->request.bss.frequency);gwq_w32(c+16,s->request.bss.frequency<3000?1:0);
++    unsigned cinfo=(s->request.bss.frequency<3000?1u:0u)|(gwreg_channel_dfs(&s->wmi->regulatory,s->request.bss.frequency)?(1u<<10):0u);
++    gwq_w32(c+8,s->request.bss.frequency);gwq_w32(c+16,cinfo);
 +    gwq_w32(c+20,(s->channel.max_power<<8)|(s->channel.max_reg_power<<16));
 +    gwq_w32(c+24,s->channel.max_antenna_gain|(s->channel.max_power<<8));gww_tlv(p+148,18,0);
 +    s->start_sent=1;return gwt_send(s,p,sizeof(p));
@@ -7730,7 +7738,7 @@ new file mode 100644
 index 0000000..5225283
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_wmi.h
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,563 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * HTC and WMI TLV transport for WCN7850. Wire definitions and
 + * resource defaults: Linux v6.12 ath12k/{htc.h,htc.c,wmi.h,wmi.c,hw.h}.
@@ -8170,14 +8178,16 @@ index 0000000..5225283
 +    if(s->error || !s->vdev || !s->fw_ready || !io->now_ms)return GWW_STATE;if(s->scanning)return GWW_BUSY;
 +    if(!s->scan_prepared) {
 +        uint8_t p[32]={0};
-+        const unsigned params[][3]={{0,34,s->chains},{0,0,0},{0,1,1},{0,2,0}};
++        gwq_w32(p,0x5008);gww_tlv(p+4,95,12);gwq_w32(p+8,0);gwq_w32(p+12,34);gwq_w32(p+16,s->chains);
++        int e=gww_send(s,io,s->endpoint,p,20);if(e)return e;
++        static const unsigned ps_params[][2]={{4,0},{0,0},{1,1},{2,0}};
 +        for(unsigned i=0;i<4;i++) {
-+            for(unsigned j=0;j<16;j++)p[j]=0;gwq_w32(p,0x5008);gww_tlv(p+4,95,12);
-+            for(unsigned j=0;j<3;j++)gwq_w32(p+8+4*j,params[i][j]);
-+            int e=gww_send(s,io,s->endpoint,p,20);if(e)return e;
++            for(unsigned j=0;j<20;j++)p[j]=0;gwq_w32(p,0x9002);gww_tlv(p+4,109,12);
++            gwq_w32(p+8,0);gwq_w32(p+12,ps_params[i][0]);gwq_w32(p+16,ps_params[i][1]);
++            e=gww_send(s,io,s->endpoint,p,20);if(e)return e;
 +        }
 +        for(unsigned j=0;j<16;j++)p[j]=0;gwq_w32(p,0x9001);gww_tlv(p+4,108,8);
-+        gwq_w32(p+8,0);gwq_w32(p+12,0);int e=gww_send(s,io,s->endpoint,p,16);
++        gwq_w32(p+8,0);gwq_w32(p+12,0);e=gww_send(s,io,s->endpoint,p,16);
 +        if(e)return e;
 +        uint8_t list[1024]={0};const unsigned channels=GWW_SCAN_CHANNELS;
 +        gwq_w32(list,0x3003);gww_tlv(list+4,79,12);gwq_w32(list+8,channels);
@@ -8186,9 +8196,10 @@ index 0000000..5225283
 +        for(unsigned i=0;i<channels;i++) {
 +            unsigned freq=gww_scan_frequencies[i],rp=0,rg=0;
 +            unsigned can_active=gwreg_channel(&s->regulatory,freq,&rp,&rg);
-+            unsigned info=(freq<3000?1u:0u)|(can_active?0u:(1u<<7));
-+            unsigned pwr=gwreg_channel_passive(&s->regulatory,freq,&rp,&rg)?rp:40u;
-+            if(pwr>60u)pwr=60u;
++            unsigned is_dfs=gwreg_channel_dfs(&s->regulatory,freq);
++            unsigned info=(freq<3000?1u:0u)|(can_active?0u:(1u<<7))|(is_dfs?(1u<<10):0u);
++            unsigned pwr=gwreg_channel_passive(&s->regulatory,freq,&rp,&rg)?rp:20u;
++            if(pwr>30u)pwr=30u;
 +            gww_tlv(list+at,80,24);gwq_w32(list+at+4,freq);gwq_w32(list+at+8,freq);
 +            gwq_w32(list+at+12,0);gwq_w32(list+at+16,info);
 +            gwq_w32(list+at+20,(pwr<<8)|(pwr<<16));gwq_w32(list+at+24,pwr<<8);at+=28;
@@ -8217,8 +8228,12 @@ index 0000000..5225283
 +        for(unsigned j=0;j<i;j++)if(q.frequencies[i]==q.frequencies[j])return GWW_ARGUMENT;
 +    }
 +    unsigned channels=0;
-+    for(unsigned i=0;i<q.frequency_count;i++)
-+        if(!q.active || gwreg_channel_passive(&s->regulatory,q.frequencies[i],&power,&gain))q.frequencies[channels++]=q.frequencies[i];
++    for(unsigned i=0;i<q.frequency_count;i++) {
++        int ok=(q.active && q.connected)
++            ? gwreg_channel(&s->regulatory,q.frequencies[i],&power,&gain)
++            : (!q.active || gwreg_channel_passive(&s->regulatory,q.frequencies[i],&power,&gain));
++        if(ok)q.frequencies[channels++]=q.frequencies[i];
++    }
 +    if(!channels && q.active){q.active=0;channels=q.frequency_count;}
 +    if(!channels)return GWW_STATE;q.frequency_count=channels;
 +    /* Firmware constructs real probe requests. A wildcard BSSID must be all
@@ -8270,13 +8285,15 @@ index 0000000..5225283
 +    if(s->error){gww_complete(s,io,s->error);return;}
 +    if(!s->scan_cancel_pending && s->scan_reg_generation!=s->regulatory.generation) {
 +        unsigned power=0,gain=0;s->scan_reg_generation=s->regulatory.generation;
-+        if(s->scan_request.connected && !gwreg_channel(&s->regulatory,s->scan_request.home_frequency,&power,&gain)) {
++        if(s->scan_request.connected && !gwreg_channel_passive(&s->regulatory,s->scan_request.home_frequency,&power,&gain)) {
 +            s->scan_failure=GWW_STATE;(void)gww_scan_cancel(s,io);return;
 +        }
-+        for(unsigned i=0;s->scan_request.active && i<s->scan_request.frequency_count;i++)
-+            if(!gwreg_channel(&s->regulatory,s->scan_request.frequencies[i],&power,&gain)) {
-+                s->scan_failure=GWW_STATE;(void)gww_scan_cancel(s,io);return;
-+            }
++        for(unsigned i=0;s->scan_request.active && i<s->scan_request.frequency_count;i++) {
++            int ok=s->scan_request.connected
++                ? gwreg_channel(&s->regulatory,s->scan_request.frequencies[i],&power,&gain)
++                : gwreg_channel_passive(&s->regulatory,s->scan_request.frequencies[i],&power,&gain);
++            if(!ok) { s->scan_failure=GWW_STATE;(void)gww_scan_cancel(s,io);return; }
++        }
 +    }
 +    if(io->now_ms(io->context)<s->scan_deadline)return;
 +    if(!s->scan_cancel_pending){s->scan_failure=GWW_TIMEOUT;(void)gww_scan_cancel(s,io);return;}

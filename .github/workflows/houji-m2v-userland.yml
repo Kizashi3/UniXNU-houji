@@ -1314,6 +1314,21 @@ jobs:
               ' if(origXrFmt)texture.xrSurfaceFmt=origXrFmt;\n'
               ' return (id<MTLTexture>)texture;',
           )
+          # 9. iOS 16.7.16 CoreImage SPI: -[CIKernelLibrary newFunctionWithName:] dispatches
+          #    names listed in -[NBLibrary externFunctionNames] to -[NBLibrary newExternFunctionWithName:]
+          #    and immediately dereferences [fn bitCodeHash] (ldp q0, q1, [x0] @ CoreImage+0x1daac4).
+          #    Delegating to newFunctionWithName: returns ciKernelFunction() with a valid 32-byte
+          #    bitCodeHash, fixing mediaserverd SIGSEGV loop, SpringBoard FigXPC hang, and volume keys.
+          replace_once(
+              "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm",
+              '- (id<MTLFunction>)newFunctionWithName:(NSString *)name {\n'
+              ' const uint64_t functionBegan=nowUs();',
+              '- (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {\n'
+              ' return [self newFunctionWithName:name];\n'
+              '}\n'
+              '- (id<MTLFunction>)newFunctionWithName:(NSString *)name {\n'
+              ' const uint64_t functionBegan=nowUs();',
+          )
           PY
 
       - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)

@@ -57,7 +57,7 @@ static inline void houji_battery_derive_state(const HoujiBattmgr *b, HoujiBatter
     out->is_charging = charging;
     out->fully_charged = full;
     out->at_warn_level = (pct <= 20u) ? 1u : 0u;
-    out->at_critical_level = (pct <= 5u) ? 1u : 0u;
+    out->at_critical_level = (pct == 0u && !ext) ? 1u : 0u;
     out->current_capacity = pct;
     out->max_capacity = 100u;
     if (b->valid & (1u << HoujiBmCurrent)) {
