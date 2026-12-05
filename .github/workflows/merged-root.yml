@@ -143,6 +143,50 @@ jobs:
             test "$owner" = "0:0"
           done
           sudo find "$ROOTMNT/System/Cryptexes/App" -maxdepth 4 | head -n 60
+          # Preserve root27 startup-compatibility fixes so mediaserverd does not crash-loop
+          # in BWCoreImageFilterRenderer/PortraitFilters (which breaks Volume HUD, Control Center, and wake):
+          # 1) MediaToolbox SubServerConfiguration.plist: StartRecorderServer = False
+          # 2) Move /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin -> HAL.disabled/
+          # 3) Move /System/Library/LaunchDaemons/com.apple.mobileactivationd.plist -> /private/var/db/houji-disabled-jobs/
+          sudo "$(command -v python3)" - "$ROOTMNT" <<'PY'
+          import os, plistlib, shutil, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for sub in ("D22", "D221", "Default"):
+              pl_path = root / f"System/Library/Frameworks/MediaToolbox.framework/{sub}/SubServerConfiguration.plist"
+              assert pl_path.is_file(), f"Missing {pl_path}"
+              obj = plistlib.loads(pl_path.read_bytes())
+              obj["StartRecorderServer"] = False
+              data = plistlib.dumps(obj, fmt=plistlib.FMT_BINARY, sort_keys=False)
+              pl_path.write_bytes(data)
+              os.chown(pl_path, 0, 0)
+              os.chmod(pl_path, 0o644)
+              chk = plistlib.loads(pl_path.read_bytes())
+              assert chk.get("StartRecorderServer") is False, f"Verify failed: {pl_path}"
+              print(f"Updated {pl_path}: {chk}")
+          hal_src = root / "Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin"
+          hal_dst_dir = root / "Library/Audio/Plug-Ins/HAL.disabled"
+          hal_dst = hal_dst_dir / "VirtualAudio.plugin"
+          assert hal_src.exists(), f"Missing {hal_src}"
+          hal_dst_dir.mkdir(parents=True, exist_ok=True)
+          os.chown(hal_dst_dir, 0, 0)
+          os.chmod(hal_dst_dir, 0o755)
+          shutil.move(str(hal_src), str(hal_dst))
+          assert not hal_src.exists() and hal_dst.exists(), "HAL move verify failed"
+          print(f"Moved {hal_src} -> {hal_dst}")
+          ma_src = root / "System/Library/LaunchDaemons/com.apple.mobileactivationd.plist"
+          ma_dst_dir = root / "private/var/db/houji-disabled-jobs"
+          ma_dst = ma_dst_dir / "com.apple.mobileactivationd.plist"
+          assert ma_src.is_file(), f"Missing {ma_src}"
+          ma_dst_dir.mkdir(parents=True, exist_ok=True)
+          os.chown(ma_dst_dir, 0, 0)
+          os.chmod(ma_dst_dir, 0o755)
+          shutil.move(str(ma_src), str(ma_dst))
+          os.chown(ma_dst, 0, 0)
+          os.chmod(ma_dst, 0o644)
+          assert not ma_src.exists() and ma_dst.is_file(), "mobileactivationd move verify failed"
+          print(f"Moved {ma_src} -> {ma_dst}")
+          PY
           df -h "$ROOTMNT"
           if [ -f "$OSMNT/usr/lib/dyld" ]; then sudo cp -p "$OSMNT/usr/lib/dyld" "$ROOTMNT/usr/lib/dyld"; fi
           echo "service inventory"
