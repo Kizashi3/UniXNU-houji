@@ -150,7 +150,7 @@ index 5c88e69..096be94 100644
  
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -926,3 +930,150 @@ sys_perf_notify(thread_t thread, int pid)
+@@ -926,3 +930,235 @@ sys_perf_notify(thread_t thread, int pid)
  
  	return ret;
  }
@@ -208,6 +208,65 @@ index 5c88e69..096be94 100644
 + * HOUJI-ABORT: dump 24-frame user backtrace + non-DSC code fingerprint for the
 + * crashing thread on SIGABRT (before proc_exit tears down vm_map).
 + */
++static void
++houji_dump_cr_str(vm_map_t map, int pid, const char *mod, const char *fld, uint64_t ptr)
++{
++	ptr &= 0x0000ffffffffffffULL;
++	if (ptr < 0x100000000ULL) {
++		return;
++	}
++	char buf[769];
++	size_t got = 0;
++	while (got < 768) {
++		size_t chunk = 64;
++		if (vm_map_read_user(map, ptr + got, buf + got, chunk) != KERN_SUCCESS) {
++			size_t rem = 0x1000 - ((ptr + got) & 0xfff);
++			if (rem > 0 && rem < chunk &&
++			    vm_map_read_user(map, ptr + got, buf + got, rem) == KERN_SUCCESS) {
++				size_t k;
++				for (k = 0; k < rem && buf[got + k] != '\0'; k++) {}
++				got += k;
++			}
++			break;
++		}
++		int nul = 0;
++		for (size_t k = 0; k < chunk; k++) {
++			if (buf[got + k] == '\0') {
++				got += k;
++				nul = 1;
++				break;
++			}
++		}
++		if (nul) {
++			break;
++		}
++		got += chunk;
++	}
++	if (got == 0) {
++		return;
++	}
++	buf[got] = '\0';
++	for (size_t k = 0; k < got; k++) {
++		unsigned char ch = (unsigned char)buf[k];
++		if (ch == '\n' || ch == '\r' || ch == '\t') {
++			buf[k] = ' ';
++		} else if (ch < 0x20 || ch >= 0x7f) {
++			buf[k] = '?';
++		}
++	}
++	for (size_t off = 0; off < got; off += 200) {
++		size_t nseg = got - off;
++		if (nseg > 200) {
++			nseg = 200;
++		}
++		char seg[201];
++		memcpy(seg, buf + off, nseg);
++		seg[nseg] = '\0';
++		printf("HOUJI-ABORT-CR: pid %d %s.%s+%lu: %s\n",
++		    pid, mod, fld, (unsigned long)off, seg);
++	}
++}
++
 +void
 +houji_sample_abort(const char *name, int pid, task_t task, thread_t thread)
 +{
@@ -298,6 +357,32 @@ index 5c88e69..096be94 100644
 +				    pid, i, addr, insns[0], insns[1], insns[2], insns[3]);
 +				code_dumped++;
 +			}
++		}
++	}
++
++	/* Dump iOS 16.7.16 DSC __DATA,__crash_info messages (NSException reason + First throw stack!). */
++	static const struct { const char *mod; uint64_t va; } cr_mods[] = {
++		{ "CF",     0x1dcdd68a8ULL },
++		{ "cxxabi", 0x1dee72e20ULL },
++		{ "Found",  0x1dcd6a3a8ULL },
++		{ "CI",     0x1dd2b89e0ULL },
++		{ "disp",   0x1dcff9980ULL },
++		{ "libc",   0x1dcff9a68ULL },
++		{ "xpc",    0x1dee7c598ULL },
++		{ "UIKit",  0x1dce69e18ULL },
++		{ "Swift",  0x1dcd315e8ULL },
++		{ "CM",     0x1dd135df8ULL },
++		{ "CMCap",  0x1dd5ef9c0ULL },
++		{ "QC",     0x1dcdfb0b8ULL },
++		{ "IOSurf", 0x1dd6a6d50ULL },
++	};
++	for (size_t m = 0; m < sizeof(cr_mods) / sizeof(cr_mods[0]); m++) {
++		uint64_t cr[5];
++		if (vm_map_read_user(map, cr_mods[m].va + slide, cr, sizeof(cr)) == KERN_SUCCESS &&
++		    cr[0] == 5) {
++			if (cr[1]) houji_dump_cr_str(map, pid, cr_mods[m].mod, "msg", cr[1]);
++			if (cr[3]) houji_dump_cr_str(map, pid, cr_mods[m].mod, "bt", cr[3]);
++			if (cr[4]) houji_dump_cr_str(map, pid, cr_mods[m].mod, "msg2", cr[4]);
 +		}
 +	}
 +}
