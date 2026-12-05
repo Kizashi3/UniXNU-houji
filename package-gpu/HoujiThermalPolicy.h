@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * TSENS v2 format: Linux drivers/thermal/qcom/tsens-v2.c.
- * Thresholds here are houji policy (95 C cap, 5 C hysteresis, 110 C floor).
+ * Thresholds here are houji policy (caller trip e.g. 78 C CPU / 75 C GPU, 5 C hysteresis, 110 C floor).
  */
 #ifndef HOUJI_THERMAL_POLICY_H
 #define HOUJI_THERMAL_POLICY_H

@@ -137,7 +137,8 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			if (ok && t >= 950) {
+			const int trip = (i < 4u) ? 780 : 750;
+			if (ok && t >= trip) {
 				++g.hot;
 			}
 			if (ok && t > 0 && (unsigned)t > g.peak) {
@@ -145,13 +146,13 @@ worker(void *, wait_result_t)
 			}
 			const unsigned prevCap = __atomic_load_n(&g.cap, __ATOMIC_RELAXED);
 			const bool prevValid = __atomic_load_n(&g.valid, __ATOMIC_RELAXED);
-			const unsigned cap = houjiThermalChoose(&g.policy, levels, ok, t, 950);
+			const unsigned cap = houjiThermalChoose(&g.policy, levels, ok, t, trip);
 			__atomic_store_n(&g.valid, ok, __ATOMIC_RELEASE);
 			__atomic_store_n(&g.temperature, t, __ATOMIC_RELAXED);
 			__atomic_store_n(&g.cap, cap, __ATOMIC_RELEASE);
 			if (!sample || ok != prevValid || cap != prevCap) {
-				IOLog("HOUJI THERMAL: g=%u valid=%u deciC=%d cap=%u/%u peak=%u inv=%u\n",
-				    i, ok ? 1u : 0u, t, cap, levels, g.peak, g.invalid);
+				IOLog("HOUJI THERMAL: g=%u valid=%u deciC=%d cap=%u/%u trip=%d peak=%u inv=%u\n",
+				    i, ok ? 1u : 0u, t, cap, levels, trip, g.peak, g.invalid);
 			}
 		}
 		if (logPeriodic) {
@@ -344,7 +345,7 @@ worker(void *, wait_result_t)
 		recent = ((recent << 1) | (nextSubmits != submits ? 1u : 0u)) & 15u;
 		submits = nextSubmits;
 		if (__builtin_popcount(recent) >= 2) {
-			frameUntilNs = curNs + 300000000ULL;
+			frameUntilNs = curNs + 150000000ULL;
 		}
 		const bool framing = curNs < frameUntilNs;
 
@@ -368,7 +369,7 @@ worker(void *, wait_result_t)
 		if (touch != 0 && now >= touch) {
 			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
 		}
-		const bool boosted = touchAgeNs < 1000000000ULL;
+		const bool boosted = touchAgeNs < 250000000ULL;
 
 		for (unsigned id = 0; id < kDomains; ++id) {
 			Domain &w = gDom[id];
@@ -501,7 +502,7 @@ worker(void *, wait_result_t)
 	if (!houjiGpuOppFreqKhz(level)) {
 		level = HOUJI_GPU_BOOT_LEVEL;
 	}
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS\n",
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS p3o\n",
 	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u, userCap, houjiGpuOppFreqKhz(userCap) / 1000u);
 
 	HoujiGpuGovernorPolicy policy = {};
@@ -584,7 +585,7 @@ worker(void *, wait_result_t)
 		const unsigned cap = thermal < userCap ? thermal : userCap;
 		const unsigned wake = (now < wakeUntil ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
 		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, active ? 1u : 0u,
-		    touchNs < 1000000000ULL ? 1u : 0u, wake, queued);
+		    touchNs < 300000000ULL ? 1u : 0u, wake, queued);
 		if (!houjiGpuOppFreqKhz(want)) {
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;

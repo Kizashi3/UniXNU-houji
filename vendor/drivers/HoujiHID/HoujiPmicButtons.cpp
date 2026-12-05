@@ -29,7 +29,7 @@ constexpr unsigned kRtcPpid = 0x061u;
 constexpr unsigned kPower = 1u;
 constexpr unsigned kVolumeUp = 2u;
 constexpr unsigned kVolumeDown = 4u;
-constexpr unsigned kPeriodMs = 20u;
+constexpr unsigned kPeriodMs = 40u;
 
 /* Calibrated against TWRP probe at 2026-11-27 11:56:45 +08:00 (03:56:45 UTC). */
 constexpr uint64_t kRtcEpochOffset = 1795420969ULL;
@@ -170,10 +170,10 @@ void sampleKeys(void *, wait_result_t)
             if (previous != state) {
                 previous = state;
                 repeats = 0;
-            } else if (repeats < 2) {
+            } else if (repeats < 1) {
                 ++repeats;
             }
-            if (repeats == 2) {
+            if (repeats == 1) {
                 if (!armed && state == 0) {
                     armed = true;
                     IOLog("HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4\n");

@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..a80c4b2
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1183 @@
+@@ -0,0 +1,1193 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1005,12 +1005,22 @@ index 0000000..a80c4b2
 +        IOLockLock(r->lock);r->ready=1;r->powered=1;IOLockUnlock(r->lock);
 +        if(!r->owner->publishInterface())r->error=9;}
 +    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; not yet associated\n");
++    unsigned idle_ticks=0,last_rx=0,last_tx=0;
 +    while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +        r->error_domain="TRANSPORT";r->operation="transport-poll";
 +        IOLockLock(r->lock);
 +        gn_work(r);
-+        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);IOLockUnlock(r->lock);
-+        gn_deliver(r);IOSleep(5);
++        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);
++        unsigned busy=(r->dp.rx_packets!=last_rx)||(r->dp.tx_packets!=last_tx)||
++            r->tx_queue.count||r->rx_queue.count||r->eapol_queue.count||
++            r->scan_pending||r->wmi.scanning||r->join_pending||r->disconnect_pending||
++            (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN);
++        last_rx=r->dp.rx_packets;last_tx=r->dp.tx_packets;
++        IOLockUnlock(r->lock);
++        gn_deliver(r);
++        if(busy)idle_ticks=0;
++        else if(idle_ticks<40)idle_ticks++;
++        IOSleep(idle_ticks>=40?25:5);
 +    }
 +    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
 +        r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,

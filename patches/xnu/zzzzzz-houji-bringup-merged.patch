@@ -84,22 +84,22 @@ index c69d246..59fe55e 100644
 +	return idle;
 +}
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8446b8e..2f6da92 100644
+index 8446b8e..1012a71 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -246,6 +246,48 @@ rt_runq_is_low_latency(processor_set_t pset)
+@@ -246,6 +246,45 @@ rt_runq_is_low_latency(processor_set_t pset)
  
  TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
  
 +/*
-+ * Houji SM8650 QoS-aware placement (default on; houji_sched_qos=0 restores legacy X4-first).
++ * Houji SM8650 QoS-aware placement (p3o; default on, houji_sched_qos=0 restores legacy X4-first).
 + * Topology: CPU 0..1 = A520 E-cores (0x03), CPU 2..4 = A720 Mid-3 (0x1C),
 + * CPU 5..6 = A720 Mid-2 (0x60), CPU 7 = Cortex-X4 Prime (0x80).
 + */
 +TUNABLE(uint32_t, houji_sched_qos, "houji_sched_qos", 1);
 +
 +static inline int
-+houji_pick_idle_cpu(uint64_t idle_map, int sched_pri)
++houji_pick_idle_cpu(uint64_t idle_map, int sched_pri, bool is_kernel)
 +{
 +	if (!idle_map) {
 +		return -1;
@@ -108,27 +108,24 @@ index 8446b8e..2f6da92 100644
 +		uint64_t big = idle_map & 0xFCULL;
 +		return big ? (63 - __builtin_clzll(big)) : -1;
 +	}
-+	if (sched_pri <= BASEPRI_UTILITY) {
-+		/* Background / utility: E-cores first, then A720 mid, A720 high, X4 last. */
++	if (sched_pri <= BASEPRI_DEFAULT || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
++		/* Background, default daemons, and routine kernel pollers (pri <= 81):
++		 * pack onto A520 E-cores first, spilling to A720 mid -> A720 high -> X4 last.
++		 * Latency-critical kernel threads (e.g. AppleCLCD presentThread at pri 92 > 81)
++		 * keep full Prime/Big placement below. */
 +		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
 +		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
 +		if (idle_map & 0x60ULL) return lsb_first(idle_map & 0x60ULL);
 +		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
 +	}
-+	if (sched_pri < BASEPRI_USER_INITIATED) {
-+		/* Normal / default: A720 before E-cores, avoiding X4 wakeups for routine tasks. */
-+		if (idle_map & 0x7CULL) return lsb_first(idle_map & 0x7CULL);
++	if (sched_pri < BASEPRI_FOREGROUND) {
++		/* User-initiated (32..46): A720 mid -> A720 high -> E-cores -> X4 last. */
++		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
++		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
 +		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
 +		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
 +	}
-+	if (sched_pri < BASEPRI_FOREGROUND) {
-+		/* User-initiated: A720 high -> A720 mid -> X4 -> E-cores. */
-+		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
-+		if (idle_map & 0x1CULL) return 63 - __builtin_clzll(idle_map & 0x1CULL);
-+		if (idle_map & 0x80ULL) return 7;
-+		return lsb_first(idle_map);
-+	}
-+	/* Foreground / UI / graphics / kernel high-priority: X4 -> A720 -> E-cores. */
++	/* Foreground / UI / graphics / high-pri kernel (> BASEPRI_KERNEL): X4 -> A720 -> E-cores. */
 +	if (idle_map & 0xFCULL) return 63 - __builtin_clzll(idle_map & 0xFCULL);
 +	return lsb_first(idle_map);
 +}
@@ -136,12 +133,13 @@ index 8446b8e..2f6da92 100644
  /* TODO: enable this, to 50us (less than the deferred IPI latency, to beat a spill) */
  TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 0); /* microseconds */
  static uint64_t nonurgent_preemption_timer_abs = 0;
-@@ -5137,6 +5179,32 @@ choose_processor(
+@@ -5137,6 +5176,33 @@ choose_processor(
  			if (mc_processor != PROCESSOR_NULL) {
  				processor = mc_processor->processor_primary;
  			}
-+			/* Houji SM8650 QoS-aware hint steering (or legacy X4-first when houji_sched_qos=0). */
++			/* Houji SM8650 QoS-aware hint steering (p3o; houji_sched_qos=0 restores legacy X4-first). */
 +			uint64_t houji_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & pset->primary_map;
++			const bool houji_is_kern = is_kerneltask(get_threadtask(thread));
 +			if (!houji_sched_qos) {
 +				if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
 +					uint64_t big_idle = houji_idle & 0xFCULL;
@@ -151,16 +149,16 @@ index 8446b8e..2f6da92 100644
 +				}
 +			} else if (houji_idle != 0) {
 +				int picked = -1;
-+				if (thread->sched_pri <= BASEPRI_UTILITY) {
++				if (thread->sched_pri <= BASEPRI_DEFAULT || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
 +					if (processor == PROCESSOR_NULL || processor->cpu_id >= 2) {
-+						picked = houji_pick_idle_cpu(houji_idle & 0x03ULL, thread->sched_pri);
++						picked = houji_pick_idle_cpu(houji_idle & 0x03ULL, thread->sched_pri, houji_is_kern);
 +					}
-+				} else if (thread->sched_pri < BASEPRI_USER_INITIATED) {
-+					if (processor == PROCESSOR_NULL || processor->cpu_id == 7) {
-+						picked = houji_pick_idle_cpu(houji_idle & 0x7CULL, thread->sched_pri);
++				} else if (thread->sched_pri < BASEPRI_FOREGROUND) {
++					if (processor == PROCESSOR_NULL || processor->cpu_id == 7 || processor->cpu_id < 2) {
++						picked = houji_pick_idle_cpu(houji_idle & 0x7CULL, thread->sched_pri, houji_is_kern);
 +					}
 +				} else if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
-+					picked = houji_pick_idle_cpu(houji_idle & 0xFCULL, thread->sched_pri);
++					picked = houji_pick_idle_cpu(houji_idle & 0xFCULL, thread->sched_pri, houji_is_kern);
 +				}
 +				if (picked >= 0) {
 +					processor = processor_array[picked];
@@ -169,18 +167,18 @@ index 8446b8e..2f6da92 100644
  		}
  	}
  
-@@ -5332,6 +5400,10 @@ no_available_cpus:
+@@ -5332,6 +5398,10 @@ no_available_cpus:
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask);
-+		int houji_cpu = houji_pick_idle_cpu(idle_primary_map, thread->sched_pri);
++		int houji_cpu = houji_pick_idle_cpu(idle_primary_map, thread->sched_pri, is_kerneltask(get_threadtask(thread)));
 +		if (houji_cpu >= 0) {
 +			return processor_array[houji_cpu];
 +		}
  		uint64_t preferred_idle_primary_map = idle_primary_map & pset->perfcontrol_cpu_preferred_bitmask;
  
  		/* there shouldn't be a pending AST if the processor is idle */
-@@ -8575,7 +8647,15 @@ try_again:
+@@ -8575,7 +8645,15 @@ try_again:
  		primary_map = bit_ror64(primary_map, 1);
  	}
  
