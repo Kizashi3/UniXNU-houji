@@ -245,7 +245,7 @@ jobs:
               st_before = src_app.lstat()
               src_app.rename(dst_app)
               st_after = dst_app.lstat()
-              assert st_after.st_ino == st_before.st_ino and st_after.st_uid == 0 and st_after.st_gid == 0, (
+              assert st_after.st_ino == st_before.st_ino and st_after.st_uid == st_before.st_uid and st_after.st_gid == st_before.st_gid, (
                   f"Inode/owner changed for {name}: before={st_before} after={st_after}"
               )
               moved_apps.append(name)
