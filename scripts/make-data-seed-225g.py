@@ -103,9 +103,44 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
         "FBLaunchWatchdogExceptions": {"com.apple.purplebuddy": 100.0},
         "MCForceShowCloudConfigurationUI": False,
         "SBDisableAutoDim": True,
-        "SBDontDimOrLockOnAC": True,
+        "SBDontDimOrLockOnAC": False,
+        "SBDontLockEver": False,
         "SBDisableIdleSleep": True,
+        "SBLastSystemVersion": BUILD,
+        "SBFWebClipUtilitiesLastSanitizedBuildVersionUserDefaultsKey": BUILD,
+        "SBShowBatteryPercentage": True,
+        "CAEnableDeepFramebuffer": False,
+        "CAEnableFramebufferCompression": False,
+        "CAEnableIOSurfaceCompression": False,
+        "ForceNoBuddy": True,
     })
+    # Pre-seed 8-bit BGRA display prefs so backboardd never allocates a 10-bit b3a8 deep framebuffer on Boot #1
+    # and set ForceNoBuddy=True in .GlobalPreferences so SetupAssistant skips the post-update MiniBuddy screen.
+    ca_prefs = {
+        "CAEnableDeepFramebuffer": False,
+        "CAEnableFramebufferCompression": False,
+        "CAEnableIOSurfaceCompression": False,
+    }
+    merge_pref(target, "com.apple.backboardd", ca_prefs)
+    merge_pref(target, ".GlobalPreferences", {
+        **ca_prefs,
+        "ForceNoBuddy": True,
+        "AppleLanguages": ["zh-Hans-US", "en"],
+        "AppleLocale": "zh-Hans_US",
+    })
+    root_prefs = target / "root/Library/Preferences"
+    root_prefs.mkdir(parents=True, exist_ok=True)
+    for d in (target / "root", target / "root/Library", root_prefs):
+        os.chmod(d, 0o755)
+        os.chown(d, 0, 0)
+    for fn, vals in (
+        ("com.apple.backboardd.plist", ca_prefs),
+        (".GlobalPreferences.plist", {"CAEnableDeepFramebuffer": False, "ForceNoBuddy": True}),
+    ):
+        rp = root_prefs / fn
+        rp.write_bytes(plistlib.dumps(vals, fmt=plistlib.FMT_BINARY))
+        os.chmod(rp, 0o644)
+        os.chown(rp, 0, 0)
     merge_pref(target, "com.apple.DataMigration", {"LastSystemVersion": BUILD})
     merge_pref(target, "com.apple.migration", {
         "LastSystemVersion": BUILD,
@@ -147,6 +182,44 @@ def populate_owner_data(target: pathlib.Path, source_root: pathlib.Path):
     os.chown(meta, 0, 0)
     os.chmod(internal / "data_ark.plist", 0o600)
     os.chown(internal / "data_ark.plist", MOBILE, MOBILE)
+
+    # Also seed the kernel-expected activation ark UUID and ManagedConfiguration LastMigratedBuild=20H392
+    for extra_ark_uuid in ("62339402-23CD-44D6-A850-53E6216F1EBC1",):
+        eark = target / "containers/Data/System" / extra_ark_uuid
+        eint = eark / "Library/internal"
+        eint.mkdir(parents=True, exist_ok=True)
+        emeta = eark / ".com.apple.mobile_container_manager.metadata.plist"
+        emeta.write_bytes(plistlib.dumps({
+            "MCMMetadataIdentifier": "com.apple.mobileactivationd",
+            "MCMMetadataUUID": extra_ark_uuid,
+            "MCMMetadataContentClass": 1,
+            "MCMMetadataSchemaVersion": 1,
+        }, fmt=plistlib.FMT_BINARY))
+        (eint / "data_ark.plist").write_bytes(plistlib.dumps({
+            "-ActivationState": "Activated",
+            "-BrickState": False,
+            "-BuildVersion": BUILD,
+            "-ProductVersion": "16.7.16",
+            "-DataMigrationCompleted": True,
+            "-PreSydroDataMigrationCompleted": True,
+        }, fmt=plistlib.FMT_BINARY))
+        for d in (eark, eark / "Library"):
+            os.chmod(d, 0o755)
+            os.chown(d, 0, 0)
+        os.chmod(eint, 0o755)
+        os.chown(eint, MOBILE, MOBILE)
+        os.chmod(emeta, 0o644)
+        os.chown(emeta, 0, 0)
+        os.chmod(eint / "data_ark.plist", 0o600)
+        os.chown(eint / "data_ark.plist", MOBILE, MOBILE)
+
+    mc_root = target / "containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles"
+    mc_pub = mc_root / "Library/ConfigurationProfiles/PublicInfo"
+    mc_pub.mkdir(parents=True, exist_ok=True)
+    mc_meta = mc_pub / "MCMeta.plist"
+    mc_meta.write_bytes(plistlib.dumps({"LastMigratedBuild": BUILD}, fmt=plistlib.FMT_BINARY))
+    os.chmod(mc_meta, 0o644)
+    os.chown(mc_meta, 0, 0)
 
     db = target / "db/com.apple.xpc.launchd"
     db.mkdir(parents=True, exist_ok=True)
@@ -319,6 +392,10 @@ def roundtrip_verify(out_gz: pathlib.Path, work_dir: pathlib.Path, expected_byte
         assert pb.get("SetupDone") is True
         dis = plistlib.loads((mnt / "db/com.apple.xpc.launchd/disabled.plist").read_bytes())
         assert dis.get("com.apple.watchdogd") is True
+        bb = plistlib.loads((mnt / "mobile/Library/Preferences/com.apple.backboardd.plist").read_bytes())
+        assert bb.get("CAEnableDeepFramebuffer") is False
+        gp = plistlib.loads((mnt / "mobile/Library/Preferences/.GlobalPreferences.plist").read_bytes())
+        assert gp.get("CAEnableDeepFramebuffer") is False and gp.get("ForceNoBuddy") is True
         st = os.stat(mnt / "mobile/Library/Preferences/com.apple.purplebuddy.plist")
         assert st.st_uid == MOBILE and st.st_gid == MOBILE
         stvfs = os.statvfs(mnt)

@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - codex/houji-m2v-120hz
+    paths-ignore:
+      - ".github/workflows/data-seed-225g.yml"
+      - "scripts/make-data-seed-225g.py"
   workflow_dispatch:
     inputs:
       xcode:
