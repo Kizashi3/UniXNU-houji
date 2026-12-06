@@ -3,23 +3,30 @@ name: houji XNU kernel
 on:
   push:
     branches:
-      - kernel-cs-bypass
-      - merged-root-kernel
-      - codex/battery-r721
-      - codex/gpu-a750-v108
-      - gpu-vktest-launchd-r738
-      - codex/houji-wifi-macos-test
       - codex/houji-m2v-120hz
     paths-ignore:
-      - ".github/workflows/data-seed-2g.yml"
+      - "README.md"
+      - "LICENSE"
+      - "AGENTS.md"
+      - "proprietary-files.txt"
+      - "local.toml.example"
+      - ".gitignore"
+      - "docs/**"
       - ".github/workflows/data-seed-225g.yml"
+      - ".github/workflows/houji-m2v-userland.yml"
+      - ".github/workflows/merged-root.yml"
+      - "patches/m2v-phase2/**"
       - "scripts/make-data-seed-225g.py"
       - "scripts/make-data-seed.py"
       - "scripts/seed-skip-setup.py"
-      - ".github/workflows/houji-m2v-userland.yml"
-      - "patches/m2v-phase2/**"
-      - ".github/workflows/merged-root.yml"
       - "scripts/merged-root-*.py"
+      - "scripts/fetch-ipsw-members.py"
+      - "scripts/package-houji-m2v-image.py"
+      - "scripts/verify-boot-image.py"
+      - "scripts/verify-houji-compliance.py"
+      - "scripts/fix-payload-crc.py"
+      - "scripts/make-houji-wifi-runtime-pack.py"
+      - "scripts/embed-wifi-firmware-ci.py"
   workflow_dispatch:
     inputs:
       xcode:
@@ -28,7 +35,7 @@ on:
         default: "26.6"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   kernel:
@@ -887,6 +894,36 @@ jobs:
               path.write_text(text)
           PY
 
+      - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
+        env:
+          HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
+        run: |
+          set -euo pipefail
+          FW_DIR="$DEVICE_DIR/.cache/firmware/gpu"
+          mkdir -p "$FW_DIR"
+          if [ -n "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
+            printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          fi
+          python3 - "$DEVICE_DIR/scripts/data/houji-adreno-inputs.json" "$FW_DIR" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          pins = json.loads(Path(sys.argv[1]).read_text())["firmware"]["files"]
+          fw_dir = Path(sys.argv[2])
+          missing = []
+          for name, spec in pins.items():
+              p = fw_dir / name
+              if not p.is_file() or p.stat().st_size != spec["bytes"] or hashlib.sha256(p.read_bytes()).hexdigest() != spec["sha256"]:
+                  missing.append(f"{name} (expected {spec['bytes']} B, sha256={spec['sha256']})")
+          if missing:
+              raise SystemExit(
+                  "Proprietary Adreno 750 firmware blobs are not stored in Git per UniXNU policy.\n"
+                  "Provide the four Xiaomi 14 (houji) firmware files listed in proprietary-files.txt via\n"
+                  "repository secret HOUJI_GPU_FIRMWARE_TAR_B64 (base64-encoded .tar.gz) or local .cache/firmware/gpu/:\n  - "
+                  + "\n  - ".join(missing)
+              )
+          print(f"[OK] Verified {len(pins)} Adreno 750 firmware blobs in {fw_dir}")
+          PY
+
       - name: Build houji kernel
         working-directory: unixnu
         env:
@@ -1100,142 +1137,17 @@ jobs:
         working-directory: unixnu
         run: shasum -a 256 out/houji/kernel/kernel.macho > out/houji/kernel/kernel.macho.sha256
 
-      - name: Upload kernel and reports
-        if: always() && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
+      - name: Upload houji kernel artifact (ephemeral, non-public-release)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: houji-xnu-kernel-${{ github.run_number }}
-          if-no-files-found: warn
-          include-hidden-files: true
-          path: |
-            unixnu/out/houji/**
-            unixnu/out/houji/kernel/kernel.macho
-            unixnu/out/houji/kernel/kernel.json
-            unixnu/out/houji/kernel/kernel.macho.sha256
-            unixnu/out/houji/logs/**/*.log
-            unixnu/out/houji/.config
-            device/unixnu.lock
-
-      - name: Upload Houji Wi-Fi verification artifacts
-        if: always() && (github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz')
-        uses: actions/upload-artifact@v4
-        with:
-          name: houji-wifi-kernel-${{ github.run_number }}
+          retention-days: 7
           if-no-files-found: warn
           path: |
             unixnu/out/houji/kernel/kernel.macho
             unixnu/out/houji/kernel/kernel.json
             unixnu/out/houji/kernel/kernel.macho.sha256
             unixnu/out/houji/logs/*.log
-
-      # Console logs are only readable with an API token, which this workspace
-      # does not have, so publish the collected logs and the kernel image on
-      # paths that anonymous HTTP can read: the ci-kernel-mrk branch for text
-      # and a release for the binaries.
-      - name: Publish CI diagnostics
-        if: always() && github.ref_name != 'codex/battery-r721' && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$DIAG_DIR"
-          {
-            echo "=== run meta ==="
-            echo "run ${GITHUB_RUN_NUMBER} attempt ${GITHUB_RUN_ATTEMPT} job ${GITHUB_JOB}"
-            echo "commit ${GITHUB_SHA} branch ${GITHUB_REF_NAME} trigger ${GITHUB_EVENT_NAME}"
-            echo "unixnu $(git -C unixnu rev-parse HEAD 2>/dev/null || echo unknown)"
-            echo "device $(git -C "$DEVICE_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-            echo "selected DEVELOPER_DIR ${DEVELOPER_DIR:-unset}"
-            echo "=== files under unixnu/out/houji (maxdepth 4) ==="
-            find unixnu/out/houji -maxdepth 4 -type f -print 2>/dev/null | sort | head -n 200
-            echo "=== early-steps.log tail ==="
-            tail -n 300 "$DIAG_DIR/early-steps.log" 2>/dev/null || echo "(no early-steps.log)"
-          } > "$DIAG_DIR/run-meta.log"
-          {
-            cat "$DIAG_DIR/run-meta.log"
-            echo "=== github-diagnostics.log tail ==="
-            tail -n 1200 "$DIAG_DIR/github-diagnostics.log" 2>/dev/null || echo "(no github-diagnostics.log)"
-          } > "$DIAG_DIR/latest.log"
-          stage=$(mktemp -d)
-          git init -q "$stage/diag"
-          git -C "$stage/diag" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git -C "$stage/diag" config user.name houji-ci
-          git -C "$stage/diag" config user.email houji-ci@users.noreply.github.com
-          git -C "$stage/diag" checkout -q -B ci-kernel-mrk
-          dest="$stage/diag/run-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
-          mkdir -p "$dest"
-          cp "$DIAG_DIR"/*.log "$dest/" 2>/dev/null || true
-          cp "$DIAG_DIR/latest.log" "$stage/diag/run-latest.log" 2>/dev/null || true
-          git -C "$stage/diag" add -f -A
-          git -C "$stage/diag" commit -q -m "diagnostics for run ${GITHUB_RUN_NUMBER} ($(echo "$GITHUB_REF_NAME" | cut -c1-20) ${GITHUB_SHA:0:7})" || echo "nothing new to publish"
-          if GIT_TERMINAL_PROMPT=0 git -C "$stage/diag" push -f origin ci-kernel-mrk; then
-            echo "diagnostics branch: https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/ci-kernel-mrk/run-latest.log"
-          else
-            echo "DIAG_BRANCH_PUSH_FAILED"
-          fi
-          if [ -s unixnu/out/houji/kernel/kernel.macho ]; then
-            tag="ci-kernel-${GITHUB_RUN_NUMBER}"
-            files=(unixnu/out/houji/kernel/kernel.macho)
-            for extra in kernel.macho.sha256 kernel.json; do
-              p=unixnu/out/houji/kernel/$extra
-              if [ -s "$p" ]; then files+=("$p"); fi
-            done
-            if gh release create "$tag" --target "$GITHUB_SHA" \
-                 --title "houji kernel run ${GITHUB_RUN_NUMBER}" \
-                 --notes "Automated build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}." \
-                 "${files[@]}" > "$DIAG_DIR/release.log" 2>&1; then
-              echo "kernel release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
-            else
-              echo "KERNEL_RELEASE_FAILED"
-            fi
-            cat "$DIAG_DIR/release.log" || true
-            # A release depends on the API and on a token scope that run 66 proved
-            # unreliable, and this workspace cannot read raw file URLs at all. The
-            # diagnostics branch is writable and reachable over git+ssh, so the image
-            # is committed there too and the boot pipeline fetches it from git.
-            mkdir -p "$stage/diag/kernels"
-            cp unixnu/out/houji/kernel/kernel.macho "$stage/diag/kernels/run-${GITHUB_RUN_NUMBER}-kernel.macho"
-            for extra in kernel.macho.sha256 kernel.json; do
-              p=unixnu/out/houji/kernel/$extra
-              if [ -s "$p" ]; then cp "$p" "$stage/diag/kernels/run-${GITHUB_RUN_NUMBER}-${extra}"; fi
-            done
-            if [ -s unixnu/out/houji/kernel/data-seed.raw.gz ]; then
-              cp unixnu/out/houji/kernel/data-seed.raw.gz "$stage/diag/kernels/run-${GITHUB_RUN_NUMBER}-data-seed.raw.gz"
-            fi
-            if [ -s "$DIAG_DIR/release.log" ]; then
-              cp "$DIAG_DIR/release.log" "$stage/diag/kernels/run-${GITHUB_RUN_NUMBER}-release.log"
-            fi
-            git -C "$stage/diag" add -f kernels
-            git -C "$stage/diag" commit -q -m "kernel for run ${GITHUB_RUN_NUMBER} (${GITHUB_SHA:0:7})" \
-              || echo "kernel already on the branch"
-            if GIT_TERMINAL_PROMPT=0 git -C "$stage/diag" push -f origin ci-kernel-mrk; then
-              echo "KERNEL_BRANCH_PUSHED kernels/run-${GITHUB_RUN_NUMBER}-kernel.macho"
-            else
-              echo "KERNEL_BRANCH_PUSH_FAILED"
-            fi
-          else
-            echo "no kernel.macho produced"
-          fi
-
-      - name: Publish battery build diagnostics
-        if: always() && github.ref_name == 'codex/battery-r721'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          mkdir -p "$DIAG_DIR"
-          build=unixnu/out/houji
-          stage=$(mktemp -d)
-          git init -q "$stage"
-          git -C "$stage" checkout -qb "ci-battery-r721-${GITHUB_RUN_NUMBER}"
-          git -C "$stage" config user.name houji-ci
-          git -C "$stage" config user.email houji-ci@users.noreply.github.com
-          {
-            echo "run $GITHUB_RUN_NUMBER commit $GITHUB_SHA"
-            tail -n 300 "$DIAG_DIR/early-steps.log" 2>/dev/null || true
-            tail -n 750 "$DIAG_DIR/github-diagnostics.log" 2>/dev/null || true
-            cat "$build/kernel/kernel.macho.sha256" 2>/dev/null || true
-          } > "$stage/build.log"
-          find "$build/tree/build/native-ufs" -maxdepth 1 -name '*.battery.log' -exec cp {} "$stage/" \; 2>/dev/null || true
-          git -C "$stage" add .
-          git -C "$stage" commit -qm "ci: record battery build ${GITHUB_RUN_NUMBER}"
-          git -C "$stage" push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD
+            unixnu/out/houji/.config
+            device/unixnu.lock

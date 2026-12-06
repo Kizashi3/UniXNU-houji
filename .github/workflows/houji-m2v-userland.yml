@@ -5,11 +5,32 @@ on:
     branches:
       - codex/houji-m2v-120hz
     paths-ignore:
-      - ".github/workflows/data-seed-225g.yml"
-      - "scripts/make-data-seed-225g.py"
-      - ".github/workflows/merged-root.yml"
-      - "scripts/merged-root-*.py"
+      - "README.md"
+      - "LICENSE"
+      - "AGENTS.md"
+      - "proprietary-files.txt"
+      - "local.toml.example"
+      - ".gitignore"
+      - "docs/**"
+      - "board.toml"
+      - "configs/**"
+      - "vendor/**"
+      - "package-gpu/**"
       - "patches/xnu/**"
+      - "patches/drivers/**"
+      - ".github/workflows/data-seed-225g.yml"
+      - ".github/workflows/merged-root.yml"
+      - ".github/workflows/houji-kernel.yml"
+      - "scripts/make-data-seed-225g.py"
+      - "scripts/merged-root-*.py"
+      - "scripts/build-houji-*.py"
+      - "scripts/build-arm-driver.py"
+      - "scripts/fetch-ipsw-members.py"
+      - "scripts/package-houji-m2v-image.py"
+      - "scripts/verify-*.py"
+      - "scripts/fix-payload-crc.py"
+      - "scripts/make-houji-*.py"
+      - "scripts/embed-wifi-*.py"
   workflow_dispatch:
     inputs:
       xcode:
@@ -1724,6 +1745,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: houji-m2v-userland-${{ github.run_number }}
+          retention-days: 7
           if-no-files-found: warn
           path: |
             unixnu/out/houji-m2v/**

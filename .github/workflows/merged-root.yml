@@ -1,89 +1,42 @@
-name: houji merged root
+name: houji merged root (iOS 16.7.16 20H392)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [kernel-cs-bypass, codex/houji-m2v-120hz]
-    paths:
-      - ".github/workflows/merged-root.yml"
-      - "scripts/merged-root-*.py"
+    inputs:
+      ipsw_url:
+        description: Official Apple 20H392 Restore IPSW URL
+        required: false
+        default: "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   merge:
     runs-on: macos-15
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: UniXNU/UniXNU
-          ref: fb2bb310564ce66779e472a021881cf7c5764919
-          path: upstream
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Fetch OS and SystemOS components
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Stream OS, SystemOS, and AppOS DMGs directly from Apple CDN
         run: |
-          set -e
-          SRC="$RUNNER_TEMP/system-source"
-          mkdir -p "$SRC/ipsw/20H392"
-          STAGE="$RUNNER_TEMP/fwstage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
-          gh release download fw-cache-20H392 --repo "$GITHUB_REPOSITORY" --dir "$STAGE"
-          python3 scripts/merged-root-fwcache.py unpack "$STAGE" "$SRC"
-          rm -rf "$STAGE"
-          python3 scripts/merged-root-prep.py "$SRC" "$RUNNER_TEMP/dmgs.txt"
-          python3 - "$SRC/ipsw/20H392/087-86715-047.dmg" "$RUNNER_TEMP/dmgs.txt" <<'PY'
-          import hashlib, io, re, struct, subprocess, sys, zipfile, zlib
-          from pathlib import Path
-          dst = Path(sys.argv[1])
-          dmgs_txt = Path(sys.argv[2])
-          EXP_SZ = 10485760
-          EXP_SHA = "391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608"
-          URL = (
-              "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/"
-              "1158E502-D76D-4226-AA06-ED5E30CD1111/"
-              "iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
-          )
-          def curl_range(start: int, end: int) -> bytes:
-              return subprocess.check_output([
-                  "curl", "-fsSL", "--retry", "5", "--retry-all-errors",
-                  "-r", f"{start}-{end}", URL,
-              ])
-          hdrs = subprocess.check_output(["curl", "-fsSLI", "--retry", "5", "--retry-all-errors", URL], text=True)
-          total = [int(m.group(1)) for m in re.finditer(r"(?im)^content-length:\s*(\d+)", hdrs)][-1]
-          class CurlRangeFile(io.RawIOBase):
-              def __init__(self, sz): self.sz, self.pos = sz, 0
-              def readable(self): return True
-              def seekable(self): return True
-              def seek(self, off, wh=io.SEEK_SET):
-                  self.pos = off if wh == io.SEEK_SET else (self.pos + off if wh == io.SEEK_CUR else self.sz + off)
-                  return self.pos
-              def tell(self): return self.pos
-              def readinto(self, b):
-                  if self.pos >= self.sz: return 0
-                  n = min(len(b), self.sz - self.pos)
-                  ch = curl_range(self.pos, self.pos + n - 1)
-                  b[:len(ch)] = ch; self.pos += len(ch); return len(ch)
-          with zipfile.ZipFile(io.BufferedReader(CurlRangeFile(total), buffer_size=131072)) as zf:
-              info = zf.getinfo("087-86715-047.dmg")
-              lh = curl_range(info.header_offset, info.header_offset + 29)
-              assert lh[:4] == b"PK\x03\x04"
-              fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
-              data_off = info.header_offset + 30 + fn_len + ex_len
-              comp = curl_range(data_off, data_off + info.compress_size - 1)
-              raw = comp if info.compress_type == zipfile.ZIP_STORED else zlib.decompress(comp, -15)
-          got_sha = hashlib.sha256(raw).hexdigest()
-          assert len(raw) == EXP_SZ and got_sha == EXP_SHA, f"AppOS mismatch len={len(raw)} sha={got_sha}"
-          dst.write_bytes(raw)
-          with dmgs_txt.open("a") as f:
-              f.write(f"{dst}\n")
-          print(f"Verified AppOS dmg: {dst} ({len(raw)} B sha256={got_sha})")
-          PY
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/system-source/ipsw/20H392"
+          mkdir -p "$SRC"
+          URL="${{ inputs.ipsw_url }}"
+          python3 scripts/fetch-ipsw-members.py \
+            --url "$URL" \
+            --out-dir "$SRC" \
+            --member "087-86698-044.dmg" \
+            --member "087-86593-047.dmg" \
+            --member "087-86715-047.dmg=391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608"
+          printf '%s\n%s\n%s\n' \
+            "$SRC/087-86698-044.dmg" \
+            "$SRC/087-86593-047.dmg" \
+            "$SRC/087-86715-047.dmg" > "$RUNNER_TEMP/dmgs.txt"
 
       - name: Merge into a writable root volume
         run: |
@@ -319,39 +272,29 @@ jobs:
           split -b 1900m -d "$RUNNER_TEMP/merged-root.raw" "$RUNNER_TEMP/part-"
           ls -la "$RUNNER_TEMP"/part-*
 
-      - name: Publish raw parts to a release
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          TAG="merged-root-${{ github.run_number }}"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --title "merged root ${{ github.run_number }}" \
-            --notes "merged root raw volume, split into <2 GiB parts" || true
-          gh release upload "$TAG" "$RUNNER_TEMP"/part-* --repo "$GITHUB_REPOSITORY" --clobber
-          python3 scripts/merged-root-report.py "$RUNNER_TEMP/merged-root.raw" \
-            "$RUNNER_TEMP/merged-root.report.json" "$TAG"
-          git config --global user.email "unixnu@local"
-          git config --global user.name "UniXNU"
-          git clone -q --depth 1 -b ci-diagnostics \
-            "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" /tmp/cidiag || exit 0
-          mkdir -p /tmp/cidiag/merged-root
-          cp "$RUNNER_TEMP/merged-root.report.json" /tmp/cidiag/merged-root/report.json
-          cd /tmp/cidiag
-          git add -f merged-root
-          git commit -q -m "merged root report ${{ github.run_number }}" || exit 0
-          git push -f origin ci-diagnostics || exit 0
-
-      - name: Publish merge logs
+      - name: Generate report and remove temporary Apple DMGs
         if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -x
-          TAG="merge-log-${{ github.run_number }}"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-            --notes "merged root merge log" || true
-          for f in /tmp/att_os.txt /tmp/att_sys.txt /tmp/att_root.txt /tmp/att_root2.txt /tmp/merge_step.log; do
-            if [ -f "$f" ]; then gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber || true; fi
-          done
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/merged-root.raw" ]; then
+            python3 scripts/merged-root-report.py "$RUNNER_TEMP/merged-root.raw" \
+              "$RUNNER_TEMP/merged-root.report.json" "run-${GITHUB_RUN_NUMBER}"
+            rm -f "$RUNNER_TEMP/merged-root.raw"
+          fi
+          rm -rf "$RUNNER_TEMP/system-source"
+
+      - name: Upload merged root artifact (ephemeral, non-public-release)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-merged-root-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/part-*
+            ${{ runner.temp }}/merged-root.report.json
+            /tmp/att_os.txt
+            /tmp/att_sys.txt
+            /tmp/att_root.txt
+            /tmp/att_root2.txt
+            /tmp/merge_step.log
