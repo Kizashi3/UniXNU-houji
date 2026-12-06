@@ -1,7 +1,7 @@
 name: package
 
 # One-click Xiaomi 14 (houji / SM8650) iOS 16.7.16 (20H392) packaging workflow.
-# Fork Kizashi3/UniXNU-houji, set repository secret UNIXNU_UNIQUE_CHIP_ID to you
+# Fork Kizashi3/UniXNU-houji, set repository secret UNIXNU_UNIQUE_CHIP_ID to your
 # device's 8-hex-digit platform seed, and click "Run workflow".
 #
 # Per UniXNU policy:
@@ -40,17 +40,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  preflight-firmware:
-    name: preflight firmware
-    runs-on: macos-26
-    timeout-minutes: 60
+  check-seed:
+    name: validate platform seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Check out houji device repository
-        uses: actions/checkout@v4
-        with:
-          path: device
-          persist-credentials: false
-
       - name: Validate platform seed
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -59,6 +53,18 @@ jobs:
             echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
+
+  preflight-firmware:
+    name: preflight firmware
+    needs: [check-seed]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out houji device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
 
       - name: Install firmware extraction tools
         run: |
@@ -92,7 +98,7 @@ jobs:
           name: houji-preflight-fw-${{ github.run_id }}
           retention-days: 1
           include-hidden-files: true
-          if-no-files-found: erro
+          if-no-files-found: error
           path: |
             device/.cache/firmware/gpu/gmu_gen70900.bin
             device/.cache/firmware/gpu/gen70900_sqe.fw
@@ -159,7 +165,7 @@ jobs:
         with:
           name: houji-uefi-out-${{ github.run_id }}
           retention-days: 1
-          if-no-files-found: erro
+          if-no-files-found: error
           path: |
             device/build/uefi-out/BootShim.bin
             device/build/uefi-out/SILICIUM_UEFI.fd
@@ -179,6 +185,7 @@ jobs:
 
   userland:
     name: build houji m2v userland
+    needs: [check-seed]
     uses: ./.github/workflows/houji-m2v-userland.yml
     with:
       xcode: ${{ inputs.xcode }}
@@ -254,7 +261,7 @@ jobs:
         with:
           name: images-${{ inputs.os }}
           retention-days: 1
-          if-no-files-found: erro
+          if-no-files-found: error
           path: |
             device/out/houji/*/*/boot/boot.img
             device/out/houji/*/*/payload/payload.img
