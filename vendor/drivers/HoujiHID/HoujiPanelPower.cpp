@@ -20,6 +20,7 @@ void houji_panel_power_start(void);
 void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t scalarCount);
 void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 int houji_panel_try_set_properties(OSObject *obj);
+void houji_panel_boot_ui_ready(void);
 void houji_battery_set_display_blank(int blank);
 }
 
@@ -37,6 +38,8 @@ uint64_t gPanelReadyAt = 0;
 
 uint32_t gBlReq = 0;          /* bit 31 = pending, bits 11:0 = target level */
 uint32_t gBlCur = 0xffffffffu;
+bool gBlBootHold = true;      /* hold constant boot brightness until Lock Screen presents */
+uint32_t gBlBootDeferred = 0; /* bit 31 = deferred level pending */
 
 uint32_t dsiRead(void *cookie, unsigned reg)
 {
@@ -300,9 +303,35 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         if (level < HBL_MIN) level = HBL_MIN;
     }
     IOLockLock(gPanelLock);
+    if (gBlBootHold) {
+        gBlBootDeferred = 0x80000000u | level;
+        IOLockUnlock(gPanelLock);
+        IOLog("HOUJI-BL: boot-hold deferred fraction=%u -> level=%u\n", fraction, level);
+        return 1;
+    }
     gBlReq = 0x80000000u | level;
     IOLockWakeup(gPanelLock, &gPanelRequested, false);
     IOLockUnlock(gPanelLock);
     IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", fraction, level);
     return 1;
+}
+
+extern "C" void houji_panel_boot_ui_ready(void)
+{
+    if (!gPanelLock) return;
+    IOLockLock(gPanelLock);
+    if (!gBlBootHold) {
+        IOLockUnlock(gPanelLock);
+        return;
+    }
+    gBlBootHold = false;
+    const uint32_t deferred = gBlBootDeferred;
+    gBlBootDeferred = 0;
+    if (deferred & 0x80000000u) {
+        gBlReq = deferred;
+        IOLockWakeup(gPanelLock, &gPanelRequested, false);
+    }
+    IOLockUnlock(gPanelLock);
+    IOLog("HOUJI-BL: boot-hold released deferred=%u level=%u\n",
+          (deferred & 0x80000000u) ? 1u : 0u, deferred & 0xfffu);
 }

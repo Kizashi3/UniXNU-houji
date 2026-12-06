@@ -1052,7 +1052,7 @@ index 0000000..a80c4b2
 +    OSData *mac=OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0"));
 +    bool valid=mac&&mac->getLength()==6;if(valid)memcpy(r->mac,mac->getBytesNoCopy(),6);chosen->release();if(!valid)return false;
 +    retain();__atomic_store_n(&r->worker_running,1u,__ATOMIC_RELEASE);
-+    thread_t t; kern_return_t kr=kernel_thread_start(gw_worker,r,&t);
++    thread_t t; kern_return_t kr=kernel_thread_start_priority(gw_worker,r,31,&t);
 +    if(kr!=KERN_SUCCESS){__atomic_store_n(&r->worker_running,0u,__ATOMIC_RELEASE);release();return false;}
 +    thread_deallocate(t);return true;
 +}

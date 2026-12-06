@@ -11,7 +11,7 @@
 #include <stddef.h>
 
 extern "C" {
-kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
@@ -137,7 +137,7 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			const int trip = (i < 4u) ? 780 : 750;
+			const int trip = (i < 4u) ? 820 : 780;
 			if (ok && t >= trip) {
 				++g.hot;
 			}
@@ -174,7 +174,7 @@ start()
 		return;
 	}
 	thread_t t = nullptr;
-	if (kernel_thread_start(worker, nullptr, &t) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 	} else {
 		IOLog("HOUJI THERMAL: worker unavailable; caps stay at lowest OPP\n");
@@ -345,7 +345,7 @@ worker(void *, wait_result_t)
 		recent = ((recent << 1) | (nextSubmits != submits ? 1u : 0u)) & 15u;
 		submits = nextSubmits;
 		if (__builtin_popcount(recent) >= 2) {
-			frameUntilNs = curNs + 150000000ULL;
+			frameUntilNs = curNs + 250000000ULL;
 		}
 		const bool framing = curNs < frameUntilNs;
 
@@ -369,7 +369,7 @@ worker(void *, wait_result_t)
 		if (touch != 0 && now >= touch) {
 			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
 		}
-		const bool boosted = touchAgeNs < 250000000ULL;
+		const bool boosted = touchAgeNs < 500000000ULL;
 
 		for (unsigned id = 0; id < kDomains; ++id) {
 			Domain &w = gDom[id];
@@ -447,7 +447,7 @@ start()
 	Thermal::start();
 	__atomic_store_n(&gCpuDvfsActive, 1u, __ATOMIC_RELEASE);
 	thread_t t = nullptr;
-	if (kernel_thread_start(worker, nullptr, &t) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 		return true;
 	}
@@ -502,7 +502,7 @@ worker(void *, wait_result_t)
 	if (!houjiGpuOppFreqKhz(level)) {
 		level = HOUJI_GPU_BOOT_LEVEL;
 	}
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS p3o\n",
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS p3p\n",
 	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u, userCap, houjiGpuOppFreqKhz(userCap) / 1000u);
 
 	HoujiGpuGovernorPolicy policy = {};
@@ -585,7 +585,7 @@ worker(void *, wait_result_t)
 		const unsigned cap = thermal < userCap ? thermal : userCap;
 		const unsigned wake = (now < wakeUntil ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
 		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, active ? 1u : 0u,
-		    touchNs < 300000000ULL ? 1u : 0u, wake, queued);
+		    touchNs < 500000000ULL ? 1u : 0u, wake, queued);
 		if (!houjiGpuOppFreqKhz(want)) {
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
@@ -624,7 +624,7 @@ start(unsigned bootLevel)
 	gBootLevel = bootLevel;
 	Thermal::start();
 	thread_t t = nullptr;
-	if (kernel_thread_start(worker, nullptr, &t) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 	} else {
 		IOLog("HOUJI GPU DVFS: worker thread failed to start\n");

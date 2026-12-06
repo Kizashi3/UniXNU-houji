@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 extern "C" {
-kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
 IOReturn houji_native_touch_consumer_report(uint8_t mask);
 void houji_pmic_buttons_start(void);
@@ -211,7 +211,7 @@ extern "C" void houji_pmic_buttons_start(void)
         return;
     }
     thread_t thread = nullptr;
-    const kern_return_t rc = kernel_thread_start(sampleKeys, nullptr, &thread);
+    const kern_return_t rc = kernel_thread_start_priority(sampleKeys, nullptr, 31, &thread);
     IOLog("HOUJI-PMICBTN: thread=%d\n", (int)rc);
     if (rc == KERN_SUCCESS && thread) {
         thread_deallocate(thread);

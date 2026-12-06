@@ -74,7 +74,7 @@ new file mode 100644
 index 0000000..494ce9a
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +#include <stdint.h>
 +class OSObject;
 +extern "C" {
@@ -87,6 +87,7 @@ index 0000000..494ce9a
 +__attribute__((weak)) void houji_panel_observe(uint32_t, const uint64_t *, uint32_t) {}
 +__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
 +__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
++__attribute__((weak)) void houji_panel_boot_ui_ready(void) {}
 +__attribute__((weak)) void houji_phasegov_tick(void) {}
 +__attribute__((weak)) void houji_dvfs_touch(void) {}
 +__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
@@ -157,7 +158,7 @@ new file mode 100644
 index 0000000..7d379ac
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2208 @@
+@@ -0,0 +1,2266 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -204,6 +205,7 @@ index 0000000..7d379ac
 +extern "C" void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t scalarCount);
 +extern "C" void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 +extern "C" int houji_panel_try_set_properties(OSObject *obj);
++extern "C" void houji_panel_boot_ui_ready(void);
 +extern "C" void houji_phasegov_tick(void);
 +extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
@@ -972,6 +974,40 @@ index 0000000..7d379ac
 +	__asm__ volatile("dsb sy" ::: "memory");
 +}
 +
++/* Detect whether a 1200x2670 BGRA frame is still the native black+white-Apple boot splash.
++ * Samples outside the Apple logo box (x=503..697, y=1160..1397), covering status bar,
++ * Lock Screen date/clock, wallpaper, bottom controls, and home bar. */
++static bool
++houjiSurfaceLooksLikeBootSplash(SweetSurface *s)
++{
++	if (!s || !s->memory || s->pixelFormat != SWEET_FB_FORMAT_BGRA ||
++	    s->width != 1200u || s->height != 2670u || s->bytesPerRow < 4800u ||
++	    s->elementWidth != 1u || s->elementHeight != 1u) {
++		return false;
++	}
++	const uint64_t endOff = (uint64_t)s->offset + (uint64_t)(s->height - 1u) * s->bytesPerRow + 4800ULL;
++	if (endOff > s->memory->getLength()) {
++		return false;
++	}
++	const uintptr_t base = s->kernelAddress();
++	if (base == 0) {
++		return false;
++	}
++	static const uint32_t kRows[] = { 100u, 320u, 460u, 520u, 600u, 900u, 1800u, 2200u, 2500u };
++	static const uint32_t kCols[] = { 120u, 280u, 380u, 460u, 540u, 600u, 660u, 740u, 840u, 960u, 1080u };
++	for (unsigned r = 0; r < sizeof(kRows) / sizeof(kRows[0]); ++r) {
++		const uint32_t *row = reinterpret_cast<const uint32_t *>(
++		    base + s->offset + (uint64_t)kRows[r] * s->bytesPerRow);
++		for (unsigned c = 0; c < sizeof(kCols) / sizeof(kCols[0]); ++c) {
++			const uint32_t px = row[kCols[c]];
++			if (((px >> 16) & 0xffu) > 4u || ((px >> 8) & 0xffu) > 4u || (px & 0xffu) > 4u) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
 +class IOMobileFramebufferUserClient;
 +
 +class AppleCLCD : public IOMobileFramebuffer {
@@ -996,6 +1032,8 @@ index 0000000..7d379ac
 +	uint32_t      fSwapID;
 +	bool          fConsolePaused;
 +	bool          fBootSplashShown = false;
++	bool          fBootBlReleased = false;
++	uint32_t      fBootBlChecks = 0;
 +	HoujiFrameQueue<HoujiDisplayFrame,3> fFrames;
 +	int           fGpuSync=0,fGpuCache=0;
 +	int           fAsyncPresent=1,fTePll=1,fDpuScanout=0,fDpuVsyncGate=1;
@@ -1613,6 +1651,13 @@ index 0000000..7d379ac
 +			}
 +		}
 +	}
++	bool releaseBootBl = false;
++	if (!fBootBlReleased && frame.surfaces[0] && frame.surfaces[0] != fScanout) {
++		++fBootBlChecks;
++		if (!houjiSurfaceLooksLikeBootSplash(frame.surfaces[0]) || fBootBlChecks >= 20u) {
++			releaseBootBl = true;
++		}
++	}
 +
 +	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA.
 +	 * Mode 1 = always direct; Mode 2 = Smart Hybrid (direct for normal pages, auto Stage 3A 4-buffer
@@ -1689,6 +1734,10 @@ index 0000000..7d379ac
 +				IOLockUnlock(fLock);
 +				releaseFrameSurfaces(frame);
 +				houji_panel_frame_presented(started, 0ULL);
++				if (releaseBootBl) {
++					fBootBlReleased = true;
++					houji_panel_boot_ui_ready();
++				}
 +				return true;
 +			}
 +		}
@@ -1804,6 +1853,10 @@ index 0000000..7d379ac
 +	while (elapsed > maximum && !__atomic_compare_exchange_n(&houji_fb_max_present_ticks,
 +	    &maximum, elapsed, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 +	houji_panel_frame_presented(started, copied);
++	if (releaseBootBl) {
++		fBootBlReleased = true;
++		houji_panel_boot_ui_ready();
++	}
 +	return true;
 +}
 +
@@ -2157,6 +2210,12 @@ index 0000000..7d379ac
 +
 + __asm__ volatile("dsb sy":::"memory"); /* all scanout stores before retirement */
 + houji_panel_frame_presented(started, copied);
++ if (!fBootBlReleased && copied > 0) {
++  if (++fBootBlChecks >= 4u) {
++   fBootBlReleased = true;
++   houji_panel_boot_ui_ready();
++  }
++ }
 + return true;
 +}
 +

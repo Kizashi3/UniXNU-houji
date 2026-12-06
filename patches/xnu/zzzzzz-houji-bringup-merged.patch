@@ -84,7 +84,7 @@ index c69d246..59fe55e 100644
 +	return idle;
 +}
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8446b8e..391eab3 100644
+index 8446b8e..6ba4f12 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
 @@ -246,6 +246,55 @@ rt_runq_is_low_latency(processor_set_t pset)
@@ -118,22 +118,22 @@ index 8446b8e..391eab3 100644
 +		uint64_t big = idle_map & 0xFCULL;
 +		return big ? (63 - __builtin_clzll(big)) : -1;
 +	}
-+	if (sched_pri <= BASEPRI_DEFAULT || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
-+		/* Background, default daemons, and routine kernel pollers (pri <= 81):
-+		 * pack onto A520 E-cores first, spilling to A720 mid -> A720 high -> X4 last.
-+		 * Latency-critical kernel threads (e.g. AppleCLCD presentThread at pri 92 > 81)
-+		 * keep full Prime/Big placement below. */
++	if (sched_pri <= BASEPRI_DEFAULT) {
++		/* Background/default daemons & explicit pri-31 pollers (DVFS/Wi-Fi/PMIC):
++		 * pack onto A520 E-cores first, spilling to A720 mid -> A720 high -> X4 last. */
 +		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
 +		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
 +		if (idle_map & 0x60ULL) return lsb_first(idle_map & 0x60ULL);
 +		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
 +	}
-+	if (sched_pri < BASEPRI_FOREGROUND) {
-+		/* User-initiated (32..46): A720 mid -> A720 high -> E-cores -> X4 last. */
++	if (sched_pri < BASEPRI_FOREGROUND || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
++		/* User-initiated (32..46) AND pri-81 IOKit/VSync/GPU-IRQ/Touch threads:
++		 * keep on A720 Mid-3 -> A720 High-2 (isolated from E-core background spin loops
++		 * so 120Hz VSync/GPU/touch never jitter, without waking Cortex-X4 at idle). */
 +		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
 +		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
-+		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
-+		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
++		if (idle_map & 0x80ULL) return 7;
++		return lsb_first(idle_map);
 +	}
 +	/* Foreground / UI / graphics / high-pri kernel (> BASEPRI_KERNEL): X4 -> A720 -> E-cores. */
 +	if (idle_map & 0xFCULL) return 63 - __builtin_clzll(idle_map & 0xFCULL);
@@ -159,11 +159,11 @@ index 8446b8e..391eab3 100644
 +				}
 +			} else if (houji_idle != 0) {
 +				int picked = -1;
-+				if (thread->sched_pri <= BASEPRI_DEFAULT || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
++				if (thread->sched_pri <= BASEPRI_DEFAULT) {
 +					if (processor == PROCESSOR_NULL || processor->cpu_id >= 2) {
 +						picked = houji_pick_idle_cpu(houji_idle & 0x03ULL, thread->sched_pri, houji_is_kern);
 +					}
-+				} else if (thread->sched_pri < BASEPRI_FOREGROUND) {
++				} else if (thread->sched_pri < BASEPRI_FOREGROUND || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
 +					if (processor == PROCESSOR_NULL || processor->cpu_id == 7 || processor->cpu_id < 2) {
 +						picked = houji_pick_idle_cpu(houji_idle & 0x7CULL, thread->sched_pri, houji_is_kern);
 +					}

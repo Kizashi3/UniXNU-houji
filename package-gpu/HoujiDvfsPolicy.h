@@ -3,10 +3,10 @@
 #define HOUJI_DVFS_POLICY_H
 #include <stdint.h>
 
-/* Interaction headroom for houji's four validated EPSS domains (p3o). Keep a
- * 40% big/prime (~1.25-1.35 GHz) and 35% E-core (~800 MHz) floor only during
- * touch/render activity on genuinely active domains (>= 15% busy), releasing
- * after 8 quiet samples (160 ms) so idle domains stay at factory minimum. */
+/* Interaction headroom for houji's four validated EPSS domains (p3p). Keep a
+ * 50% big/prime (~1.50-1.65 GHz) and 40% E-core (~900-1000 MHz) floor during
+ * touch/render activity on active domains (>= 10% busy), releasing after
+ * 10 quiet samples (200 ms) so idle domains stay at factory minimum. */
 static inline unsigned
 houjiDvfsInteractiveFloor(const uint32_t *khz, unsigned n, unsigned busy,
     bool performance, bool touch, bool frame, unsigned *quiet)
@@ -14,11 +14,11 @@ houjiDvfsInteractiveFloor(const uint32_t *khz, unsigned n, unsigned busy,
 	if (!n) {
 		return 0;
 	}
-	*quiet = busy < 150u ? (*quiet < 8u ? *quiet + 1u : 8u) : 0u;
-	const bool active = *quiet < 8u;
-	unsigned pct = (frame && active) ? (performance ? 40u : 35u) : 0u;
-	if (performance && active && touch && pct < 40u) {
-		pct = 40u;
+	*quiet = busy < 100u ? (*quiet < 10u ? *quiet + 1u : 10u) : 0u;
+	const bool active = *quiet < 10u;
+	unsigned pct = (frame && active) ? (performance ? 50u : 40u) : 0u;
+	if (performance && active && touch && pct < 50u) {
+		pct = 50u;
 	}
 	unsigned floor = 0u;
 	while (floor + 1u < n && (uint64_t)khz[floor] * 100ULL < (uint64_t)khz[n - 1u] * pct) {
@@ -27,9 +27,9 @@ houjiDvfsInteractiveFloor(const uint32_t *khz, unsigned n, unsigned busy,
 	return floor;
 }
 
-/* Immediate rise with 2-step burst on sudden spikes from idle (reaches max turbo
- * in 40 ms under sustained load without slamming top voltage on 20 ms chatter);
- * three genuinely low windows (60 ms) before falling. */
+/* Immediate rise: instant full turbo on interactive load (floor > 0, busy >= 900);
+ * 2-step burst only for idle background spikes (floor == 0, busy >= 920) so 20 ms
+ * chatter never slams top voltage. 4 low windows (80 ms) interactive, 3 (60 ms) idle. */
 static inline unsigned
 houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
     unsigned busy, unsigned floor, unsigned *low)
@@ -47,13 +47,14 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		busy = 1000u;
 	}
 	unsigned want = n - 1u;
-	if (busy < 920u) {
+	const unsigned burstThr = floor > 0u ? 900u : 920u;
+	if (busy < burstThr) {
 		const uint64_t need = (uint64_t)khz[cur] * busy * 125ULL / 100000ULL;
 		want = floor;
 		while (want + 1u < n && khz[want] < need) {
 			++want;
 		}
-	} else if ((uint64_t)khz[cur] * 2ULL < (uint64_t)khz[n - 1u]) {
+	} else if (floor == 0u && (uint64_t)khz[cur] * 2ULL < (uint64_t)khz[n - 1u]) {
 		uint64_t need = (uint64_t)khz[cur] * 2ULL;
 		const uint64_t mid = (uint64_t)khz[n - 1u] * 65ULL / 100ULL;
 		if (need < mid) {
@@ -72,7 +73,8 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		*low = 0u;
 		return cur;
 	}
-	if (++*low < 3u) {
+	const unsigned hold = floor > 0u ? 4u : 3u;
+	if (++*low < hold) {
 		return cur;
 	}
 	*low = 0u;

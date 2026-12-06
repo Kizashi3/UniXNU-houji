@@ -109,24 +109,24 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Target 65% GPU utilization (p3o): keeps 120 Hz UI in LOW_SVS 422-500 MHz
-	 * (ARC 64-80) while ramping rapidly to 720-903 MHz on heavy blur / 3D bursts. */
-	uint64_t need = curKhz * load / 650ULL;
-	if (busy >= 800u && need < curKhz * 3ULL / 2ULL) {
+	/* Target 55% GPU utilization (p3p): locked 120 Hz in LOW_SVS 500 MHz (ARC 80)
+	 * with instant ramp on heavy blur/3D while avoiding needless 903 MHz turbo. */
+	uint64_t need = curKhz * load / 550ULL;
+	if (busy >= 750u && need < curKhz * 3ULL / 2ULL) {
 		need = curKhz * 3ULL / 2ULL;
 	}
-	if (queued >= 2u && busy >= 500u) {
+	if (queued >= 2u && busy >= 450u) {
 		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		floor = houjiGpuAtLeast(422000ULL, cap);
+		floor = houjiGpuAtLeast(500000ULL, cap);
 		p->reason = 2u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast(422000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(500000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
@@ -134,10 +134,10 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	if (wake & 1u) {
 		uint64_t khz = curKhz * 3ULL / 2ULL;
-		if (khz < 422000ULL) {
-			khz = 422000ULL;
-		} else if (khz > 500000ULL) {
+		if (khz < 500000ULL) {
 			khz = 500000ULL;
+		} else if (khz > 578000ULL) {
+			khz = 578000ULL;
 		}
 		const unsigned f = houjiGpuAtLeast(khz, cap);
 		if (f > floor) {
@@ -146,7 +146,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->reason = 3u;
 	}
 	if (queued) {
-		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 500000ULL : 366000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 578000ULL : 422000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
@@ -155,10 +155,10 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		want = floor;
 	}
 	if (!active && !queued && !wake) {
-		if (p->quiet < 8u) {
+		if (p->quiet < 10u) {
 			++p->quiet;
 		}
-		if (p->quiet >= 8u) {
+		if (p->quiet >= 10u) {
 			want = 1u;
 			p->reason = 4u;
 		}
@@ -173,7 +173,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	if (++p->low < 4u) {
+	if (++p->low < 5u) {
 		return cur;
 	}
 	p->low = 0u;
