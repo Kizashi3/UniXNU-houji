@@ -1,3 +1,4 @@
+# Board target: Xiaomi 14 (houji / SM8650) — iOS 16.7.16 (20H392)
 # Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
 
 [source."AvailabilityVersions"]

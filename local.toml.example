@@ -1,0 +1,16 @@
+# Copy to local.toml (git-ignored) to override local source checkouts and firmware paths.
+# Do not commit local.toml or any proprietary inputs.
+
+[paths]
+# Local UniXNU main repository checkout
+unixnu = "../UniXNU"
+# Local Mu-Silicium UEFI checkout for Xiaomi 14 (houji)
+uefi = "../Mu-Silicium"
+# Local extracted proprietary firmware root (mirrors proprietary-files.txt)
+firmware_dir = ".cache/firmware"
+# Local Apple 20H392 Restore IPSW path (optional; otherwise fetched from Apple CDN)
+# ipsw = "/path/to/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+
+[device]
+# Per-device 8-hex-digit platform identity seed (NEVER commit to Git!)
+# unique_chip_id = "00000000"

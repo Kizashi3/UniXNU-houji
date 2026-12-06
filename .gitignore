@@ -1,15 +1,48 @@
+# Local overrides and caches (UniXNU standard)
+/local.toml
+/.cache/
+/.xnu-prep/
+/build/
+/Build/
+/out/
+/inputs/
+
+# Python / OS scratch
 .venv*/
-Build/
-out/
 __pycache__/
 *.pyc
 *.bak
+.DS_Store
+
+# Strictly ignored binary / proprietary / build output artifacts
 *.img
 *.fd
+*.dtb
+*.dtbo
 *.ipsw
 *.zip
 *.dmg
+*.cdr
+*.sparseimage
+*.raw
+*.raw.gz
 *.bin
-inputs/kernelcache*
-inputs/*firmware*
-inputs/*userdata*
+*.fw
+*.mbn
+*.elf
+*.macho
+*.dylib
+*.gpuaddon
+*.gwfw
+*.trustcache
+*.adt
+*.hjsprs
+*.hjsprs.gz
+*.hjdiff
+*.hjdiff.gz
+*.tar.gz
+*.verify.json
+
+# Generated proprietary firmware C arrays and local firmware staging
+vendor/gpu/firmware/
+vendor/gpu/generated/NX769JGpuFirmware.c
