@@ -17,30 +17,30 @@
     }
   },
   "firmware": {
-    "package": "红魔9Pro_9008线刷救砖包_11.0.3 (NX769J stock 11.0.3), images/super.img",
+    "package": "Xiaomi 14 (houji) stock HyperOS vendor/odm partitions + upstream linux-firmware",
     "files": {
       "gmu_gen70900.bin": {
         "bytes": 78588,
         "sha256": "9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72",
-        "source": "super.img vendor_a /vendor/firmware/gmu_gen70900.bin"
+        "source": "Xiaomi 14 stock /vendor/firmware/gmu_gen70900.bin"
       },
       "gen70900_sqe.fw": {
         "bytes": 85364,
         "sha256": "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842",
-        "source": "super.img vendor_a /vendor/firmware/gen70900_sqe.fw"
+        "source": "linux-firmware qcom/gen70900_sqe.fw"
       },
       "gen70900_aqe.fw": {
         "bytes": 33176,
         "sha256": "25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825",
-        "source": "super.img vendor_a /vendor/firmware/gen70900_aqe.fw"
+        "source": "Xiaomi 14 stock /vendor/firmware/gen70900_aqe.fw"
       },
       "gen70900_zap.mbn": {
         "bytes": 12088,
         "sha256": "ab6035deaf3df20b52f1fc0b27b10f2ad392398e2eb802b68746d5511981931e",
-        "source": "Houji vendor ODM firmware /odm/firmware/gen70900_zap.mbn"
+        "source": "Xiaomi 14 stock /odm/firmware/gen70900_zap.mbn"
       }
     },
-    "note": "gmu_gen70900.bin and gen70900_aqe.fw equal the UniXNU-houji pins; gen70900_sqe.fw is the 85364-byte linux-firmware build; gen70900_zap.mbn is Houji's signed ODM blob. Inputs are vendored under vendor/gpu for this work branch."
+    "note": "Proprietary Qualcomm firmware blobs are NEVER committed to Git (see proprietary-files.txt). Place these four SHA-256-verified files under .cache/firmware/gpu/ or set UNIXNU_GPU_FIRMWARE_DIR before building."
   },
   "adreno740_sources": [
     "NativeAdrenoGmuContext.cpp",

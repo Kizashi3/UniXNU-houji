@@ -49,19 +49,6 @@ if args.negative_aes_kat:
     source = out / 'NativeAES.cpp'
     source.write_text(text.replace(marker, '0x77,0x49,0xab,0xac'))
 destination = out / (component + '.o')
-if component == 'ArmDTPlatform':
-    probe = ROOT / 'scripts/GiuliaUfsProbe.h'
-    if probe.is_file():
-        original = source.read_text()
-        entry = 'bool ArmDTPlatform::configure (IOService *provider)\n{\n'
-        if original.count(entry) != 1:
-            raise SystemExit('Unexpected ArmDTPlatform configure entry')
-        original = original.replace(entry, entry + '  giuliaUfsProbe();\n')
-        original = original.replace('#include <pexpert/pexpert.h>',
-                                    '#include <pexpert/pexpert.h>\n#include "GiuliaUfsProbe.h"')
-        source = out / 'ArmDTPlatform-giulia.cpp'
-        source.write_text(original)
-        (out / 'GiuliaUfsProbe.h').write_bytes(probe.read_bytes())
 arguments = record['arguments']
 command = []
 index = 0
@@ -131,17 +118,6 @@ canonical = {'NativeAES': 'SoftwareAES', 'NativeVirtioBlock': 'VirtioMmioBlock'}
 archive = out / ('lib' + canonical + '.a')
 archive.unlink(missing_ok=True)
 objects = [destination]
-if component == 'ArmDTPlatform' and (ROOT/'scripts/ufs-read/GiuliaUfsRead.cpp').is_file():
-    transport = ROOT/'scripts/ufs-read/GiuliaUfsRead.cpp'
-    transport_object = out/'GiuliaUfsRead.o'
-    transport_command = [str(transport) if value == str(source) else
-                         str(transport_object) if value == str(destination) else value for value in command]
-    transport_command += ['-mgeneral-regs-only']
-    (out/'ufs-compile-command.json').write_text(json.dumps(transport_command,indent=2)+'\n')
-    result = subprocess.run(transport_command,cwd=record['directory'],capture_output=True,text=True)
-    (out/'ufs-compile.log').write_text(result.stdout+result.stderr)
-    if result.returncode:raise SystemExit((result.stdout+result.stderr)[-5000:])
-    objects.append(transport_object)
 if component == 'NativeUfs' and (source.parent / 'battery/HoujiBatteryEntry.cpp').is_file():
     battery = source.parent / 'battery'
     for unit in sorted([*battery.glob('*.c'), *battery.glob('*.cpp')]):
