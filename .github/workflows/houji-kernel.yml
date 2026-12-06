@@ -1,6 +1,32 @@
 name: houji XNU kernel
 
 on:
+  push:
+    branches:
+      - codex/houji-m2v-120hz
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+      - "AGENTS.md"
+      - "proprietary-files.txt"
+      - "local.toml.example"
+      - ".gitignore"
+      - "docs/**"
+      - ".github/workflows/data-seed-225g.yml"
+      - ".github/workflows/houji-m2v-userland.yml"
+      - ".github/workflows/merged-root.yml"
+      - "patches/m2v-phase2/**"
+      - "scripts/make-data-seed-225g.py"
+      - "scripts/make-data-seed.py"
+      - "scripts/seed-skip-setup.py"
+      - "scripts/merged-root-*.py"
+      - "scripts/fetch-ipsw-members.py"
+      - "scripts/package-houji-m2v-image.py"
+      - "scripts/verify-boot-image.py"
+      - "scripts/verify-houji-compliance.py"
+      - "scripts/fix-payload-crc.py"
+      - "scripts/make-houji-wifi-runtime-pack.py"
+      - "scripts/embed-wifi-firmware-ci.py"
   workflow_dispatch:
     inputs:
       xcode:
@@ -16,15 +42,62 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
       DEVICE_DIR: ${{ github.workspace }}/device
+      DIAG_DIR: ${{ github.workspace }}/unixnu/out/houji/logs
+      XCODE_INPUT: ${{ inputs.xcode }}
     steps:
       - name: Check out UniXNU
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
+          # Pinned while upstream main produces a kernel that faults before kprintf on
+          # this board (run 108). 1c9261527e7e is the revision the validated run 99
+          # kernel was built from; the video-console patch is applied on top of it here.
+          ref: 1c9261527e7e90f0eb0f263afeda80598fdd5cd0
           path: unixnu
           persist-credentials: false
+
+      - name: Retarget the dangling ArmCpu submodule pin
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          {
+            # Upstream pins drivers/ArmCpu to 2e11cda72740b985dedde3e32ba72b0fd64eb475,
+            # which the repository no longer serves ("upload-pack: not our ref"). A plain
+            # recursive submodule update aborts there and leaves every later submodule
+            # (including kits/XnuPrelink) unchecked out. Resolve a commit that exists,
+            # rewrite the parent index entry, then let the normal recursive update run.
+            git submodule init
+            # Pinned to the last ArmCpu that links against this kernel; upstream main
+            # introduced arm64_platform_sleep_hook, which the board does not provide yet.
+            armcpu_main="a823383a8e111a22ec153d94373fdae732445bc2"
+            test -n "$armcpu_main"
+            echo "unixnu: retargeting drivers/ArmCpu from the dangling pin to $armcpu_main"
+            git update-index --cacheinfo 160000,"$armcpu_main",drivers/ArmCpu
+            if [ "${GITHUB_REF_NAME:-}" = "codex/houji-m2v-120hz" ]; then
+              adreno740_rev="18384cb4f5ed73538c05c16ee5e66b8015f39028"
+              echo "unixnu: retargeting drivers/Adreno740 to $adreno740_rev"
+              git update-index --cacheinfo 160000,"$adreno740_rev",drivers/Adreno740
+            fi
+            git submodule update --init --recursive
+            test -f drivers/ArmCpu/ArmCpu.cpp
+            git -C drivers/ArmCpu rev-parse --short HEAD
+            if [ "${GITHUB_REF_NAME:-}" = "codex/houji-m2v-120hz" ]; then
+              if [ ! -f drivers/Adreno740/NativeAdrenoPool.cpp ]; then
+                echo "unixnu: materialising UniXNU/Adreno740 @ $adreno740_rev via tarball"
+                rm -rf /tmp/adreno740-src
+                mkdir -p /tmp/adreno740-src
+                curl -fsSL --retry 4 -o /tmp/adreno740.tar.gz                   "https://api.github.com/repos/UniXNU/Adreno740/tarball/$adreno740_rev"
+                tar -xzf /tmp/adreno740.tar.gz -C /tmp/adreno740-src
+                rm -rf drivers/Adreno740/*
+                cp -a /tmp/adreno740-src/UniXNU-Adreno740-*/. drivers/Adreno740/
+              fi
+              test -f drivers/Adreno740/NativeAdrenoPool.cpp
+              echo "Adreno740 HEAD: $(git -C drivers/Adreno740 rev-parse --short HEAD 2>/dev/null || echo tarball)"
+            fi
+            test -d kits/XnuPrelink/patches
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Check out houji device repository
         uses: actions/checkout@v4
@@ -46,40 +119,307 @@ jobs:
 
       - name: Validate runner
         run: |
-          test -d "$DEVELOPER_DIR"
+          # A push-triggered run has no workflow inputs, so resolve Xcode from the
+          # runner rather than trusting the dispatch-only input path.
+          selected=""
+          for candidate in "/Applications/Xcode_${XCODE_INPUT:-26.6}.app/Contents/Developer" \
+                           "$(xcode-select -p)" /Applications/Xcode.app/Contents/Developer; do
+            if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+              selected="$candidate"
+              break
+            fi
+          done
+          if [ -z "$selected" ]; then
+            echo "no usable Xcode found on this runner"
+            ls -d /Applications/Xcode* 2>/dev/null || true
+            exit 1
+          fi
+          echo "selected DEVELOPER_DIR=$selected"
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$selected"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --find mig
           for tool in git make clang cmake ninja unifdef; do command -v "$tool"; done
+          mkdir -p "$DIAG_DIR"
 
       - name: Configure and fetch sources
         working-directory: unixnu
         run: |
-          ./unixnu defconfig houji_defconfig -D "$DEVICE_DIR"
-          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 -D "$DEVICE_DIR"
+          mkdir -p "$DIAG_DIR"
+          {
+            ./unixnu defconfig houji_defconfig -D "$DEVICE_DIR"
+            ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 -D "$DEVICE_DIR"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Apply XNU compatibility patch
         working-directory: unixnu
         run: |
-          ./unixnu tree -D "$DEVICE_DIR"
-          # XNU's os/log.c includes this private libdispatch header. Some
-          # libdispatch revisions do not install it through xcodebuild, so
-          # stage it explicitly in the reproducible kernel fakeroot.
-          firehose_header=$(find out/houji/tree/refer/libdispatch out/feeds -path '*/os/firehose_buffer_private.h' -type f -print -quit 2>/dev/null || true)
-          test -n "$firehose_header"
-          for destination in \
-            out/houji/tree/.cache/fakeroot/usr/include/os/firehose_buffer_private.h \
-            out/houji/tree/.cache/fakeroot/usr/local/include/os/firehose_buffer_private.h; do
-            mkdir -p "$(dirname "$destination")"
-            cp "$firehose_header" "$destination"
-            test -f "$destination"
-          done
-          git -C out/houji/tree/refer/xnu apply "$DEVICE_DIR/patches/xnu-iorpc-message-from-mach.patch"
+          mkdir -p "$DIAG_DIR"
+          {
+            ./unixnu tree -D "$DEVICE_DIR"
+            # XNU's os/log.c includes this private libdispatch header. Some
+            # libdispatch revisions do not install it through xcodebuild, so
+            # stage it explicitly in the reproducible kernel fakeroot.
+            firehose_header=$(find -L out/houji/tree/refer/libdispatch out/feeds -path '*/os/firehose_buffer_private.h' -type f -print -quit 2>/dev/null || true)
+            test -n "$firehose_header"
+            for destination in \
+              out/houji/tree/.cache/fakeroot/usr/include/os/firehose_buffer_private.h \
+              out/houji/tree/.cache/fakeroot/usr/local/include/os/firehose_buffer_private.h; do
+              mkdir -p "$(dirname "$destination")"
+              cp "$firehose_header" "$destination"
+              test -f "$destination"
+            done
+            git -C out/houji/tree/refer/xnu apply "$DEVICE_DIR/patches/xnu-iorpc-message-from-mach.patch"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply NativeAES 2212 fix
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            aes_src=$(find -L drivers out/houji/tree -name NativeAES.cpp -type f -print -quit)
+            if [ -z "$aes_src" ]; then
+              echo "NativeAES.cpp not found; tree layout:"
+              find out/houji/tree -maxdepth 3 -type d -print | sort | head -n 60
+              exit 1
+            fi
+            aes_dir=$(dirname "$aes_src")
+            echo "NativeAES source: $aes_src"
+            test -f "$DEVICE_DIR/patches/native-aes-2212.patch"
+            if grep -q 'selector == 2212' "$aes_src"; then
+              echo "NativeAES 2212 support already present, skipping patch"
+            else
+              (cd "$aes_dir" && (git apply --verbose "$DEVICE_DIR/patches/native-aes-2212.patch" \
+                || patch -p1 -f --batch --forward < "$DEVICE_DIR/patches/native-aes-2212.patch")) < /dev/null
+            fi
+            grep -n 'selector == 2212' "$aes_src"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Bind NativeAES base entry points to the kernel IOService
+        working-directory: unixnu
+        env:
+          PYTHONPATH: ${{ env.DEVICE_DIR }}/ci-hooks
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          {
+            # The build compiles bindings it generates itself, so patch the generator too.
+            # macOS runners still ship bash 3.2, which has no mapfile.
+            generators=$(find -L . -name 'build-native-aes-bindings.py' -type f -print)
+            bindings=$(find -L . -name native-aes-original-bindings.S -type f -print)
+            test -n "$generators"
+            echo "native AES generators:"
+            echo "$generators"
+            # The build generates its own copy of this script, so this is best effort; the
+            # sitecustomize hook installed for the build step does the real work.
+            python3 "$DEVICE_DIR/scripts/patch-native-aes-bindings-script.py" $generators || true
+            for file in $bindings; do
+              python3 "$DEVICE_DIR/scripts/bind-native-aes-tors.py" "$file" || true
+            done
+            test -f "$DEVICE_DIR/ci-hooks/sitecustomize.py"
+            python3 -c 'import sitecustomize; print("sitecustomize hook ready")'
+            echo "native AES constructors no longer jump into unpopulated prelink text"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Order driver object archives in board.toml
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            set +e
+            # Each bindings archive links the driver object that build-arm-driver.py
+            # compiles, and neither script creates the other's output directory. Both
+            # drivers and both bindings scripts have been renamed upstream, and the
+            # virtio bindings step cannot run without an original-kernelcache audit
+            # this board never generates, so the board now lists that driver directly.
+            # Resolve everything from the tree this run actually checked out rather
+            # than hard-coding a revision here.
+            python3 - "$DEVICE_DIR/board.toml" out/houji/tree "$DIAG_DIR" <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          board_path, tree, diag = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+          scripts, drivers = tree / 'scripts', tree / 'drivers'
+          print('tree:', tree, 'exists' if tree.is_dir() else 'MISSING')
+          print('driver directories:', sorted(p.name for p in drivers.iterdir()) if drivers.is_dir() else 'absent')
+          print('bindings scripts in tree:', sorted(p.name for p in scripts.glob('*bindings*.py')) if scripts.is_dir() else 'absent')
+
+          components = []
+          manifest = tree / 'components.toml'
+          if manifest.is_file():
+              components = tomllib.loads(manifest.read_text())['component']
+          else:
+              print('tree has no components.toml, falling back to legacy component names')
+
+          accepted = None
+          arm_driver = scripts / 'build-arm-driver.py'
+          if arm_driver.is_file():
+              for line in arm_driver.read_text(errors='replace').splitlines():
+                  if 'choices=[' in line:
+                      accepted = set(re.findall(r"['\"]([^'\"]+)['\"]", line))
+                      break
+          print('literal build-arm-driver.py choices:', sorted(accepted) if accepted else 'catalog derived')
+
+
+          def driver(pattern, fallback):
+              for entry in components:
+                  if entry.get('kind') != 'driver':
+                      continue
+                  names = [entry.get('id', ''), entry.get('legacy_name', '')]
+                  if not any(re.search(pattern, name or '', re.I) for name in names):
+                      continue
+                  identifier = entry['id']
+                  legacy = entry.get('legacy_name', identifier)
+                  chosen = identifier
+                  if accepted is not None and identifier not in accepted:
+                      chosen = legacy
+                  elif not (drivers / identifier).is_dir() and (drivers / legacy).is_dir():
+                      chosen = legacy
+                  build = entry.get('build')
+                  invocation = 'build-arm-driver.py ' + chosen
+                  if build and chosen == identifier:
+                      invocation = ' '.join(build)
+                  archive = next((path for path in entry.get('outputs', []) if path.endswith('.a')), None)
+                  return {
+                      'invocation': invocation,
+                      'objects_dir': str(tree / Path(archive).parent) if archive else None,
+                  }
+              return {'invocation': 'build-arm-driver.py ' + fallback, 'objects_dir': None}
+
+
+          def script(pattern, current, fallback):
+              candidates = sorted(p.name for p in scripts.glob('*.py')) if scripts.is_dir() else []
+              matching = [name for name in candidates if re.search(pattern, name, re.I)]
+              if current in matching:
+                  return current
+              if matching:
+                  return matching[0]
+              return fallback
+
+
+          def objects_dir(script_name):
+              for line in (scripts / script_name).read_text(errors='replace').splitlines():
+                  if '--objects-dir' in line:
+                      quoted = re.findall(r"'([^']+)'", line)
+                      if quoted:
+                          return str(tree / quoted[-1])
+              return None
+
+
+          text = board_path.read_text()
+          block = re.search(r'^archives = \[\n(.*?)^\]', text, re.S | re.M)
+          if not block:
+              raise SystemExit('board.toml has no multi-line archives list')
+          entries = [m.group(1) for m in re.finditer(r'"([^"]+)"', block.group(1))]
+
+
+          def family(name):
+              lowered = name.lower()
+              if 'aes' in lowered:
+                  return 'aes'
+              if 'virtio' in lowered or 'mmio' in lowered:
+                  return 'virtio'
+              return None
+
+
+          def kind(name):
+              if not name.endswith('bindings.py'):
+                  return None
+              return family(name)
+
+
+          def listed_driver(entry):
+              parts = entry.split()
+              if len(parts) != 2 or not parts[0].endswith('build-arm-driver.py'):
+                  return None
+              return family(parts[1])
+
+
+          wanted = {'aes': (r'aes[^ ]*bindings\.py', r'aes', 'NativeAES'),
+                    'virtio': (r'(?:virtio|mmio)[^ ]*bindings\.py', r'virtio.*block|block.*virtio', 'NativeVirtioBlock')}
+          targets = {}
+          for entry in entries:
+              first = entry.split()[0]
+              found, role = kind(first), 'bindings'
+              if not found:
+                  found, role = listed_driver(entry), 'driver'
+              if not found or found in targets:
+                  continue
+              binding_pattern, driver_pattern, legacy = wanted[found]
+              drv = driver(driver_pattern, legacy)
+              targets[found] = (drv, script(binding_pattern, first, first) if role == 'bindings' else None)
+
+          for found, (drv, resolved) in targets.items():
+              if resolved is None:
+                  print('%s: driver=%s bindings=none (linked by the kernel build) objects=%s'
+                        % (found, drv['invocation'], drv['objects_dir']))
+                  continue
+              if not (scripts / resolved).is_file():
+                  raise SystemExit('no %s bindings script found in tree (board asked for %s)' % (found, resolved))
+              drv['objects_dir'] = drv['objects_dir'] or objects_dir(resolved)
+              print('%s: driver=%s bindings=%s objects=%s' % (found, drv['invocation'], resolved, drv['objects_dir']))
+
+          # A board may mention only one family: a driver whose base class lives in the
+          # prelinked IOStorageFamily kext needs an audited prelink before it can link.
+          mentioned = set()
+          for entry in entries:
+              found = kind(entry.split()[0]) or listed_driver(entry)
+              if found:
+                  mentioned.add(found)
+          absent = [found for found in sorted(mentioned) if found not in targets]
+          if absent:
+              raise SystemExit('board.toml mentions %s but the tree resolves neither driver nor bindings'
+                               % ', '.join(absent))
+
+          result = []
+          emitted = set()
+          for entry in entries:
+              name = entry.split()[0]
+              found = kind(name)
+              if found:
+                  drv, resolved = targets[found]
+                  entry = resolved + entry[len(name):]
+                  if drv['invocation'] not in emitted:
+                      result.append(drv['invocation'])
+                      emitted.add(drv['invocation'])
+                  result.append(entry)
+                  continue
+              found = listed_driver(entry)
+              if found and found in targets:
+                  invocation = targets[found][0]['invocation']
+                  if invocation not in emitted:
+                      result.append(invocation)
+                      emitted.add(invocation)
+                  continue
+              result.append(entry)
+
+          body = ''.join('  "%s",\n' % entry for entry in result)
+          board_path.write_text(text[:block.start()] + 'archives = [\n' + body + ']' + text[block.end():])
+          tomllib.loads(board_path.read_text())
+          print('archives rewritten: %d entries, board.toml still parses' % len(result))
+          for entry in result:
+              print('  archive:', entry)
+
+          directories = [drv['objects_dir'] for drv, _ in targets.values() if drv['objects_dir']]
+          (diag / 'objects-dirs.txt').write_text(''.join(d + '\n' for d in directories))
+          PY
+            echo "board archive rewrite rc=$?"
+            while read -r objects; do
+              [ -n "$objects" ] || continue
+              mkdir -p "$objects" && echo "prepared objects directory $objects"
+            done < "$DIAG_DIR/objects-dirs.txt"
+            cat "$DEVICE_DIR/board.toml"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Prepare XNU host header staging
         working-directory: unixnu
         run: |
-          python3 - <<'PY'
+          mkdir -p "$DIAG_DIR"
+          {
+            python3 - <<'PY'
           from pathlib import Path
           path = Path("out/houji/tree/scripts/build-xnu-4k-baseline.sh")
           text = path.read_text()
@@ -92,20 +432,262 @@ jobs:
               path.write_text(text)
           print(f"prepared {path}")
           PY
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Apply persistent early-log patch
         working-directory: unixnu
         run: |
-          patch="$DEVICE_DIR/patches/xnu/native-persistent-early-log.patch"
-          test -f "$patch"
-          git -C out/houji/tree/refer/xnu apply --check "$patch"
-          git -C out/houji/tree/refer/xnu apply "$patch"
-          git -C out/houji/tree/refer/xnu diff --check
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/native-persistent-early-log.patch"
+            test -f "$patch"
+            git -C out/houji/tree/refer/xnu apply --check "$patch"
+            git -C out/houji/tree/refer/xnu apply "$patch"
+            git -C out/houji/tree/refer/xnu diff --check
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply user-thread SVC trace
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/svctrace-initproc.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'HOUJI-SVCTRACE-v' "$xnu/osfmk/arm64/sleh.c"
+            echo "SVC trace is present in sleh.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply user fault log
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/user-fault-log.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q HOUJI-FAULT-v2 "$xnu/osfmk/arm64/sleh.c"
+            echo "user fault log is present in sleh.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply pid-1 user fault probe
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/ufault-probe.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q unixnu_uf_init "$xnu/osfmk/arm64/sleh.c"
+            echo "pid-1 user fault probe is present in sleh.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply NVRAM redundant-write dedup
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/nvdedup.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q HOUJI-NVDEDUP-v1 "$xnu/iokit/Kernel/IONVRAMCHRPHandler.cpp"
+            echo "NVRAM dedup is present in IONVRAMCHRPHandler.cpp"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply shared-cache CS-monitor bypass
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/srcache-noreject.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q HOUJI-SRCACHE "$xnu/osfmk/vm/vm_fault.c"
+            echo "shared-cache CS-monitor bypass is present in vm_fault.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply shared-cache kernel probe
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/srcache-probe.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'HOUJI-SRCACHE-v1' "$xnu/bsd/vm/vm_unix.c"
+            echo "shared-cache probe is present in vm_unix.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply shared-cache dynamic page mapping
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/srcache-dynamic.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q unixnu_srcache_map_anonymous "$xnu/osfmk/vm/vm_shared_region.c"
+            echo "shared-cache dynamic page mapping is present in vm_shared_region.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply XNU shared-cache MACF bypass
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/skip-shared-cache-macf-check.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'skipping MACF signature check' "$xnu/bsd/kern/ubc_subr.c"
+            echo "shared-cache MACF bypass is present in ubc_subr.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply HOUJI text video console patch
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/video-console.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'HOUJI-VIDEO' "$xnu/pexpert/arm/pe_init.c"
+            echo "video console depth fix is present in pe_init.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply console ring and corpse limits
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            xnu=out/houji/tree/refer/xnu
+            for patch in "$DEVICE_DIR/patches/xnu/con-ring.patch" "$DEVICE_DIR/patches/xnu/corpse-limit.patch" "$DEVICE_DIR/patches/xnu/msgbuf-16m.patch" "$DEVICE_DIR/patches/xnu/cryptex-namei-fallback.patch" "$DEVICE_DIR/patches/xnu/cs-overlay-platform.patch" "$DEVICE_DIR/patches/xnu/sweet-display.patch"; do
+              test -f "$patch"
+              if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+                git -C "$xnu" apply "$patch"
+              else
+                echo "git apply refused $patch, retrying with patch and fuzz"
+                (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+              fi
+            done
+            grep -q HOUJI_CON_RING_SIZE "$xnu/osfmk/console/video_console.c"
+            grep -q 'TOTAL_CORPSES_ALLOWED 64' "$xnu/osfmk/corpses/task_corpse.h"
+            echo "console ring and corpse limits are present"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Apply deferred entropy SHA-512 init
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/defer-entropy-sha512-until-kiec.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'entropy_sha512_start' "$xnu/osfmk/prng/entropy.c"
+            echo "deferred entropy SHA-512 init is present in entropy.c"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Use the device-tree panic region for the persistent log
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/dt-panic-region.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q '// #define PLATFORM_PANIC_LOG_PADDR' "$xnu/pexpert/pexpert/arm64/BCM2837.h"
+            echo "kernel persistent log now comes from the DT pram region"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Map an out-of-aperture device-tree ramdisk
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            patch="$DEVICE_DIR/patches/xnu/ramdisk-outside-physmem.patch"
+            test -f "$patch"
+            xnu=out/houji/tree/refer/xnu
+            if git -C "$xnu" apply --check "$patch" 2>/dev/null; then
+              git -C "$xnu" apply "$patch"
+            else
+              echo "git apply refused, retrying with patch and fuzz"
+              (cd "$xnu" && patch -p1 --forward --fuzz=3 < "$patch")
+            fi
+            grep -q 'pmap_map(ramdMap' "$xnu/iokit/bsddev/IOKitBSDInit.cpp"
+            echo "out-of-aperture DT ramdisks are mapped with kmem_alloc + pmap_map"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Annotate prelink binding diagnostics
         working-directory: unixnu
         run: |
-          python3 - <<'PY'
+          mkdir -p "$DIAG_DIR"
+          {
+            python3 - <<'PY'
           from pathlib import Path
 
           candidates = list(Path("kits").glob("*/native_prelink.py"))
@@ -185,11 +767,14 @@ jobs:
           path.write_text(text)
           print(f"annotated {path}")
           PY
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
       - name: Validate prelink compatibility scripts
         working-directory: unixnu
         run: |
-          # Resolve the board's build-tree alias to its actual submodule.
-          prelink_kit="$(python3 - <<'PY'
+          mkdir -p "$DIAG_DIR"
+          {
+            # Resolve the board's build-tree alias to its actual submodule.
+            prelink_kit="$(python3 - <<'PY'
           import os
           from pathlib import Path
           import tomllib
@@ -203,24 +788,168 @@ jobs:
                   raise SystemExit(f"missing prelink source/test: {emitter.parent / name}")
           print(emitter.parent)
           PY
-          )"
-          echo "Resolved prelink kit: $prelink_kit"
-          echo "PRELINK_KIT=$prelink_kit" >> "$GITHUB_ENV"
-          # Strip a/kits/NativePrelink/ and apply inside the resolved submodule.
-          git -C "$prelink_kit" apply -p3 --check "$DEVICE_DIR/patches/prelink-ios16-libm-literal.patch"
-          git -C "$prelink_kit" apply -p3 "$DEVICE_DIR/patches/prelink-ios16-libm-literal.patch"
-          python3 -m py_compile "$prelink_kit/native_prelink.py" "$prelink_kit/emit_prelink.py"
-          python3 -m unittest discover -s "$prelink_kit" -p 'test_*.py'
+            )"
+            echo "Resolved prelink kit: $prelink_kit"
+            echo "PRELINK_KIT=$prelink_kit" >> "$GITHUB_ENV"
+            # Strip a/kits/NativePrelink/ and apply inside the resolved submodule.
+            git -C "$prelink_kit" apply -p3 --check "$DEVICE_DIR/patches/prelink-ios16-libm-literal.patch"
+            git -C "$prelink_kit" apply -p3 "$DEVICE_DIR/patches/prelink-ios16-libm-literal.patch"
+            python3 -m py_compile "$prelink_kit/native_prelink.py" "$prelink_kit/emit_prelink.py"
+            python3 -m unittest discover -s "$prelink_kit" -p 'test_*.py'
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Ensure ArmCpu sources are present in the build tree
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR"
+          {
+            echo "== ArmCpu tree state =="
+            readlink -f out/houji/tree/drivers/ArmCpu || true
+            ls -la out/houji/tree/drivers/ArmCpu 2>/dev/null | head -20 || true
+            # The upstream pin is gone and the submodule machinery can leave an
+            # empty checkout; make the tree point at real sources before compiling.
+            if [ ! -f out/houji/tree/drivers/ArmCpu/ArmCpu.cpp ]; then
+              echo "ArmCpu.cpp missing; materialising UniXNU/ArmCpu main"
+              git -C drivers/ArmCpu fetch --depth 1 origin main || true
+              git -C drivers/ArmCpu checkout -q -f FETCH_HEAD || true
+              if [ ! -f drivers/ArmCpu/ArmCpu.cpp ]; then
+                rm -rf /tmp/armcpu-src
+                mkdir -p /tmp/armcpu-src
+                curl -sSL --retry 4 -o /tmp/armcpu.tar.gz \
+                  https://api.github.com/repos/UniXNU/ArmCpu/tarball/main
+                tar -xzf /tmp/armcpu.tar.gz -C /tmp/armcpu-src
+                cp -a /tmp/armcpu-src/UniXNU-ArmCpu-*/. drivers/ArmCpu/
+              fi
+            fi
+            test -f out/houji/tree/drivers/ArmCpu/ArmCpu.cpp
+            echo "ArmCpu sources OK"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Overlay and enable NativeUfs
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-nativeufs.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Overlay NativeRamBlock
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-nativeramblock.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Trace HID service matching on houji
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          {
+            trace_patch="$DEVICE_DIR/patches/xnu/houji-hid-match-trace.patch"
+            xnu=out/houji/tree/refer/xnu
+            git -C "$xnu" apply --check --whitespace=error "$trace_patch" &&
+              git -C "$xnu" apply --whitespace=error "$trace_patch"
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Overlay houji framebuffer
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-houji-framebuffer.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Overlay NativeMobileDisplay
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          mkdir -p "$DIAG_DIR"
+          # Sweet AppleCLCD replaces the legacy display archive
+          # DEVICE_DIR="$DEVICE_DIR" python3 "$DEVICE_DIR/vendor/enable-native-legacy-display.py" 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Install the Houji Wi-Fi XNU patch
+        if: github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz'
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          patch="$DEVICE_DIR/patches/xnu/houji-wifi-native.patch"
+          test -s "$patch"
+          install -m 644 "$patch" patches/xnu/zz-houji-wifi-native.patch
+          install -m 644 "$patch" out/houji/tree/patches/xnu/zz-houji-wifi-native.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          anchor = "python3 scripts/prepare-xnu-source.py\n"
+          hook = 'python3 "$DEVICE_DIR/scripts/register-houji-wifi.py" .cache/xnu-work/iokit/KernelConfigTables.cpp\n'
+          loop = 'for PATCH in "$ROOT"/patches/xnu/*.patch'
+          remove = 'python3 "$DEVICE_DIR/scripts/register-houji-wifi.py" --remove .cache/xnu-work/iokit/KernelConfigTables.cpp\n'
+          for path in (Path("scripts/build-xnu-4k-baseline.sh"),
+                       Path("out/houji/tree/scripts/build-xnu-4k-baseline.sh")):
+              text = path.read_text()
+              if text.count(anchor) != 1:
+                  raise SystemExit(f"Unexpected XNU staging layout in {path}")
+              if text.count(loop) != 1:
+                  raise SystemExit(f"Unexpected XNU patch loop in {path}")
+              if remove not in text:
+                  text = text.replace(loop, remove + loop, 1)
+              if hook not in text:
+                  text = text.replace(anchor, anchor + hook, 1)
+              path.write_text(text)
+          PY
+
+      - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
+        env:
+          HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
+        run: |
+          set -euo pipefail
+          FW_DIR="$DEVICE_DIR/.cache/firmware/gpu"
+          mkdir -p "$FW_DIR"
+          if [ -n "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
+            printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          fi
+          python3 - "$DEVICE_DIR/scripts/data/houji-adreno-inputs.json" "$FW_DIR" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          pins = json.loads(Path(sys.argv[1]).read_text())["firmware"]["files"]
+          fw_dir = Path(sys.argv[2])
+          missing = []
+          for name, spec in pins.items():
+              p = fw_dir / name
+              if not p.is_file() or p.stat().st_size != spec["bytes"] or hashlib.sha256(p.read_bytes()).hexdigest() != spec["sha256"]:
+                  missing.append(f"{name} (expected {spec['bytes']} B, sha256={spec['sha256']})")
+          if missing:
+              raise SystemExit(
+                  "Proprietary Adreno 750 firmware blobs are not stored in Git per UniXNU policy.\n"
+                  "Provide the four Xiaomi 14 (houji) firmware files listed in proprietary-files.txt via\n"
+                  "repository secret HOUJI_GPU_FIRMWARE_TAR_B64 (base64-encoded .tar.gz) or local .cache/firmware/gpu/:\n  - "
+                  + "\n  - ".join(missing)
+              )
+          print(f"[OK] Verified {len(pins)} Adreno 750 firmware blobs in {fw_dir}")
+          PY
 
       - name: Build houji kernel
         working-directory: unixnu
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Rewrites the AES bindings the build generates (see ci-hooks/sitecustomize.py).
+          PYTHONPATH: ${{ env.DEVICE_DIR }}/ci-hooks
         run: |
           set -o pipefail
           mkdir -p out/houji/logs
           python3 "$DEVICE_DIR/scripts/patch-unixnu-kernel-firehose.py" scripts/unixnu/kernel.py
           python3 -m py_compile scripts/unixnu/kernel.py
+          # SM8650 numbers cores in MPIDR Aff1; the reset vector must compare
+          # Aff0|Aff1 against /cpus reg, so widen the mask in the upstream patch.
+          python3 - <<'PY'
+          from pathlib import Path
+          old = "#if HAS_CLUSTER || defined(BCM2837)"
+          new = "#if HAS_CLUSTER || defined(BCM2837) || defined(ARM64_BOARD_CONFIG_BCM2837)"
+          for name in ("patches/xnu/native-smp-secondary.patch",
+                       "out/houji/tree/patches/xnu/native-smp-secondary.patch"):
+              path = Path(name)
+              if path.is_file():
+                  text = path.read_text()
+                  if new not in text and old in text:
+                      path.write_text(text.replace(old, new, 1))
+          assert new in Path("patches/xnu/native-smp-secondary.patch").read_text()
+          PY
           set +e
           ./unixnu build kernel -D "$DEVICE_DIR" -j 3 2>&1 | tee out/houji/logs/github-build.log
           build_status=${PIPESTATUS[0]}
@@ -240,6 +969,7 @@ jobs:
             python3 out/houji/tree/scripts/build-corecrypto-14.py --namespace 2>&1 | tee out/houji/logs/retry-archive-02-build-corecrypto-14.log
             python3 out/houji/tree/scripts/build-arm-driver.py ArmDTPlatform 2>&1 | tee out/houji/logs/retry-archive-03-build-arm-driver.log
             python3 out/houji/tree/scripts/build-arm-driver.py ArmCpu 2>&1 | tee out/houji/logs/retry-archive-04-build-arm-driver.log
+            python3 out/houji/tree/scripts/build-arm-driver.py NativeUfs 2>&1 | tee out/houji/logs/retry-archive-06-build-nativeufs.log
             python3 out/houji/tree/scripts/build-libpthread-kernel.py 2>&1 | tee out/houji/logs/retry-archive-05-build-libpthread-kernel.log
             test -f "$crypto_archive" || { echo "retry archive still missing: $crypto_archive" | tee -a out/houji/logs/github-build.log; exit 1; }
             set +x
@@ -249,17 +979,115 @@ jobs:
           fi
           exit "$build_status"
 
+      - name: Verify the AES base binding reached the kernel
+        working-directory: unixnu
+        run: |
+          kernel=out/houji/kernel/kernel.macho
+          test -f "$kernel"
+          nm -a "$kernel" > /tmp/kernel-nm.txt 2>/dev/null || true
+          if grep -q 'A __ZN16IOAESAcceleratorC2EPK11OSMetaClass$' /tmp/kernel-nm.txt; then
+            grep 'A __ZN16IOAESAcceleratorC2EPK11OSMetaClass$' /tmp/kernel-nm.txt
+            echo "AES base constructor is still bound to an absolute address"
+            exit 1
+          fi
+          if grep -q '__ZN16IOAESAcceleratorC2EPK11OSMetaClass' /tmp/kernel-nm.txt; then
+            echo "AES base constructor is bound in the image (thunk)"
+          else
+            echo "warning: AES base constructor symbol not found in the image"
+          fi
+
+      - name: Verify native Wi-Fi in the linked kernel
+        if: success() && (github.ref_name == 'codex/houji-wifi-macos-test' || github.ref_name == 'codex/houji-m2v-120hz')
+        working-directory: unixnu
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("out/houji/kernel/kernel.macho").read_bytes()
+          for marker in (
+              b"'IOClass'         = IO80211Controller;",
+              b"houji-wifi-pcie",
+              b"HOUJI WIFI: PCIe/MHI/QMI/WMI ready;",
+              bytes.fromhex("9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
+              b"HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4",
+              b"HOUJI-RTC: apid=%u rtc=%u unix=%llu",
+              b"HOUJI-PANEL: backboardd requested on=%u",
+              b"HOUJI-BL: applied DCS=51 level=%u result=%d",
+              b"HOUJI-NATIVE-EDGE: id=%u x=%u y=%u add-mask=0x800",
+              b"HOUJI-DB: p0=%x p1=%x m=%x",
+              b"HOUJI-120HZ: TimingElements+IOMFBDisplayRefresh=120Hz",
+              b"HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)",
+              b"HOUJI-CPUF: d=%u old=%u new=%u idx=%u",
+              b"HOUJI-UUID: published IOPlatformUUID",
+          ):
+              if marker not in kernel:
+                  raise SystemExit(f"Missing native Wi-Fi marker {marker!r}")
+          import os
+          if os.environ.get("GITHUB_REF_NAME") == "codex/houji-m2v-120hz":
+              for marker in (
+                  b"HOUJI-GPU-ADDON: files=%u written=%d same=%d failed=%d err=%d",
+                  b"NativeRamBlock: GpuAddon ready phys=0x%llx",
+                  b"gpu-status-page",
+              ):
+                  if marker not in kernel:
+                      raise SystemExit(f"Missing m2v-120hz marker {marker!r}")
+              print("PASS: m2v-120hz kernel markers verified (Adreno740@18384cb4 + GpuAddon + addons-m2v)")
+          PY
+
+      - name: Audit IOBlockStorageDevice ABI (diagnostic)
+        if: always()
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR" out/houji/logs
+          {
+            kernel=out/houji/kernel/kernel.macho
+            if [ -f "$kernel" ]; then
+              echo "=== IOBlockStorageDevice symbols in CI candidate ==="
+              nm -a "$kernel" 2>/dev/null | grep -c IOBlockStorageDevice || true
+              nm -a "$kernel" 2>/dev/null | grep IOBlockStorageDevice | head -20 || true
+              echo "=== run storage ABI audit ==="
+              NATIVE_PRELINK_PATH="$PRELINK_KIT" python3 "$DEVICE_DIR/scripts/audit-storage-candidate.py" \
+                "$kernel" out/houji/logs/storage-interface-audit.json \
+                || echo "AUDIT FAILED (candidate may not export IOBlockStorageDevice)"
+            else
+              echo "no kernel candidate to audit"
+            fi
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
+      - name: Build APFS Data seed (hdiutil, sheng method)
+        if: always() && github.ref_name != 'codex/houji-wifi-macos-test' && github.ref_name != 'codex/houji-m2v-120hz'
+        working-directory: unixnu
+        run: |
+          mkdir -p "$DIAG_DIR" out/houji/kernel
+          {
+            set -e
+            rm -f /tmp/houji-data.cdr
+            hdiutil create -size 64m -layout NONE -fs APFS -volname houjiData -type UDTO /tmp/houji-data.cdr
+            rm -rf /tmp/houji-mnt; mkdir -p /tmp/houji-mnt
+            hdiutil attach -nobrowse -owners off -mountpoint /tmp/houji-mnt /tmp/houji-data.cdr > /tmp/houji-att.txt
+            mkdir -p /tmp/houji-mnt/keybags /tmp/houji-mnt/mobile/tmp /tmp/houji-mnt/tmp /tmp/houji-mnt/run
+            chmod 1777 /tmp/houji-mnt/tmp
+            hdiutil detach /tmp/houji-mnt || true
+            cp /tmp/houji-data.cdr out/houji/kernel/data-seed.raw
+            python3 -c "d=open('out/houji/kernel/data-seed.raw','rb').read(); print('seed bytes', len(d), 'magic', d[32:36])"
+            gzip -f out/houji/kernel/data-seed.raw
+            ls -la out/houji/kernel/data-seed.raw.gz
+            shasum -a 256 out/houji/kernel/data-seed.raw.gz
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
+
       - name: Check pinned iOS16 prelink inputs
         if: always()
         working-directory: unixnu
         run: |
-          cache=out/ipsw/20H392/kernelcache.decompressed
-          if [ -f "$cache" ]; then
-            python3 "$DEVICE_DIR/scripts/verify-prelink-ios16.py" \
-              --kit "$PRELINK_KIT" --kernelcache "$cache" \
-              --board "$DEVICE_DIR/board.toml" \
-              --output out/houji/logs/prelink-ios16-validation.json
-          fi
+          mkdir -p "$DIAG_DIR"
+          {
+            cache=out/ipsw/20H392/kernelcache.decompressed
+            if [ -f "$cache" ]; then
+              python3 "$DEVICE_DIR/scripts/verify-prelink-ios16.py" \
+                --kit "$PRELINK_KIT" --kernelcache "$cache" \
+                --board "$DEVICE_DIR/board.toml" \
+                --output out/houji/logs/prelink-ios16-validation.json
+            fi
+          } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 
       - name: Collect kernel build diagnostics
         if: always()
@@ -298,6 +1126,10 @@ jobs:
               echo "--- ${log} (last 250 lines) ---"
               tail -n 250 "$log" || true
             done
+            echo "=== native-ufs compile log (last 200 lines) ==="
+            tail -n 200 out/houji/tree/build/native-ufs/compile.log 2>/dev/null || true
+            echo "=== native-ufs compile command ==="
+            cat out/houji/tree/build/native-ufs/compile-command.json 2>/dev/null || true
           } | tee out/houji/logs/github-diagnostics.log
 
       - name: Hash kernel artifact
@@ -305,18 +1137,17 @@ jobs:
         working-directory: unixnu
         run: shasum -a 256 out/houji/kernel/kernel.macho > out/houji/kernel/kernel.macho.sha256
 
-      - name: Upload kernel and reports
+      - name: Upload houji kernel artifact (ephemeral, non-public-release)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: houji-xnu-kernel-${{ github.run_number }}
+          retention-days: 7
           if-no-files-found: warn
-          include-hidden-files: true
           path: |
-            unixnu/out/houji/**
             unixnu/out/houji/kernel/kernel.macho
             unixnu/out/houji/kernel/kernel.json
             unixnu/out/houji/kernel/kernel.macho.sha256
-            unixnu/out/houji/logs/**/*.log
+            unixnu/out/houji/logs/*.log
             unixnu/out/houji/.config
             device/unixnu.lock

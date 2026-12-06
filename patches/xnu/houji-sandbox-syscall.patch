@@ -1,0 +1,276 @@
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -86,6 +86,7 @@
+ #include <sys/filedesc.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#include <sys/codesign.h>
+ #include <sys/kauth.h>
+ #include <sys/sysproto.h>
+ 
+@@ -603,6 +604,8 @@
+ 	new->base_addr = new;
+ }
+ 
++static const struct mac_policy_ops houji_sandbox_disabled_ops = { 0 };
++
+ int
+ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
+     void *xd)
+@@ -634,6 +637,13 @@
+ 		panic("policy's OPs field is NULL");
+ 	}
+ 
++	if (strcmp(mpc->mpc_name, "Sandbox") == 0 ||
++	    strcmp(mpc->mpc_fullname, "Seatbelt sandbox policy") == 0) {
++		printf("HOUJI-SANDBOX: neutralizing MAC hooks for %s\n",
++		    mpc->mpc_fullname);
++		mpc->mpc_ops = &houji_sandbox_disabled_ops;
++	}
++
+ 	error = 0;
+ 
+ 	if (mac_late) {
+@@ -1560,6 +1570,227 @@
+  *                !0                      Not success
+  *
+  */
++/*
++ * HOUJI-SANDBOX / HOUJI-TCC / HOUJI-AMFI-5A:
++ * 1) libsystem_sandbox calls __mac_syscall("Sandbox", op, arg). Neutralizing Seatbelt
++ *    leaves no handler, so answer directly and preserve ENOENT for path/token queries,
++ *    EXCEPT for tccd's exact untargeted file extension calls on "/" for
++ *    kTCCServiceMediaLibrary and kTCCServicePhotos (native iOS 16 "invalid" sentinel
++ *    which libsystem_sandbox maps to handle 0 without bypassing TCC authorization).
++ *    This fixes Preferences -> iPhone Storage crash (PodcastsUI+0x8dda8), Music crash,
++ *    and Photos library initialization (Code=45002).
++ * 2) dyld calls __mac_syscall("AMFI", 0x5a, {input, output_ptr}) to query
++ *    AMFI_DYLD_OUTPUT_ALLOW_AT_PATH for private Frameworks inside restored system apps
++ *    (e.g., Books.app / BooksWidgetExtension). Strictly restrict to canonical executable
++ *    paths under the 32 verified 20H392 /Applications/<App>.app bundles; signatures,
++ *    platform flags, env vars, and all other operations remain unchanged.
++ */
++extern int proc_pidpathinfo_internal(proc_t p, uint64_t arg, char *buffer,
++    uint32_t buffersize, int32_t *retval);
++
++static uint64_t houji_sandbox_seen;
++static uint64_t houji_tcc_media_issued;
++static uint64_t houji_tcc_photos_issued;
++static uint64_t houji_tcc_skip_logged;
++static uint64_t houji_amfi5a_logged;
++
++static int
++houji_tcc_extension_issue(proc_t p, user_addr_t arg)
++{
++	struct {
++		user_addr_t class_name;
++		uint64_t type;
++		user_addr_t resource;
++		uint64_t flags;
++		user_addr_t output;
++		int64_t target_pid;
++		uint64_t target_version;
++	} request;
++	static const char tccd_path[] =
++	    "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd";
++	static const char media_class[] = "com.apple.tcc.kTCCServiceMediaLibrary";
++	static const char photos_class[] = "com.apple.tcc.kTCCServicePhotos";
++	static const char unconfined[] = "invalid";
++	char path[MAXPATHLEN];
++	char class_name[64];
++	char resource[8];
++	uint64_t *issued;
++	int32_t ignored = 0;
++	size_t copied = 0;
++	int error;
++
++	if (proc_issetugid(p) || !csproc_get_platform_binary(p)) {
++		return ENOENT;
++	}
++	bzero(path, sizeof(path));
++	if (proc_pidpathinfo_internal(p, 0, path, (uint32_t)sizeof(path), &ignored) != 0 ||
++	    memchr(path, '\0', sizeof(path)) == NULL ||
++	    strcmp(path, tccd_path) != 0) {
++		return ENOENT;
++	}
++	if ((error = copyin(arg, &request, sizeof(request))) != 0) {
++		return error;
++	}
++	if (request.type != 0 || !request.resource || request.flags != 0 ||
++	    request.target_pid != 0 || request.target_version != 0 || !request.output) {
++		if (__atomic_fetch_add(&houji_tcc_skip_logged, 1ULL, __ATOMIC_RELAXED) < 6ULL) {
++			printf("HOUJI-TCC-EXT-SKIP: type=%llu flags=0x%llx pid=%lld ver=%llu\n",
++			    (unsigned long long)request.type,
++			    (unsigned long long)request.flags,
++			    (long long)request.target_pid,
++			    (unsigned long long)request.target_version);
++		}
++		return ENOENT;
++	}
++	if ((error = copyinstr(request.class_name, class_name, sizeof(class_name), &copied)) != 0) {
++		return (error == ENAMETOOLONG) ? ENOENT : error;
++	}
++	if (copied == sizeof(media_class) && memcmp(class_name, media_class, sizeof(media_class)) == 0) {
++		issued = &houji_tcc_media_issued;
++	} else if (copied == sizeof(photos_class) && memcmp(class_name, photos_class, sizeof(photos_class)) == 0) {
++		issued = &houji_tcc_photos_issued;
++	} else {
++		return ENOENT;
++	}
++	if ((error = copyinstr(request.resource, resource, sizeof(resource), &copied)) != 0) {
++		return (error == ENAMETOOLONG) ? ENOENT : error;
++	}
++	if (copied != 2 || resource[0] != '/' || resource[1] != '\0') {
++		return ENOENT;
++	}
++	error = copyout(unconfined, request.output, sizeof(unconfined));
++	if (error == 0) {
++		uint64_t n = __atomic_add_fetch(issued, 1ULL, __ATOMIC_RELAXED);
++		if (n <= 6ULL) {
++			printf("HOUJI-TCC-EXT: granted %s (count=%llu)\n",
++			    class_name, (unsigned long long)n);
++		}
++	}
++	return error;
++}
++
++static int
++houji_system_app_path(const char *path)
++{
++	static const char *const bundles[] = {
++		"/Applications/AppleTV.app/",
++		"/Applications/Books.app/",
++		"/Applications/Bridge.app/",
++		"/Applications/Calculator.app/",
++		"/Applications/Compass.app/",
++		"/Applications/Contacts.app/",
++		"/Applications/FaceTime.app/",
++		"/Applications/Files.app/",
++		"/Applications/FindMy.app/",
++		"/Applications/Fitness.app/",
++		"/Applications/Freeform.app/",
++		"/Applications/Health.app/",
++		"/Applications/Home.app/",
++		"/Applications/Magnifier.app/",
++		"/Applications/Maps.app/",
++		"/Applications/Measure.app/",
++		"/Applications/MobileCal.app/",
++		"/Applications/MobileMail.app/",
++		"/Applications/MobileNotes.app/",
++		"/Applications/MobileStore.app/",
++		"/Applications/MobileTimer.app/",
++		"/Applications/Music.app/",
++		"/Applications/News.app/",
++		"/Applications/Passbook.app/",
++		"/Applications/Podcasts.app/",
++		"/Applications/Reminders.app/",
++		"/Applications/SequoiaTranslator.app/",
++		"/Applications/Shortcuts.app/",
++		"/Applications/Stocks.app/",
++		"/Applications/Tips.app/",
++		"/Applications/VoiceMemos.app/",
++		"/Applications/Weather.app/",
++	};
++	if (!path || path[0] != '/') {
++		return 0;
++	}
++	const char *component = path + 1;
++	for (;;) {
++		const char *end = component;
++		while (*end && *end != '/') {
++			++end;
++		}
++		size_t n = (size_t)(end - component);
++		if (n == 0 || (n == 1 && component[0] == '.') ||
++		    (n == 2 && component[0] == '.' && component[1] == '.')) {
++			return 0;
++		}
++		if (!*end) {
++			break;
++		}
++		component = end + 1;
++	}
++	size_t plen = strlen(path);
++	for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); ++i) {
++		size_t n = strlen(bundles[i]);
++		if (plen > n && strncmp(path, bundles[i], n) == 0 && path[plen - 1] != '/') {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++houji_amfi_dyld_policy_syscall(proc_t p, user_addr_t arg)
++{
++	struct {
++		uint64_t input;
++		user_addr_t output;
++	} request;
++	uint64_t permissions = 1; /* AMFI_DYLD_OUTPUT_ALLOW_AT_PATH */
++	char path[MAXPATHLEN];
++	int32_t ignored = 0;
++	int error;
++
++	if ((error = copyin(arg, &request, sizeof(request))) != 0) {
++		return error;
++	}
++	if (request.input != 0 || !request.output ||
++	    proc_issetugid(p) || !csproc_get_platform_binary(p)) {
++		return ENOPOLICY;
++	}
++	bzero(path, sizeof(path));
++	if (proc_pidpathinfo_internal(p, 0, path, (uint32_t)sizeof(path), &ignored) != 0 ||
++	    memchr(path, '\0', sizeof(path)) == NULL ||
++	    !houji_system_app_path(path)) {
++		return ENOPOLICY;
++	}
++	error = copyout(&permissions, request.output, sizeof(permissions));
++	if (error == 0 && __atomic_fetch_add(&houji_amfi5a_logged, 1ULL, __ATOMIC_RELAXED) < 16ULL) {
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("HOUJI-AMFI-5A: %s permissions=1\n", name);
++	}
++	return error;
++}
++
++static int
++houji_sandbox_syscall(proc_t p, int call, user_addr_t arg)
++{
++	if (call >= 0 && call < 64 && !(houji_sandbox_seen & (1ULL << call))) {
++		char name[32];
++
++		houji_sandbox_seen |= 1ULL << call;
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("HOUJI-SANDBOX: %s op %d\n", name, call);
++	}
++	switch (call) {
++	case 5:    /* extension issue */
++		return houji_tcc_extension_issue(p, arg);
++	case 4:    /* container path */
++	case 6:    /* extension consume */
++	case 0x43: /* container expected */
++		return ENOENT;
++	default:
++		return 0;
++	}
++}
++
+ int
+ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ {
+@@ -1581,6 +1812,13 @@
+ 		return error;
+ 	}
+ 
++	if (strcmp(target, "Sandbox") == 0) {
++		return houji_sandbox_syscall(p, uap->call, uap->arg);
++	}
++	if (strcmp(target, "AMFI") == 0 && uap->call == 0x5a) {
++		return houji_amfi_dyld_policy_syscall(p, uap->arg);
++	}
++
+ 	error = ENOPOLICY;
+ 
+ 	for (i = 0; i < mac_policy_list.staticmax; i++) {

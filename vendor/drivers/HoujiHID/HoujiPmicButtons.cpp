@@ -1,0 +1,219 @@
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+
+extern "C" {
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
+void thread_deallocate(thread_t thread);
+IOReturn houji_native_touch_consumer_report(uint8_t mask);
+void houji_pmic_buttons_start(void);
+}
+
+namespace {
+constexpr uint64_t kCore = 0x0c400000ULL;
+constexpr uint64_t kCoreSize = 0x4000ULL;
+constexpr uint64_t kConfigBase = 0x0c42c000ULL;
+constexpr uint64_t kConfigOffset = 0x1000ULL; /* 0x0c42d000 - 0x0c42c000 */
+constexpr uint64_t kConfigSize = 0x4000ULL;
+constexpr uint64_t kObserver = 0x0c440000ULL;
+constexpr uint64_t kObserverSize = 0x8000ULL;
+
+constexpr unsigned kPonPpid = 0x013u;
+constexpr unsigned kGpioPpid = 0x18du;
+constexpr unsigned kRtcPpid = 0x061u;
+
+constexpr unsigned kPower = 1u;
+constexpr unsigned kVolumeUp = 2u;
+constexpr unsigned kVolumeDown = 4u;
+constexpr unsigned kPeriodMs = 40u;
+
+/* Calibrated against TWRP probe at 2026-11-27 11:56:45 +08:00 (03:56:45 UTC). */
+constexpr uint64_t kRtcEpochOffset = 1795420969ULL;
+
+IOMemoryMap *mapMmio(uint64_t phys, uint64_t size, bool readOnly)
+{
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, size);
+    if (!mem) return nullptr;
+    IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache;
+    if (readOnly) opts |= kIOMapReadOnly;
+    IOMemoryMap *map = mem->map(opts);
+    mem->release();
+    return map;
+}
+
+unsigned findApid(volatile uint32_t *core, volatile uint32_t *config,
+                  unsigned apids, unsigned ppid)
+{
+    unsigned result = apids;
+    for (unsigned i = 0; i < apids; ++i) {
+        const unsigned map = core[0x2000 / 4 + i];
+        if ((map & 0x010fff00u) == (0x01000000u | (ppid << 8)) &&
+            (config[i] & 7u) == 0u) {
+            if (result != apids) return apids;
+            result = i;
+        }
+    }
+    return result;
+}
+
+unsigned findApidAnyOwner(volatile uint32_t *core, unsigned apids, unsigned ppid)
+{
+    for (unsigned i = 0; i < apids; ++i) {
+        const unsigned map = core[0x2000 / 4 + i];
+        if ((map & 0x010fff00u) == (0x01000000u | (ppid << 8))) {
+            return i;
+        }
+    }
+    return apids;
+}
+
+int readStatusByte(volatile uint32_t *observer, unsigned apid)
+{
+    volatile uint32_t *channel = observer + 8 * apid;
+    /* EE0 observer EXT_READL, 1 byte of INT_RT_STS (0x10). No PMIC register writes. */
+    channel[0] = (1u << 27) | (0x10u << 4);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 100; ++i) {
+        const unsigned status = channel[2];
+        if (status & 1u) {
+            return (status & 0xeu) ? -1 : (int)(channel[6] & 0xffu);
+        }
+        IODelay(2);
+    }
+    return -2;
+}
+
+void syncHardwareRtc(volatile uint32_t *core, volatile uint32_t *observer, unsigned apids)
+{
+    const unsigned rtcApid = findApidAnyOwner(core, apids, kRtcPpid);
+    if (rtcApid >= apids) {
+        IOLog("HOUJI-RTC: probe fail apid=%u status=0xdead\n", rtcApid);
+        return;
+    }
+    volatile uint32_t *channel = observer + 8 * rtcApid;
+    /* EXT_READL 4 bytes (count-1=3) from RTC_RW reg 0x48..0x4B. */
+    channel[0] = (1u << 27) | (0x48u << 4) | 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    unsigned status = 0xffffu;
+    for (unsigned i = 0; i < 100; ++i) {
+        status = channel[2];
+        if (status & 1u) break;
+        IODelay(2);
+    }
+    if (!(status & 1u) || (status & 0xeu)) {
+        IOLog("HOUJI-RTC: probe fail apid=%u status=0x%x\n", rtcApid, status);
+        return;
+    }
+    const uint32_t rtc = channel[6];
+    const uint64_t unixSecs = (uint64_t)rtc + kRtcEpochOffset;
+    clock_set_calendar_microtime((clock_sec_t)unixSecs, 0);
+    IOLog("HOUJI-RTC: apid=%u rtc=%u unix=%llu\n", rtcApid, rtc, (unsigned long long)unixSecs);
+}
+
+void sampleKeys(void *, wait_result_t)
+{
+    IOSleep(2000);
+    IOMemoryMap *coreMap = mapMmio(kCore, kCoreSize, true);
+    IOMemoryMap *cfgMap = mapMmio(kConfigBase, kConfigSize, true);
+    IOMemoryMap *obsMap = nullptr;
+    if (!coreMap || !cfgMap) {
+        IOLog("HOUJI-PMICBTN: core/config mapping failed\n");
+        goto cleanup;
+    }
+    {
+        volatile uint32_t *hw = reinterpret_cast<volatile uint32_t *>(coreMap->getVirtualAddress());
+        const unsigned version = hw[0];
+        const unsigned apids = hw[1] & 0x7ffu;
+        if (version < 0x70000000u || version >= 0x80000000u || apids == 0 || apids > 1024) {
+            IOLog("HOUJI-PMICBTN: unexpected arbiter version=%x apids=%u\n", version, apids);
+            goto cleanup;
+        }
+        volatile uint32_t *mapping = reinterpret_cast<volatile uint32_t *>(
+            cfgMap->getVirtualAddress() + kConfigOffset);
+        const unsigned pon = findApid(hw, mapping, apids, kPonPpid);
+        const unsigned gpio = findApid(hw, mapping, apids, kGpioPpid);
+        IOLog("HOUJI-PMICBTN: count=%u pon-apid=%u gpio-apid=%u\n", apids, pon, gpio);
+
+        obsMap = mapMmio(kObserver, kObserverSize, false);
+        if (!obsMap) {
+            IOLog("HOUJI-PMICBTN: observer mapping failed\n");
+            goto cleanup;
+        }
+        volatile uint32_t *obs = reinterpret_cast<volatile uint32_t *>(obsMap->getVirtualAddress());
+
+        /* Calibrate wall clock immediately from PMK8550 hardware RTC. */
+        syncHardwareRtc(hw, obs, apids);
+
+        if (pon == apids || gpio == apids) {
+            goto cleanup;
+        }
+
+        /* Allow IOHIDEventDriver to finish attaching before emitting key reports. */
+        IOSleep(14000);
+
+        unsigned previous = 0, repeats = 0, reported = 0;
+        bool armed = false;
+        for (;;) {
+            const int ponStatus = readStatusByte(obs, pon);
+            const int gpioStatus = ponStatus < 0 ? -3 : readStatusByte(obs, gpio);
+            if (ponStatus < 0 || gpioStatus < 0) {
+                IOLog("HOUJI-PMICBTN: observer error pon=%d gpio=%d\n", ponStatus, gpioStatus);
+                break;
+            }
+            const unsigned state = ((ponStatus & 0x80) ? kPower : 0u) |
+                                   ((gpioStatus & 1) ? 0u : kVolumeUp) |
+                                   ((ponStatus & 0x40) ? kVolumeDown : 0u);
+            if (previous != state) {
+                previous = state;
+                repeats = 0;
+            } else if (repeats < 1) {
+                ++repeats;
+            }
+            if (repeats == 1) {
+                if (!armed && state == 0) {
+                    armed = true;
+                    IOLog("HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4\n");
+                }
+                if (armed && reported != state) {
+                    const IOReturn status = houji_native_touch_consumer_report((uint8_t)state);
+                    IOLog("HOUJI-PMICBTN: old=%x new=%x HID-return=%x\n",
+                          reported, state, (unsigned)status);
+                    if (status != kIOReturnSuccess) {
+                        break;
+                    }
+                    reported = state;
+                }
+            }
+            IOSleep(kPeriodMs);
+        }
+        if (reported && houji_native_touch_consumer_report(0) != kIOReturnSuccess) {
+            IOLog("HOUJI-PMICBTN: final key release failed\n");
+        }
+    }
+
+cleanup:
+    if (obsMap) obsMap->release();
+    if (cfgMap) cfgMap->release();
+    if (coreMap) coreMap->release();
+    IOLog("HOUJI-PMICBTN: sampling ended\n");
+    thread_terminate(current_thread());
+}
+} // namespace
+
+extern "C" void houji_pmic_buttons_start(void)
+{
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("houji-pmic-buttons", &enabled, sizeof(enabled)) || enabled != 1) {
+        return;
+    }
+    thread_t thread = nullptr;
+    const kern_return_t rc = kernel_thread_start_priority(sampleKeys, nullptr, 31, &thread);
+    IOLog("HOUJI-PMICBTN: thread=%d\n", (int)rc);
+    if (rc == KERN_SUCCESS && thread) {
+        thread_deallocate(thread);
+    }
+}

@@ -1,0 +1,45 @@
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index 158d9fe..a1a7f5b 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -4122,6 +4122,32 @@ behavior_is_identity_protected(int new_behavior)
+ 	return (new_behavior & ~MACH_EXCEPTION_MASK) == EXCEPTION_IDENTITY_PROTECTED;
+ }
+ 
++/*
++ * iOS 16.7.16 JavaScriptCore (WTF::startMachExceptionHandlerThread) registers
++ * an in-process EXCEPTION_STATE handler on its own threads before iOS 17 added
++ * MPO_PROVISIONAL_ID_PROT_OPTOUT. EXCEPTION_STATE never delivers task or thread
++ * port send rights; permitting it strictly when targeting current_task() with a
++ * receive right owned by current_space() preserves EXCEPTION_IDENTITY_PROTECTED
++ * enforcement for EXCEPTION_DEFAULT, EXCEPTION_STATE_IDENTITY, cross-task, and
++ * host exception registrations.
++ */
++static boolean_t
++behavior_is_self_state_only(const ipc_port_t new_port, int new_behavior,
++    const task_t excepting_task)
++{
++	if ((new_behavior & ~MACH_EXCEPTION_MASK) != EXCEPTION_STATE ||
++	    excepting_task == TASK_NULL ||
++	    excepting_task != current_task() ||
++	    !IP_VALID(new_port)) {
++		return FALSE;
++	}
++
++	ip_mq_lock(new_port);
++	boolean_t same_space = ip_in_space(new_port, current_space());
++	ip_mq_unlock(new_port);
++	return same_space;
++}
++
+ static boolean_t
+ identity_protection_opted_out(const ipc_port_t new_port)
+ {
+@@ -4198,6 +4224,7 @@ set_exception_behavior_allowed(__unused const ipc_port_t new_port, __unused int
+ {
+ 	if (exception_exposes_protected_ports(new_port, excepting_task)
+ 	    && !behavior_is_identity_protected(new_behavior)
++	    && !behavior_is_self_state_only(new_port, new_behavior, excepting_task)
+ 	    && !identity_protection_opted_out(new_port) /* Ignore opted out */
+ #if XNU_TARGET_OS_OSX
+ 	    && !task_opted_out_mach_hardening(excepting_task)

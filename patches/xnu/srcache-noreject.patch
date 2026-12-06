@@ -1,0 +1,63 @@
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 5184390..da9b81f 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2830,7 +2830,14 @@ vm_fault_cs_handle_violation(
+ 			    m->vmp_wpmapped ? "yes" : "no",
+ 			    (int)prot);
+ 		}
+-		reject_page = cs_invalid_page((addr64_t) vaddr, &cs_killed);
++		/* HOUJI-SRCACHE: our pre-mapped shared cache pages carry no validated
++		   code-signing state; do not let the CS monitor reject them. */
++		if ((object != NULL) && object->object_is_shared_cache) {
++			cs_killed = FALSE;
++			reject_page = FALSE;
++		} else {
++			reject_page = cs_invalid_page((addr64_t) vaddr, &cs_killed);
++		}
+ 	}
+ 
+ 	if (reject_page) {
+@@ -3482,6 +3489,42 @@ vm_fault_attempt_pmap_enter(
+ 		    "0x%llx\n", (uint64_t)fault_phys_offset);
+ 	}
+ 
++#if defined(__arm64__)
++	/*
++	 * HOUJI-KB400: iOS 16.7.16 UIKitCore _UIKeyboardGetKeyplaneTransformationContext
++	 * checks only 6 hardcoded phone sizes (320x693..430x932), returning nil for houji's
++	 * 400x890 pt display so keyboardSizeForInputMode falls back to 375 pt (right-shifted
++	 * +12.5 pt and legacy stretchFactor). Patch 0x1897514b0 (orr w23,w21,w9 -> mov w23,#1)
++	 * in the dyld_shared_cache_arm64.03 read-only page before first pmap_enter so 400x890
++	 * uses native iPhone-PortraitChoco resize transformation (400 pt width, stretchFactor=1).
++	 */
++	{
++		vm_object_t kb_obj = VM_PAGE_OBJECT(m);
++		const uint64_t kb_target_off = 0x29c54b0ULL;
++		const uint64_t kb_page_off = kb_target_off & ~(uint64_t)PAGE_MASK;
++		const uint32_t kb_in_page = (uint32_t)(kb_target_off & (uint64_t)PAGE_MASK);
++		if (__improbable(kb_obj != VM_OBJECT_NULL &&
++		    kb_obj->object_is_shared_cache &&
++		    ((uint64_t)m->vmp_offset + (uint64_t)kb_obj->paging_offset) == kb_page_off &&
++		    !m->vmp_fictitious &&
++		    VM_PAGE_GET_PHYS_PAGE(m) != vm_page_guard_addr)) {
++			ppnum_t kb_pp = VM_PAGE_GET_PHYS_PAGE(m);
++			uint32_t *ins = (uint32_t *)((vm_offset_t)phystokv((pmap_paddr_t)kb_pp << PAGE_SHIFT) + (kb_in_page - 4U));
++			if (ins[0] == 0x2a0802c9U && ins[2] == 0xf9400fe9U && ins[3] == 0xf100053fU) {
++				static ppnum_t houji_kb400_synced_pp = 0;
++				bool patched = os_atomic_cmpxchg(&ins[1], 0x2a0902b7U, 0x52800037U, acq_rel);
++				if (patched || os_atomic_load(&houji_kb400_synced_pp, acquire) != kb_pp) {
++					pmap_sync_page_data_phys(kb_pp);
++					os_atomic_store(&houji_kb400_synced_pp, kb_pp, release);
++					if (patched) {
++						printf("HOUJI-KB400: patched UIKitCore 0x1897514b0 (0x2a0902b7 -> 0x52800037) va=0x%llx pp=0x%x\n",
++						    (unsigned long long)vaddr, (unsigned)kb_pp);
++					}
++				}
++			}
++		}
++	}
++#endif
+ 	kr = pmap_enter_options_check(pmap, vaddr,
+ 	    fault_phys_offset,
+ 	    m, *prot, fault_type, 0,

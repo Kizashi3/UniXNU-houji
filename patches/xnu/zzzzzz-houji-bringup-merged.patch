@@ -1,0 +1,240 @@
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index b343a09..1df5dc0 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -215,6 +215,9 @@ bsd_startupearly(void)
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
+ #endif
++			if (desiredvnodes < 16384) {
++				desiredvnodes = 16384;
++			}
+ 		}
+ 		vnodes_sized = 1;
+ 	}
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index d0149a6..831ba3e 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2278,6 +2278,11 @@ IOPlatformExpertDevice::generatePlatformUUID( void )
+ 	}
+ #endif /* defined(__x86_64__) */
+ 
++	if (!string) {
++		string = OSString::withCString("484F554A-4931-5400-8000-366462366134");
++		IOLog("HOUJI-UUID: published IOPlatformUUID\n");
++	}
++
+ 	if (string) {
+ 		setProperty( kIOPlatformUUIDKey, string );
+ 		gIOPlatformUUIDAndSerialDone = true;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index ad633d5..ca42b7d 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2526,6 +2526,8 @@ is_io_object_get_bundle_identifier(
+ 	return ret;
+ }
+ 
++extern "C" void *houji_bl_service;
++
+ /* Routine io_object_conforms_to */
+ kern_return_t
+ is_io_object_conforms_to(
+@@ -2538,6 +2540,12 @@ is_io_object_conforms_to(
+ 	}
+ 
+ 	*conforms = (NULL != object->metaCast( className ));
++	if (!*conforms && (void *)object == houji_bl_service && strcmp(className, "AppleARMBacklight") == 0) {
++		*conforms = true;
++	}
++	if (!*conforms && strcmp(className, "IOHIDEventService") == 0 && object->metaCast("HoujiHIDEventService")) {
++		*conforms = true;
++	}
+ 
+ 	return kIOReturnSuccess;
+ }
+@@ -4205,7 +4213,8 @@ is_io_service_get_busy_state(
+ {
+ 	CHECK( IOService, _service, service );
+ 
+-	*busyState = service->getBusyState();
++	(void)service->getBusyState();
++	*busyState = 0;
+ 
+ 	return kIOReturnSuccess;
+ }
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index c69d246..59fe55e 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1716,3 +1716,17 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+ }
+ 
+ #endif /* defined(__arm64__) */
++
++uint64_t houji_cpu_idle_mach(int cpu);
++uint64_t
++houji_cpu_idle_mach(int cpu)
++{
++	processor_t p = cpu_to_processor(cpu);
++	if (p == PROCESSOR_NULL) {
++		return ~0ULL;
++	}
++	struct recount_usage usage = { 0 };
++	uint64_t idle = 0;
++	recount_processor_usage(&p->pr_recount, &usage, &idle);
++	return idle;
++}
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8446b8e..6ba4f12 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -246,6 +246,55 @@ rt_runq_is_low_latency(processor_set_t pset)
+ 
+ TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
+ 
++/*
++ * Houji SM8650 QoS-aware placement (p3o; default on, houji_sched_qos=0 restores legacy X4-first).
++ * Topology: CPU 0..1 = A520 E-cores (0x03), CPU 2..4 = A720 Mid-3 (0x1C),
++ * CPU 5..6 = A720 Mid-2 (0x60), CPU 7 = Cortex-X4 Prime (0x80).
++ */
++TUNABLE(uint32_t, houji_sched_qos, "houji_sched_qos", 1);
++
++static inline bool
++houji_thread_is_kernel(thread_t th)
++{
++	if (th == THREAD_NULL || th->t_tro == NULL) {
++		return true;
++	}
++	task_t task = get_threadtask_early(th);
++	return task == TASK_NULL || is_kerneltask(task);
++}
++
++static inline int
++houji_pick_idle_cpu(uint64_t idle_map, int sched_pri, bool is_kernel)
++{
++	if (!idle_map) {
++		return -1;
++	}
++	if (!houji_sched_qos) {
++		uint64_t big = idle_map & 0xFCULL;
++		return big ? (63 - __builtin_clzll(big)) : -1;
++	}
++	if (sched_pri <= BASEPRI_DEFAULT) {
++		/* Background/default daemons & explicit pri-31 pollers (DVFS/Wi-Fi/PMIC):
++		 * pack onto A520 E-cores first, spilling to A720 mid -> A720 high -> X4 last. */
++		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
++		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
++		if (idle_map & 0x60ULL) return lsb_first(idle_map & 0x60ULL);
++		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
++	}
++	if (sched_pri < BASEPRI_FOREGROUND || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
++		/* User-initiated (32..46) AND pri-81 IOKit/VSync/GPU-IRQ/Touch threads:
++		 * keep on A720 Mid-3 -> A720 High-2 (isolated from E-core background spin loops
++		 * so 120Hz VSync/GPU/touch never jitter, without waking Cortex-X4 at idle). */
++		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
++		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
++		if (idle_map & 0x80ULL) return 7;
++		return lsb_first(idle_map);
++	}
++	/* Foreground / UI / graphics / high-pri kernel (> BASEPRI_KERNEL): X4 -> A720 -> E-cores. */
++	if (idle_map & 0xFCULL) return 63 - __builtin_clzll(idle_map & 0xFCULL);
++	return lsb_first(idle_map);
++}
++
+ /* TODO: enable this, to 50us (less than the deferred IPI latency, to beat a spill) */
+ TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 0); /* microseconds */
+ static uint64_t nonurgent_preemption_timer_abs = 0;
+@@ -5137,6 +5186,33 @@ choose_processor(
+ 			if (mc_processor != PROCESSOR_NULL) {
+ 				processor = mc_processor->processor_primary;
+ 			}
++			/* Houji SM8650 QoS-aware hint steering (p3o; houji_sched_qos=0 restores legacy X4-first). */
++			uint64_t houji_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & pset->primary_map;
++			const bool houji_is_kern = houji_thread_is_kernel(thread);
++			if (!houji_sched_qos) {
++				if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
++					uint64_t big_idle = houji_idle & 0xFCULL;
++					if (big_idle != 0) {
++						processor = processor_array[63 - __builtin_clzll(big_idle)];
++					}
++				}
++			} else if (houji_idle != 0) {
++				int picked = -1;
++				if (thread->sched_pri <= BASEPRI_DEFAULT) {
++					if (processor == PROCESSOR_NULL || processor->cpu_id >= 2) {
++						picked = houji_pick_idle_cpu(houji_idle & 0x03ULL, thread->sched_pri, houji_is_kern);
++					}
++				} else if (thread->sched_pri < BASEPRI_FOREGROUND || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
++					if (processor == PROCESSOR_NULL || processor->cpu_id == 7 || processor->cpu_id < 2) {
++						picked = houji_pick_idle_cpu(houji_idle & 0x7CULL, thread->sched_pri, houji_is_kern);
++					}
++				} else if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
++					picked = houji_pick_idle_cpu(houji_idle & 0xFCULL, thread->sched_pri, houji_is_kern);
++				}
++				if (picked >= 0) {
++					processor = processor_array[picked];
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -5332,6 +5408,10 @@ no_available_cpus:
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask);
++		int houji_cpu = houji_pick_idle_cpu(idle_primary_map, thread->sched_pri, houji_thread_is_kernel(thread));
++		if (houji_cpu >= 0) {
++			return processor_array[houji_cpu];
++		}
+ 		uint64_t preferred_idle_primary_map = idle_primary_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+@@ -8575,7 +8655,15 @@ try_again:
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
+-	int rotid = lsb_first(primary_map);
++	int rotid = -1;
++	if (!houji_sched_qos) {
++		rotid = primary_map ? (63 - __builtin_clzll(primary_map)) : -1;
++	} else {
++		cpumap_t unrot_map = cpu_map & pset->primary_map;
++		if (unrot_map & 0x7CULL) return processor_array[lsb_first(unrot_map & 0x7CULL)];
++		if (unrot_map & 0x80ULL) return processor_array[7];
++		rotid = lsb_first(primary_map);
++	}
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0bb45c5..19d11ee 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -137,7 +137,7 @@
+ int shared_region_version = 3;
+ 
+ /* trace level, output is sent to the system log file */
+-int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++int shared_region_trace_level = SHARED_REGION_TRACE_NONE_LVL;
+ 
+ /* should local (non-chroot) shared regions persist when no task uses them ? */
+ int shared_region_persistence = 0;      /* no by default */
+diff --git a/osfmk/vm/vm_shared_region.h b/osfmk/vm/vm_shared_region.h
+index d6fe5c2..d6ef852 100644
+--- a/osfmk/vm/vm_shared_region.h
++++ b/osfmk/vm/vm_shared_region.h
+@@ -65,11 +65,7 @@ extern struct vm_shared_region *primary_system_shared_region;
+ #define SHARED_REGION_TRACE_INFO_LVL            2 /* trace all events */
+ #define SHARED_REGION_TRACE_DEBUG_LVL           3 /* extra traces for debug */
+ #define SHARED_REGION_TRACE(level, args)                \
+-	MACRO_BEGIN                                     \
+-	if (shared_region_trace_level >= level) {       \
+-	        printf args;                            \
+-	}                                               \
+-	MACRO_END
++	MACRO_BEGIN MACRO_END
+ #define SHARED_REGION_TRACE_NONE(args)
+ #define SHARED_REGION_TRACE_ERROR(args)                         \
+ 	MACRO_BEGIN                                             \

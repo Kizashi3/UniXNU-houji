@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Dynamic CPU (EPSS) + GPU (GMU HFI) DVFS and read-only TSENS v2 thermal cap for Xiaomi 14 (houji / SM8650).
+// Boot-args:
+//   houji_dvfs=<bitmask>  default 3 (bit 0 = CPU EPSS DVFS, bit 1 = GPU GMU HFI DVFS; 0 = static fix19 rollback)
+//   gpu_max_mhz=<MHz>     default 0 (full verified ShengGmuVotesSource table up to 834 MHz)
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <stddef.h>
+
+extern "C" {
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
+void thread_deallocate(thread_t thread);
+uint64_t mach_absolute_time(void);
+void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+uint64_t houji_cpu_idle_mach(int cpu);
+uint64_t houji_gpu_submit_activity(void);
+uint32_t houji_gpu_outstanding(void);
+void houji_thermal_probe_start(void);
+unsigned houji_thermal_pressure_level(void);
+}
+
+#include "GpuBridge.h"
+#include "HoujiThermalPolicy.h"
+#include "HoujiDvfsPolicy.h"
+#include "HoujiGpuPolicy.h"
+
+namespace {
+constexpr uint32_t kU32Max = ~0u;
+constexpr uint64_t kU64Max = ~0ULL;
+
+uint32_t gDvfsParsed = 0;
+uint32_t gDvfsFlags = 3u;  // Default ON: bit 0 = CPU DVFS, bit 1 = GPU DVFS
+uint32_t gCpuDvfsActive = 0;
+
+uint64_t gTouchTime = 0;
+uint64_t gTouchBurstTime = 0;
+
+uint64_t
+nowNs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+uint64_t
+nowUs()
+{
+	return nowNs() / 1000ULL;
+}
+
+// ---- Read-only TSENS v2 thermal monitor (SM8650 0xc228000, 3 banks) ----
+namespace Thermal {
+IOMemoryMap *gMaps[3];
+uintptr_t gBases[3];
+struct Group {
+	unsigned bank, mask, levels, cap;
+	int temperature;
+	bool valid;
+	HoujiThermalPolicy policy;
+	unsigned samples, invalid, hot, retries, peak;
+};
+// EPSS domains: 0=A520(0,1), 1=A720(5,6), 2=X4(7), 3=A720(2,3,4), 4=GPU(A750, 11 OPPs).
+Group gGroups[5] = {
+	{1, 0x0030u, 32, 1, 0, false, {}, 0, 0, 0, 0, 0},
+	{0, 0x7800u, 32, 1, 0, false, {}, 0, 0, 0, 0, 0},
+	{1, 0x000eu, 32, 1, 0, false, {}, 0, 0, 0, 0, 0},
+	{0, 0x07e0u, 32, 1, 0, false, {}, 0, 0, 0, 0, 0},
+	{2, 0x01feu, HOUJI_GPU_OPP_COUNT, 1, 0, false, {}, 0, 0, 0, 0, 0},
+};
+uint32_t gStarted = 0;
+
+bool
+readGroupTemp(Group &g, int *out)
+{
+	if (!gBases[g.bank]) {
+		return false;
+	}
+	int hottest = -400;
+	const uint64_t deadline = nowUs() + 20000ULL;
+	for (unsigned s = 0; s < 16u; ++s) {
+		if (!(g.mask & (1u << s))) {
+			continue;
+		}
+		int t = 0;
+		unsigned waits = 0;
+		HoujiTsensSample sample = {};
+		auto rd = [&]() {
+			const uint32_t raw = *reinterpret_cast<const volatile uint32_t *>(gBases[g.bank] + 0xa0u + 4u * s);
+			__asm__ volatile("dmb oshld" ::: "memory");
+			return raw;
+		};
+		auto pause = [&]() {
+			if (++waits <= 32u) {
+				IODelay(1);
+			} else {
+				IOSleep(1);
+			}
+		};
+		if (!houjiTsensRead(rd, nowUs, pause, deadline, &t, &sample)) {
+			return false;
+		}
+		if (sample.reads > 1u) {
+			++g.retries;
+		}
+		if (t > hottest) {
+			hottest = t;
+		}
+	}
+	*out = hottest;
+	return true;
+}
+
+void
+worker(void *, wait_result_t)
+{
+	for (unsigned bank = 0; bank < 3u; ++bank) {
+		IODeviceMemory *m = IODeviceMemory::withRange(0xc228000ULL + (uint64_t)bank * 0x1000ULL, 0x1000ULL);
+		gMaps[bank] = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (m) {
+			m->release();
+		}
+		gBases[bank] = gMaps[bank] ? gMaps[bank]->getVirtualAddress() : 0;
+	}
+	for (unsigned sample = 0;; ++sample) {
+		const bool logPeriodic = (sample > 0 && (sample % 100u) == 0);
+		for (unsigned i = 0; i < 5u; ++i) {
+			Group &g = gGroups[i];
+			const unsigned levels = __atomic_load_n(&g.levels, __ATOMIC_ACQUIRE);
+			if (!levels) {
+				continue;
+			}
+			int t = 0;
+			const bool ok = readGroupTemp(g, &t);
+			++g.samples;
+			if (!ok) {
+				++g.invalid;
+			}
+			const int trip = (i < 4u) ? 700 : 660;
+			if (ok && t >= trip) {
+				++g.hot;
+			}
+			if (ok && t > 0 && (unsigned)t > g.peak) {
+				g.peak = (unsigned)t;
+			}
+			const unsigned prevCap = __atomic_load_n(&g.cap, __ATOMIC_RELAXED);
+			const bool prevValid = __atomic_load_n(&g.valid, __ATOMIC_RELAXED);
+			const unsigned cap = houjiThermalChoose(&g.policy, levels, ok, t, trip);
+			__atomic_store_n(&g.valid, ok, __ATOMIC_RELEASE);
+			__atomic_store_n(&g.temperature, t, __ATOMIC_RELAXED);
+			__atomic_store_n(&g.cap, cap, __ATOMIC_RELEASE);
+			if (!sample || ok != prevValid || cap != prevCap) {
+				IOLog("HOUJI THERMAL: g=%u valid=%u deciC=%d cap=%u/%u trip=%d peak=%u inv=%u\n",
+				    i, ok ? 1u : 0u, t, cap, levels, trip, g.peak, g.invalid);
+			}
+		}
+		if (logPeriodic) {
+			IOLog("HOUJI THERMAL: d0=%d(%u/%u) d1=%d(%u/%u) d2=%d(%u/%u) d3=%d(%u/%u) gpu=%d(%u/%u)\n",
+			    gGroups[0].temperature, gGroups[0].cap, gGroups[0].levels,
+			    gGroups[1].temperature, gGroups[1].cap, gGroups[1].levels,
+			    gGroups[2].temperature, gGroups[2].cap, gGroups[2].levels,
+			    gGroups[3].temperature, gGroups[3].cap, gGroups[3].levels,
+			    gGroups[4].temperature, gGroups[4].cap, gGroups[4].levels);
+		}
+		IOSleep(100);
+	}
+}
+
+void
+start()
+{
+	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	houji_thermal_probe_start();
+	thread_t t = nullptr;
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+	} else {
+		IOLog("HOUJI THERMAL: worker unavailable; caps stay at lowest OPP\n");
+	}
+}
+
+void
+setCpuLevels(unsigned domain, unsigned levels)
+{
+	if (domain < 4u && levels) {
+		__atomic_store_n(&gGroups[domain].levels, levels, __ATOMIC_RELEASE);
+	}
+}
+
+unsigned
+cpuCap(unsigned domain)
+{
+	return domain < 4u ? __atomic_load_n(&gGroups[domain].cap, __ATOMIC_ACQUIRE) : 1u;
+}
+
+unsigned
+gpuCap()
+{
+	return __atomic_load_n(&gGroups[4].cap, __ATOMIC_ACQUIRE);
+}
+} // namespace Thermal
+
+// ---- 4-Domain CPU EPSS Dynamic Governor ----
+namespace CpuDvfs {
+constexpr unsigned kDomains = 4u, kRows = 40u;
+constexpr unsigned kCpuDomain[8] = {0, 0, 3, 3, 3, 1, 1, 2};
+constexpr unsigned kCounts[4] = {2, 2, 1, 3};
+constexpr uint32_t kEffCaps[4] = {1804800u, 2265600u, 2592000u, 2380800u};
+constexpr uint32_t kTurboCaps[4] = {2265600u, 2956800u, 3302400u, 3148800u};
+uint32_t gCpuTurbo = 0u;
+
+struct Domain {
+	IOMemoryMap *map;
+	uintptr_t va;
+	uint32_t khz[kRows];
+	uint8_t index[kRows];
+	unsigned n, cur, low, load, changes, readback, bad, initial;
+	uint32_t state;
+};
+Domain gDom[kDomains];
+uint32_t gStarted = 0;
+
+uint32_t
+rd(const Domain &w, unsigned off)
+{
+	return *reinterpret_cast<const volatile uint32_t *>(w.va + off);
+}
+
+bool
+initDomain(unsigned id)
+{
+	Domain &w = gDom[id];
+	IODeviceMemory *m = IODeviceMemory::withRange(0x17d91000ULL + (uint64_t)id * 0x1000ULL, 0x1000ULL);
+	w.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (m) {
+		m->release();
+	}
+	w.va = w.map ? w.map->getVirtualAddress() : 0;
+	if (!w.va || !(rd(w, 0) & 1u)) {
+		return false;
+	}
+	uint32_t prev = 0;
+	w.n = 0;
+	for (unsigned i = 0; i < kRows; ++i) {
+		const uint32_t raw = rd(w, 0x100u + i * 4u);
+		const uint32_t src = raw >> 30;
+		const uint32_t khz = (raw & 0xffu) * 19200u;
+		if (!src) {
+			break;
+		}
+		if (khz < 192000u || khz > 4000000u) {
+			return false;
+		}
+		if (i > 0 && khz == prev) {
+			break;
+		}
+		if (i > 0 && khz < prev) {
+			return false;
+		}
+		prev = khz;
+		const uint32_t capKhz = gCpuTurbo ? kTurboCaps[id] : kEffCaps[id];
+		if (khz > capKhz) {
+			continue;
+		}
+		w.khz[w.n] = khz;
+		w.index[w.n++] = (uint8_t)i;
+	}
+	if (w.n < 2u || w.khz[0] > 1000000u || w.khz[w.n - 1u] < 1500000u) {
+		return false;
+	}
+	w.initial = rd(w, 0x320u);
+	if (w.initial >= kRows) {
+		return false;
+	}
+	w.cur = w.n - 1u;
+	for (unsigned i = 0; i < w.n; ++i) {
+		if (w.index[i] == w.initial) {
+			w.cur = i;
+			break;
+		}
+	}
+	const uint32_t oldKhz = (rd(w, 0x20u) & 0xffu) * 19200u;
+	IOLog("HOUJI CPU DVFS INIT: d=%u cpus=%u rows=%u min=%u max=%u init-idx=%u init-kHz=%u state=%u ctrl=%x\n",
+	    id, kCounts[id], w.n, w.khz[0], w.khz[w.n - 1u], w.initial, w.khz[w.cur], oldKhz, rd(w, 0xb0u));
+	IOLog("HOUJI-CPUF: d=%u old=%u new=%u idx=%u\n", id, oldKhz, w.khz[w.cur], w.index[w.cur]);
+	return true;
+}
+
+bool
+vote(unsigned id, unsigned at)
+{
+	Domain &w = gDom[id];
+	if (at >= w.n || !(rd(w, 0) & 1u)) {
+		return false;
+	}
+	const unsigned n = (rd(w, 0xb0u) & 1u) ? kCounts[id] : 1u;
+	for (unsigned c = 0; c < n; ++c) {
+		*reinterpret_cast<volatile uint32_t *>(w.va + 0x320u + c * 4u) = w.index[at];
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (unsigned c = 0; c < n; ++c) {
+		if (rd(w, 0x320u + c * 4u) != w.index[at]) {
+			return false;
+		}
+	}
+	w.cur = at;
+	++w.changes;
+	return true;
+}
+
+void
+worker(void *, wait_result_t)
+{
+	uint64_t last = mach_absolute_time();
+	uint64_t reportNs = nowNs();
+	uint64_t frameUntilNs = 0;
+	uint64_t idle[8] = {};
+	for (unsigned c = 0; c < 8u; ++c) {
+		idle[c] = houji_cpu_idle_mach((int)c);
+	}
+	uint64_t submits = houji_gpu_submit_activity();
+	unsigned recent = 0;
+	unsigned quiet[kDomains] = {};
+	uint64_t sumUs = 0;
+	uint64_t reqUs[kDomains] = {};
+	uint32_t stMin[kDomains] = {kU32Max, kU32Max, kU32Max, kU32Max};
+	uint32_t stMax[kDomains] = {};
+	unsigned prevChanges[kDomains] = {};
+
+	for (;;) {
+		IOSleep(20);
+		const uint64_t now = mach_absolute_time();
+		const uint64_t dt = now - last;
+		last = now;
+		if (!dt) {
+			continue;
+		}
+		uint64_t dtNs = 0;
+		absolutetime_to_nanoseconds(dt, &dtNs);
+		const uint64_t us = dtNs / 1000ULL;
+		sumUs += us;
+		uint64_t curNs = 0;
+		absolutetime_to_nanoseconds(now, &curNs);
+
+		const uint64_t nextSubmits = houji_gpu_submit_activity();
+		recent = ((recent << 1) | (nextSubmits != submits ? 1u : 0u)) & 15u;
+		submits = nextSubmits;
+		if (__builtin_popcount(recent) >= 2) {
+			frameUntilNs = curNs + 180000000ULL;
+		}
+		const bool framing = curNs < frameUntilNs;
+
+		unsigned busy[kDomains] = {};
+		for (unsigned c = 0; c < 8u; ++c) {
+			const uint64_t v = houji_cpu_idle_mach((int)c);
+			const uint64_t old = idle[c];
+			idle[c] = v;
+			if (v == kU64Max || old == kU64Max || v < old) {
+				continue;
+			}
+			const uint64_t di = v - old;
+			const unsigned b = di >= dt ? 0u : (unsigned)((dt - di) * 1000ULL / dt);
+			if (b > busy[kCpuDomain[c]]) {
+				busy[kCpuDomain[c]] = b;
+			}
+		}
+
+		const uint64_t touch = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
+		uint64_t touchAgeNs = kU64Max;
+		if (touch != 0 && now >= touch) {
+			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
+		}
+		const bool boosted = touchAgeNs < 350000000ULL;
+
+		for (unsigned id = 0; id < kDomains; ++id) {
+			Domain &w = gDom[id];
+			if (w.bad) {
+				continue;
+			}
+			w.load = busy[id];
+			w.state = rd(w, 0x20u);
+			const uint32_t stateKhz = (w.state & 0xffu) * 19200u;
+			reqUs[id] += (uint64_t)w.khz[w.cur] * us;
+			if (stateKhz < stMin[id]) {
+				stMin[id] = stateKhz;
+			}
+			if (stateKhz > stMax[id]) {
+				stMax[id] = stateKhz;
+			}
+			const unsigned floor = houjiDvfsInteractiveFloor(w.khz, w.n, w.load, id != 0u, boosted, framing, &quiet[id]);
+			unsigned at = houjiDvfsChoose(w.khz, w.n, w.cur, w.load, floor, &w.low);
+			unsigned thermal = Thermal::cpuCap(id);
+			if (!thermal) {
+				thermal = 1u;
+			}
+			const unsigned pressure = houji_thermal_pressure_level();
+			if (pressure >= 2u && w.n > 2u) {
+				const unsigned pCap = (pressure >= 3u) ? ((w.n * 9u + 19u) / 20u) : ((w.n * 7u + 9u) / 10u);
+				if (pCap >= 1u && pCap < thermal) {
+					thermal = pCap;
+				}
+			}
+			if (at >= thermal) {
+				at = thermal - 1u;
+				w.low = 0u;
+			}
+			if (at != w.cur && !vote(id, at)) {
+				w.bad = 1u;
+				IOLog("HOUJI CPU DVFS FAIL: d=%u readback mismatch; writes disabled\n", id);
+			}
+			w.readback = rd(w, 0x320u);
+			w.state = rd(w, 0x20u);
+		}
+
+		if (curNs - reportNs >= 10000000000ULL) {
+			reportNs = curNs;
+			const uint64_t denom = sumUs ? sumUs : 1ULL;
+			IOLog("HOUJI CPU DVFS: d0=%u/%u(%u..%u l=%u c=%u) d1=%u/%u(%u..%u l=%u c=%u) "
+			      "d2=%u/%u(%u..%u l=%u c=%u) d3=%u/%u(%u..%u l=%u c=%u) touch=%u frame=%u\n",
+			    (unsigned)(reqUs[0] / denom) / 1000u, ((gDom[0].state & 0xffu) * 19200u) / 1000u,
+			    stMin[0] == kU32Max ? 0u : stMin[0] / 1000u, stMax[0] / 1000u, gDom[0].load, gDom[0].changes - prevChanges[0],
+			    (unsigned)(reqUs[1] / denom) / 1000u, ((gDom[1].state & 0xffu) * 19200u) / 1000u,
+			    stMin[1] == kU32Max ? 0u : stMin[1] / 1000u, stMax[1] / 1000u, gDom[1].load, gDom[1].changes - prevChanges[1],
+			    (unsigned)(reqUs[2] / denom) / 1000u, ((gDom[2].state & 0xffu) * 19200u) / 1000u,
+			    stMin[2] == kU32Max ? 0u : stMin[2] / 1000u, stMax[2] / 1000u, gDom[2].load, gDom[2].changes - prevChanges[2],
+			    (unsigned)(reqUs[3] / denom) / 1000u, ((gDom[3].state & 0xffu) * 19200u) / 1000u,
+			    stMin[3] == kU32Max ? 0u : stMin[3] / 1000u, stMax[3] / 1000u, gDom[3].load, gDom[3].changes - prevChanges[3],
+			    boosted ? 1u : 0u, framing ? 1u : 0u);
+			sumUs = 0;
+			for (unsigned id = 0; id < kDomains; ++id) {
+				reqUs[id] = 0;
+				stMin[id] = kU32Max;
+				stMax[id] = 0;
+				prevChanges[id] = gDom[id].changes;
+			}
+		}
+	}
+}
+
+bool
+start()
+{
+	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) {
+		return __atomic_load_n(&gCpuDvfsActive, __ATOMIC_ACQUIRE) != 0;
+	}
+	PE_parse_boot_argn("houji_cpu_turbo", &gCpuTurbo, sizeof(gCpuTurbo));
+	for (unsigned id = 0; id < kDomains; ++id) {
+		if (!initDomain(id)) {
+			IOLog("HOUJI CPU DVFS: d=%u factory LUT validation refused; falling back\n", id);
+			return false;
+		}
+	}
+	for (unsigned id = 0; id < kDomains; ++id) {
+		Thermal::setCpuLevels(id, gDom[id].n);
+	}
+	Thermal::start();
+	__atomic_store_n(&gCpuDvfsActive, 1u, __ATOMIC_RELEASE);
+	thread_t t = nullptr;
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+		return true;
+	}
+	__atomic_store_n(&gCpuDvfsActive, 0u, __ATOMIC_RELEASE);
+	return false;
+}
+} // namespace CpuDvfs
+
+// ---- Runtime GPU GMU HFI Dynamic Governor ----
+namespace GpuDvfs {
+uint32_t gStarted = 0;
+unsigned gBootLevel = HOUJI_GPU_BOOT_LEVEL;
+
+bool
+readBusyXo(uint64_t *out)
+{
+	uint32_t h1 = 0, lo = 0, h2 = 0;
+	if (nx769j_gpu::gmuReadCore(0x5045u, &h1) ||
+	    nx769j_gpu::gmuReadCore(0x5044u, &lo) ||
+	    nx769j_gpu::gmuReadCore(0x5045u, &h2)) {
+		return false;
+	}
+	if (h2 != h1 && nx769j_gpu::gmuReadCore(0x5044u, &lo)) {
+		return false;
+	}
+	*out = ((uint64_t)h2 << 32) | lo;
+	return true;
+}
+
+void
+worker(void *, wait_result_t)
+{
+	unsigned maxMhz = 0;
+	PE_parse_boot_argn("gpu_max_mhz", &maxMhz, sizeof(maxMhz));
+	unsigned userCap = houjiGpuCapMhz(maxMhz);
+	if (!userCap) {
+		userCap = HOUJI_GPU_DEFAULT_CAP;
+	}
+	uint32_t enable = 0, select = 0;
+	if (nx769j_gpu::gmuReadCore(0x5040u, &enable) ||
+	    nx769j_gpu::gmuReadCore(0x5041u, &select) ||
+	    enable != 1u || (select & 0xffu) != 32u) {
+		IOLog("HOUJI GPU DVFS: XO busy counter invalid (en=%u sel=%x); runtime votes disabled\n", enable, select);
+		return;
+	}
+	uint64_t lastBusy = 0;
+	if (!readBusyXo(&lastBusy)) {
+		IOLog("HOUJI GPU DVFS: initial XO read failed; runtime votes disabled\n");
+		return;
+	}
+	unsigned level = gBootLevel;
+	if (!houjiGpuOppFreqKhz(level)) {
+		level = HOUJI_GPU_BOOT_LEVEL;
+	}
+	unsigned bw0Arg = 1u;
+	PE_parse_boot_argn("houji_gpu_bw0", &bw0Arg, sizeof(bw0Arg));
+	bool bwZeroAllowed = (bw0Arg != 0u);
+	bool bwZeroed = false;
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u; GMU HFI + XO + TSENS p3w\n",
+	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u,
+	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u);
+
+	HoujiGpuGovernorPolicy policy = {};
+	uint64_t lastUs = nowUs();
+	uint64_t reportUs = lastUs;
+	uint64_t idleAt = lastUs;
+	uint64_t wakeUntil = 0, touchWakeUntil = 0, lastTouchBurst = 0;
+	uint64_t lastSubmits = houji_gpu_submit_activity();
+	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0;
+	bool isIdle = false;
+	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
+
+	for (;;) {
+		IOSleep(20);
+		const uint64_t now = nowUs();
+		const uint64_t us = now - lastUs;
+		if (us < 16000ULL) {
+			continue;
+		}
+		uint64_t busy = 0;
+		if (!readBusyXo(&busy)) {
+			IOLog("HOUJI GPU DVFS FAIL: XO read error; isolating runtime votes\n");
+			return;
+		}
+		const uint64_t delta = busy - lastBusy;
+		lastBusy = busy;
+		lastUs = now;
+		if (delta > us * 192ULL / 10ULL + 19200ULL) {
+			++invalid;
+			continue;
+		}
+		const uint64_t ns = us * 1000ULL;
+		uint64_t busyNs = delta * 625ULL / 12ULL;
+		if (busyNs > ns) {
+			busyNs = ns;
+		}
+		busyPermille = (unsigned)(busyNs * 1000ULL / ns);
+		winNs += ns;
+		busyTotalNs += busyNs;
+		if (level == 1u) {
+			atMinNs += ns;
+			if (bwZeroed) {
+				bwZeroNs += ns;
+			}
+		} else if (level >= userCap) {
+			atMaxNs += ns;
+		}
+
+		const uint64_t touchAbs = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
+		uint64_t touchNs = kU64Max;
+		if (touchAbs) {
+			const uint64_t curAbs = mach_absolute_time();
+			if (curAbs >= touchAbs) {
+				absolutetime_to_nanoseconds(curAbs - touchAbs, &touchNs);
+			}
+		}
+		const bool touchActive = touchNs < 350000000ULL;
+
+		const uint64_t submits = houji_gpu_submit_activity();
+		const unsigned queued = houji_gpu_outstanding();
+		const bool active = (busyNs != 0) || (submits != lastSubmits) || (queued != 0);
+		/* Only arm 578 MHz idle->active wake boost on real work or touch; ignore trivial 10 FPS idle swaps. */
+		const bool realWork = (busyPermille >= 80u) || (queued != 0u) || (active && touchActive);
+		lastSubmits = submits;
+		if (!realWork && (now - idleAt) >= 80000ULL) {
+			isIdle = true;
+		}
+		if (realWork && isIdle) {
+			isIdle = false;
+			wakeUntil = now + 50000ULL;
+		}
+		if (realWork) {
+			idleAt = now;
+		}
+
+		const uint64_t burstAbs = __atomic_load_n(&gTouchBurstTime, __ATOMIC_RELAXED);
+		uint64_t burstNs = 0;
+		if (burstAbs) {
+			absolutetime_to_nanoseconds(burstAbs, &burstNs);
+		}
+		(void)houjiGpuArmTouchWake(now, burstNs / 1000ULL, isIdle, &lastTouchBurst, &touchWakeUntil);
+
+		unsigned thermal = Thermal::gpuCap();
+		if (!thermal) {
+			thermal = 1u;
+		}
+		static const unsigned kPressureGpuCap[4] = {HOUJI_GPU_OPP_COUNT, 9u, 6u, 4u};
+		const unsigned pressure = houji_thermal_pressure_level();
+		const unsigned pCap = kPressureGpuCap[pressure < 4u ? pressure : 3u];
+		if (pCap < thermal) {
+			thermal = pCap;
+		}
+		const unsigned cap = thermal < userCap ? thermal : userCap;
+		const unsigned wake = (now < wakeUntil ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
+		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, realWork ? 1u : 0u,
+		    touchActive ? 1u : 0u, wake, queued);
+		if (!houjiGpuOppFreqKhz(want)) {
+			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
+			return;
+		}
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (policy.quiet >= 10u);
+		if (want != level || wantZeroBw != bwZeroed) {
+			unsigned perf = 0, bw = 0, err = 0;
+			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
+			if (rc != 0 && wantZeroBw) {
+				IOLog("HOUJI GPU DVFS: bw=0 rejected (rc=%d fw-err=%x); falling back to bw=1\n", rc, err);
+				bwZeroAllowed = false;
+				wantZeroBw = false;
+				rc = nx769j_gpu::gpuVotePerfBw(want, false, &perf, &bw, &err);
+			}
+			if (rc != 0) {
+				++failed;
+				IOLog("HOUJI GPU DVFS FAIL: want=%u rc=%d perf=%u bw=%u fw-err=%x; isolating\n",
+				    want, rc, perf, bw, err);
+				return;
+			}
+			level = want;
+			bwZeroed = wantZeroBw;
+			++changes;
+		}
+
+		if (now - reportUs >= 10000000ULL) {
+			reportUs = now;
+			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu atMax-ms=%llu rsn=%u\n",
+			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
+			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
+			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
+			    (unsigned long long)(atMaxNs / 1000000ULL), policy.reason);
+		}
+	}
+}
+
+void
+start(unsigned bootLevel)
+{
+	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	gBootLevel = bootLevel;
+	Thermal::start();
+	thread_t t = nullptr;
+	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+	} else {
+		IOLog("HOUJI GPU DVFS: worker thread failed to start\n");
+	}
+}
+} // namespace GpuDvfs
+} // namespace
+
+extern "C" {
+uint32_t
+houji_dvfs_flags(void)
+{
+	if (!__atomic_load_n(&gDvfsParsed, __ATOMIC_ACQUIRE)) {
+		uint32_t v = 3u;
+		PE_parse_boot_argn("houji_dvfs", &v, sizeof(v));
+		__atomic_store_n(&gDvfsFlags, v, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDvfsParsed, 1u, __ATOMIC_RELEASE);
+	}
+	return __atomic_load_n(&gDvfsFlags, __ATOMIC_RELAXED);
+}
+
+void
+houji_dvfs_touch(void)
+{
+	const uint64_t now = mach_absolute_time();
+	uint64_t prev = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
+	while (now > prev &&
+	    !__atomic_compare_exchange_n(&gTouchTime, &prev, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	if (now <= prev) {
+		return;
+	}
+	uint64_t gapNs = 0;
+	if (prev) {
+		absolutetime_to_nanoseconds(now - prev, &gapNs);
+	}
+	if (!prev || gapNs >= 80000000ULL) {
+		uint64_t old = __atomic_load_n(&gTouchBurstTime, __ATOMIC_RELAXED);
+		while (now > old &&
+		    !__atomic_compare_exchange_n(&gTouchBurstTime, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+	}
+}
+
+int
+houji_cpu_dvfs_start(void)
+{
+	return CpuDvfs::start() ? 1 : 0;
+}
+
+int
+houji_cpu_dvfs_active(void)
+{
+	return __atomic_load_n(&gCpuDvfsActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+void
+houji_gpu_dvfs_start(unsigned bootLevel)
+{
+	GpuDvfs::start(bootLevel);
+}
+}

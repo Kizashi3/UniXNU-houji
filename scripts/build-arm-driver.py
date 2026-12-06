@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -26,8 +27,8 @@ component = args.component
 recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 record = json.loads(recipe.read_text().strip().rstrip(','))
 source = ROOT / 'drivers' / ('NativeMobileDisplay' if component in ('NativeLegacyDisplay','NativeGOPPresenter') else 'NativeMetal' if component in ('NativeOfflineGPU','NativeOfflineAccelerator','NativeIOGPUProviderProbe') else component) / {'NativeAdreno':'NativeAdrenoService.cpp'}.get(component, component + '.cpp')
-out = ROOT / 'build' / {'ArmVirtPlatform': 'armvirt-platform', 'ArmDTPlatform': 'armdt-platform', 'ArmCpu': 'armcpu', 'NativeAES': 'native-aes',
-                        'NativeVirtioBlock': 'native-virtio-block', 'NativeRamBlock': 'native-ram-block',
+out = ROOT / 'build' / {'ArmVirtPlatform': 'armvirt-platform', 'ArmDTPlatform': 'armdt-platform', 'ArmCpu': 'armcpu', 'NativeAES': 'software-aes',
+                        'NativeVirtioBlock': 'virtio-mmio-block', 'NativeRamBlock': 'native-ram-block',
                         'NativeMobileDisplay': 'native-mobile-display', 'NativeVirtioConsole': 'native-virtio-console',
                         'NativeLegacyDisplay': 'native-legacy-display', 'NativeGOPPresenter': 'native-gop-presenter', 'NativeOfflineGPU':'native-offline-gpu','NativeOfflineAccelerator':'native-offline-accelerator','NativeIOGPUProviderProbe':'native-original-provider', 'NativeUfs':'native-ufs', 'NativeHidInput':'native-hid-input', 'NativeKeyStoreEvents':'native-keystore-events', 'NativeAdreno':'native-adreno'}[component]
 if args.verified_root:
@@ -48,19 +49,6 @@ if args.negative_aes_kat:
     source = out / 'NativeAES.cpp'
     source.write_text(text.replace(marker, '0x77,0x49,0xab,0xac'))
 destination = out / (component + '.o')
-if component == 'ArmDTPlatform':
-    probe = ROOT / 'scripts/GiuliaUfsProbe.h'
-    if probe.is_file():
-        original = source.read_text()
-        entry = 'bool ArmDTPlatform::configure (IOService *provider)\n{\n'
-        if original.count(entry) != 1:
-            raise SystemExit('Unexpected ArmDTPlatform configure entry')
-        original = original.replace(entry, entry + '  giuliaUfsProbe();\n')
-        original = original.replace('#include <pexpert/pexpert.h>',
-                                    '#include <pexpert/pexpert.h>\n#include "GiuliaUfsProbe.h"')
-        source = out / 'ArmDTPlatform-giulia.cpp'
-        source.write_text(original)
-        (out / 'GiuliaUfsProbe.h').write_bytes(probe.read_bytes())
 arguments = record['arguments']
 command = []
 index = 0
@@ -84,6 +72,10 @@ warning = '-Wno-unnecessary-virtual-specifier'
 probe = subprocess.run([command[0], '-Werror', warning, '-x', 'c++', '-fsyntax-only', '-'],
                        input='', text=True, capture_output=True)
 if probe.returncode == 0:
+    command.append(warning)
+elif sys.platform.startswith('linux'):
+    # The Linux cross-clang may reject the probe before reaching the header
+    # path even though the warning is known to the actual driver compile.
     command.append(warning)
 if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
     command += ['-I', str(ROOT / 'build/storage-abi/include')]
@@ -122,19 +114,29 @@ for _ in range(count):
     offset += length
 if deployment != (2, 0x110000):
     raise SystemExit(f'Unexpected platform deployment {deployment}')
-archive = out / ('lib' + component + '.a')
+canonical = {'NativeAES': 'SoftwareAES', 'NativeVirtioBlock': 'VirtioMmioBlock'}.get(component, component)
+archive = out / ('lib' + canonical + '.a')
 archive.unlink(missing_ok=True)
 objects = [destination]
-if component == 'ArmDTPlatform' and (ROOT/'scripts/ufs-read/GiuliaUfsRead.cpp').is_file():
-    transport = ROOT/'scripts/ufs-read/GiuliaUfsRead.cpp'
-    transport_object = out/'GiuliaUfsRead.o'
-    transport_command = [str(transport) if value == str(source) else
-                         str(transport_object) if value == str(destination) else value for value in command]
-    transport_command += ['-mgeneral-regs-only']
-    (out/'ufs-compile-command.json').write_text(json.dumps(transport_command,indent=2)+'\n')
-    result = subprocess.run(transport_command,cwd=record['directory'],capture_output=True,text=True)
-    (out/'ufs-compile.log').write_text(result.stdout+result.stderr)
-    if result.returncode:raise SystemExit((result.stdout+result.stderr)[-5000:])
-    objects.append(transport_object)
+if component == 'NativeUfs' and (source.parent / 'battery/HoujiBatteryEntry.cpp').is_file():
+    battery = source.parent / 'battery'
+    for unit in sorted([*battery.glob('*.c'), *battery.glob('*.cpp')]):
+        obj = out / (unit.stem + '.battery.o')
+        argv = [str(unit) if value == str(source) else
+                str(obj) if value == str(destination) else value for value in command]
+        if unit.suffix == '.c':
+            argv = [value for value in argv if value not in (
+                '--driver-mode=g++', '-fsized-deallocation', '-fc++-static-destructors=none', '-fapple-kext'
+            ) and not value.startswith('-std=')]
+            for flag in ('-xc++', '-xobjective-c++'):
+                if flag in argv:
+                    argv.remove(flag)
+            index = argv.index(str(unit))
+            argv[index:index] = ['-x', 'c', '-std=gnu11']
+        result = subprocess.run(argv, cwd=record['directory'], capture_output=True, text=True)
+        (out / (unit.stem + '.battery.log')).write_text(result.stdout + result.stderr)
+        if result.returncode:
+            raise SystemExit((result.stdout + result.stderr)[-5000:])
+        objects.append(obj)
 subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
 print(f'{component}: -Werror build and actual ARM64/iOS 17 object audit passed')

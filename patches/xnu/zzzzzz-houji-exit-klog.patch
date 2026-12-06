@@ -1,0 +1,33 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1508,7 +1508,8 @@
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+ 	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
+ 	 */
+-	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
++	if (rv && p->p_comm[0] && panic_on_eexit_pcomms[0] &&
++	    strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
+ 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+@@ -1892,6 +1893,19 @@
+ 	task_t task = proc_task(p);
+ 
+ 
++	/* HOUJI-EXIT: persist crash exit reasons (namespace/code/description) to the log. */
++	{ extern void houji_sys_dump(int); houji_sys_dump(proc_getpid(p)); }
++	if (p->p_exit_reason != OS_REASON_NULL) {
++		char *houji_desc = exit_reason_get_string_desc(p->p_exit_reason);
++		printf("HOUJI-EXIT: pid %d %s ns %d code 0x%llx desc %s\n",
++		    proc_getpid(p), p->p_comm, p->p_exit_reason->osr_namespace,
++		    p->p_exit_reason->osr_code, houji_desc ? houji_desc : "none");
++		if (p->p_exit_reason->osr_namespace == 2 && (p->p_exit_reason->osr_code == 6 || p->p_exit_reason->osr_code == 5 || p->p_exit_reason->osr_code == 4) && task != TASK_NULL) {
++			extern void houji_sample_abort(const char *, int, task_t, thread_t);
++			houji_sample_abort(p->p_comm, proc_getpid(p), task, self);
++		}
++	}
++
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}

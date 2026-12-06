@@ -1,4 +1,4 @@
-# Xiaomi 14 (houji): XNU first-entry build; no system volume or storage driver yet.
+# Xiaomi 14 (houji / SM8650): iOS 16.7.16 (20H392) UniXNU community device configuration.
 [board]
 name = "houji"
 soc = "SM8650"
@@ -39,6 +39,10 @@ archives = [
   "build-arm-driver.py ArmDTPlatform",
   "build-arm-driver.py ArmCpu",
   "build-libpthread-kernel.py",
+  "build-native-aes-bindings.py",
+  "build-houji-gpu.py",
+  "build-arm-driver.py NativeRamBlock",
+  "build-native-ram-block-bindings.py",
 ]
 
 [kernel.prelink]
@@ -56,7 +60,7 @@ roots = [
   "com.apple.driver.AppleAudioClockLibs",
   "com.apple.driver.AppleEffaceableStorage",
   "com.apple.driver.AppleIISController",
-  "com.apple.driver.AppleM2ScalerCSCDriver",
+  # "com.apple.driver.AppleM2ScalerCSCDriver",  # pulls com.apple.iokit.IOSurface; Sweet owns IOSurface
   "com.apple.driver.AppleMobileFileIntegrity",
   "com.apple.driver.ApplePMGR",
   "com.apple.driver.IODARTFamily",
@@ -66,26 +70,28 @@ roots = [
   "com.apple.iokit.IOAudio2Family",
   "com.apple.iokit.IOCECFamily",
   "com.apple.iokit.IOCryptoAcceleratorFamily",
-  "com.apple.iokit.IOGPUFamily",
+  # "com.apple.iokit.IOGPUFamily",  # pulls com.apple.iokit.IOSurface; Sweet owns IOSurface
   "com.apple.iokit.IOHDCPFamily",
-  "com.apple.iokit.IOMobileGraphicsFamily",
+  # "com.apple.iokit.IOMobileGraphicsFamily",  # owned by SweetSurface/AppleCLCD
   "com.apple.iokit.IOReportFamily",
   "com.apple.iokit.IOSlowAdaptiveClockingFamily",
   "com.apple.iokit.IOStorageFamily",
-  "com.apple.iokit.IOSurface",
+  # "com.apple.iokit.IOSurface",  # owned by SweetSurface/AppleCLCD
   "com.apple.kec.Libm",
   "com.apple.kec.corecrypto",
   "com.apple.kext.AppleMatch",
   "com.apple.kext.CoreTrust",
   "com.apple.security.AppleImage4",
   "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
 ]
 
 [payload]
-volume = "GIULIAESP"
+volume = "HOUJIESP"
 size_mib = 192
 loader = "firmware"
-title = "Xiaomi 14 houji XNU first entry (no system volume)"
+title = "Xiaomi 14 houji iOS 16.7.16 (20H392)"
 # The first-entry handoff window, not total installed device RAM.
 dram_size = "0x10000000"
 panic_screen = false

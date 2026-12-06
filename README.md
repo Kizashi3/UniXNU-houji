@@ -91,6 +91,15 @@ iOS 16 Userland / SpringBoard (Metal → metal2vulkan → Turnip Darwin)
 
 能够启动并运行具备硬件加速与温控闭环的 iOS 桌面属于阶段性移植里程碑，不代表可作为日常主力系统使用。
 
+### 构建指南与技术文档
+
+本仓库严格遵循 UniXNU 规范，**不分发** Apple IPSW、系统根卷、Data 种子、Qualcomm 固件或预编译 `boot.img`。如需基于本仓库从零复现构建，或深入了解各子系统实现，请查阅 `docs/` 目录：
+
+- [文档总索引与目录结构](docs/README.md)
+- [从零构建 Xiaomi 14 (`houji`) iOS 16 移植包完整指南](docs/build-guide.md)
+- [UniXNU 合规与分发规范](docs/compliance-and-redistribution.md) 与 [专有输入清单 (`proprietary-files.txt`)](proprietary-files.txt)
+- 子系统模块文档：[引导链与 UEFI](docs/modules/boot-and-uefi.md) · [XNU 补丁与预链接](docs/modules/xnu-patches.md) · [120 Hz 显示与现代背光](docs/modules/display-and-backlight.md) · [Adreno 750 GPU 加速](docs/modules/gpu-and-graphics.md) · [SM8650 温控与电源治理](docs/modules/thermal-and-power.md) · [WCN7850 原生 Wi-Fi](docs/modules/wifi-and-networking.md) · [原生 UFS 存储与输入](docs/modules/storage-and-input.md) · [CI 工作流与校验](docs/modules/ci-and-verification.md)
+
 ### 仓库与参考资料
 
 | 仓库 / 资料 | 用途 |
@@ -192,6 +201,15 @@ Key engineering areas include:
 | Deployment Experience | No universal one-click installer; system root, Data seed, kernel image, userland addon, and boot arguments must match a consistent build baseline |
 
 Booting an accelerated, thermally managed desktop represents an engineering porting milestone rather than a daily-driver operating system release.
+
+### Build Guide and Technical Documentation
+
+This repository follows UniXNU compliance rules and **does not redistribute** Apple IPSW files, OS/Data disk images, Qualcomm proprietary firmware blobs, or prebuilt `boot.img` images. See `docs/` for the full reproducible build pipeline and per-subsystem engineering documentation:
+
+- [Documentation Index & Repository Layout](docs/README.md)
+- [End-to-End Build & Packaging Guide](docs/build-guide.md)
+- [UniXNU Compliance & Redistribution Policy](docs/compliance-and-redistribution.md) and [`proprietary-files.txt`](proprietary-files.txt)
+- Subsystem Modules: [Boot & UEFI](docs/modules/boot-and-uefi.md) · [XNU Patches & Prelink](docs/modules/xnu-patches.md) · [120 Hz Display & Modern Backlight](docs/modules/display-and-backlight.md) · [Adreno 750 GPU](docs/modules/gpu-and-graphics.md) · [SM8650 Thermal & Power](docs/modules/thermal-and-power.md) · [WCN7850 Native Wi-Fi](docs/modules/wifi-and-networking.md) · [NativeUfs Storage & Input](docs/modules/storage-and-input.md) · [CI & Verification](docs/modules/ci-and-verification.md)
 
 ### Repositories and Documentation
 

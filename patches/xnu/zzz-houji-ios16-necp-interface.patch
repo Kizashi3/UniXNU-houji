@@ -1,0 +1,28 @@
+diff --git a/bsd/net/necp_client.c b/bsd/net/necp_client.c
+--- a/bsd/net/necp_client.c
++++ b/bsd/net/necp_client.c
+@@ -9202,8 +9202,13 @@
+ 	u_int32_t interface_index = 0;
+ 	struct necp_interface_details interface_details = {};
+ 
++	/*
++	 * iOS 16.7.16 Network.framework (_nw_interface_create_from_necp) passes
++	 * buffer_size = 0x70 (112 bytes), matching struct necp_interface_details
++	 * before XNU 23.6.0 appended radio_type/radio_channel (sizeof = 0x74).
++	 */
+ 	if (uap->client_id == 0 || uap->client_id_len != sizeof(u_int32_t) ||
+-	    uap->buffer_size < sizeof(interface_details) ||
++	    uap->buffer_size < __builtin_offsetof(struct necp_interface_details, radio_type) ||
+ 	    uap->buffer == 0) {
+ 		NECPLOG0(LOG_ERR, "necp_client_copy_interface bad input");
+ 		error = EINVAL;
+@@ -9346,7 +9351,8 @@
+ 	lck_mtx_unlock(rnh_lock);
+ 
+ 	// If the client is using an older version of the struct, copy that length
+-	error = copyout(&interface_details, uap->buffer, sizeof(interface_details));
++	size_t copy_length = MIN((size_t)uap->buffer_size, sizeof(interface_details));
++	error = copyout(&interface_details, uap->buffer, copy_length);
+ 	if (error) {
+ 		NECPLOG(LOG_ERR, "necp_client_copy_interface copyout error (%d)", error);
+ 		goto done;

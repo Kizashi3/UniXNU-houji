@@ -1,0 +1,21 @@
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index eae8459..a5ed096 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1490,6 +1490,16 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 	if (error) {
+ 		goto out;
+ 	}
++	/*
++	 * HOUJI-OWN-OVERRIDE: the merged root was written with owners disabled and is
++	 * mounted read-only, so every inode reports uid/gid 99 and launchd refuses each
++	 * plist with error 122.  Report root ownership for that mount only.
++	 */
++	if (rootvnode != NULL && vp->v_mount == rootvnode->v_mount &&
++	    va.va_uid == 99 && va.va_gid == 99) {
++		va.va_uid = 0;
++		va.va_gid = 0;
++	}
+ #if CONFIG_MACF
+ 	/*
+ 	 * Give MAC polices a chance to reject or filter the attributes

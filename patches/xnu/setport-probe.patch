@@ -1,0 +1,143 @@
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index d31a590..e2b0af6 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -2169,6 +2170,8 @@ task_set_special_port(
+ 	}
+ 
+ 	if (IP_VALID(port) && port->ip_immovable_send) {
++		printf("HOUJI-SETPORT: which=%d task=%p port=%p immovable -> INVALID_RIGHT\n",
++		    which, task, port);
+ 		return KERN_INVALID_RIGHT;
+ 	}
+ 
+@@ -2190,7 +2193,11 @@ task_set_special_port(
+ 		break;
+ 	}
+ 
+-	return task_set_special_port_internal(task, which, port);
++	kern_return_t kr = task_set_special_port_internal(task, which, port);
++	if (which == TASK_BOOTSTRAP_PORT) {
++		printf("HOUJI-SETPORT: which=%d port=%p kr=%d\n", which, port, kr);
++	}
++	return kr;
+ }
+ 
+ /*
+@@ -2307,6 +2314,83 @@ out:
+  *		KERN_INVALID_ARGUMENT	Too many port rights supplied.
+  */
+ 
++/*
++ * Legacy array-form kernel entry, kept for iOS 16 libsystem_kernel clients.
++ */
++kern_return_t
++mach_ports_register(
++	task_t                  task,
++	mach_port_array_t       init_port_set,
++	mach_msg_type_number_t  init_port_setCnt)
++{
++	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { IP_NULL, IP_NULL, IP_NULL };
++	unsigned int i;
++
++	if (task == TASK_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (init_port_setCnt > TASK_PORT_REGISTER_MAX) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (i = 0; i < init_port_setCnt; i++) {
++		ports[i] = init_port_set[i].port;
++		if (IP_VALID(ports[i]) && ports[i]->ip_immovable_send) {
++			return KERN_INVALID_RIGHT;
++		}
++	}
++
++	itk_lock(task);
++	if (!task->ipc_active) {
++		itk_unlock(task);
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		ipc_port_t old = task->itk_registered[i];
++		task->itk_registered[i] = ports[i];
++		ports[i] = old;
++	}
++	itk_unlock(task);
++
++	printf("HOUJI-SETPORT: legacy register count=%u ok\n", init_port_setCnt);
++
++	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		ipc_port_release_send(ports[i]);
++	}
++	return KERN_SUCCESS;
++}
++
++kern_return_t
++mach_ports_lookup(
++	task_t                  task,
++	mach_port_array_t      *init_port_set,
++	mach_msg_type_number_t *init_port_setCnt)
++{
++	mach_port_ool_t *ports;
++	unsigned int i;
++
++	if (task == TASK_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	ports = kalloc_data(TASK_PORT_REGISTER_MAX * sizeof(*ports), Z_WAITOK);
++	if (ports == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	itk_lock(task);
++	if (!task->ipc_active) {
++		itk_unlock(task);
++		kfree_data(ports, TASK_PORT_REGISTER_MAX * sizeof(*ports));
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
++		ports[i].port = ipc_port_copy_send_any(task->itk_registered[i]);
++	}
++	itk_unlock(task);
++
++	*init_port_set = ports;
++	*init_port_setCnt = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ kern_return_t
+ _kernelrpc_mach_ports_register3(
+ 	task_t                  task,
+@@ -2318,18 +2402,23 @@ _kernelrpc_mach_ports_register3(
+ 		port1, port2, port3,
+ 	};
+ 
++	printf("HOUJI-SETPORT: register entry task=%p ports=%p/%p/%p\n",
++	    task, port1, port2, port3);
+ 	if (task == TASK_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+ 	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
+ 		if (IP_VALID(ports[i]) && ports[i]->ip_immovable_send) {
++			printf("HOUJI-SETPORT: register port[%d]=%p immovable -> INVALID_RIGHT\n",
++			    i, ports[i]);
+ 			return KERN_INVALID_RIGHT;
+ 		}
+ 	}
+ 
+ 	itk_lock(task);
+ 	if (!task->ipc_active) {
++		printf("HOUJI-SETPORT: register inactive task=%p\n", task);
+ 		itk_unlock(task);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+@@ -2349,6 +2438,8 @@ _kernelrpc_mach_ports_register3(
+ 
+ 	itk_unlock(task);
+ 
++	printf("HOUJI-SETPORT: register ports %p/%p/%p ok\n", ports[0], ports[1], ports[2]);
++
+ 	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
+ 		ipc_port_release_send(ports[i]);
+ 	}
