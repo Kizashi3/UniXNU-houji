@@ -1510,6 +1510,38 @@ jobs:
               " [_surfaces removeAllObjects];[self disown];",
               ' if(photosProbeOn() && nativeIsRenderServer() && !self.failedLocally) bbProbeRecordFinish(self.commitIndex,encodedWork.passes,encodedWork.draws,_surfaces,_resourceOwners);\n [_surfaces removeAllObjects];[self disown];',
           )
+          # 12. Disable QuartzCore detached hardware display compositing (CA_DISABLE_DETACHED) in backboardd.
+          #     SweetFramebuffer's AppleCLCD::SwapEnd copies each enabled IOMFB layer via plain memcpy (no alpha blend),
+          #     so when QuartzCore detaches a fullscreen allowsDisplayCompositing CAMetalLayer (e.g. Photos PXGView) onto
+          #     Layer 0 and puts UI overlays with a transparent (0,0,0,0) hole onto Layer 1, Layer 1 overwrites Layer 0
+          #     with solid black. Keeping all layers GPU-composited on Adreno 750 into Layer 0 fixes Photos black screen,
+          #     restores real CABackdropLayer frosted glass blur, and keeps Stage 3B zero-copy Layer-0 scanout eligible.
+          #     Sets both the env var (if init_debug runs later) and _ca_debug_options[21] directly (if init_debug already
+          #     ran before NativeAdrenoMetal.bundle loaded), guarded by exact iOS 16.7.16 QuartzCore instruction + table checks.
+          replace_once(
+              "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm",
+              '        // The render server compresses its framebuffer (an Apple/AGX layout this GPU does not write) unless told not to; the display driver takes plain rows.\n'
+              '        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);',
+              '        // The render server compresses its framebuffer (an Apple/AGX layout this GPU does not write) unless told not to; the display driver takes plain rows.\n'
+              '        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);\n'
+              '        if (!bootArgSet("ca-detached=1")) {\n'
+              '            setenv("CA_DISABLE_DETACHED", "1", 1);\n'
+              '#if !defined(__arm64e__) && !TARGET_OS_OSX\n'
+              '            if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {\n'
+              '                const uintptr_t crs = reinterpret_cast<uintptr_t>(start);\n'
+              '                const uint32_t *check21 = reinterpret_cast<const uint32_t *>(crs - 0x9b148u);\n'
+              '                if (check21[0] == 0x902cd0c8u && check21[1] == 0x395c9508u && check21[2] == 0x35004608u) {\n'
+              '                    const char *const *tbl21 = reinterpret_cast<const char *const *>(crs + 0x4d6d11f8u);\n'
+              '                    if (tbl21 && *tbl21 && !strcmp(*tbl21, "CA_DISABLE_DETACHED")) {\n'
+              '                        volatile uint8_t *opt21 = reinterpret_cast<volatile uint8_t *>(crs + 0x5997cf15u);\n'
+              '                        *opt21 = 1;\n'
+              '                        gpu->mark(0x6D01);\n'
+              '                    }\n'
+              '                }\n'
+              '            }\n'
+              '#endif\n'
+              '        }',
+          )
           PY
 
       - name: Build Turnip (libvulkan_freedreno.dylib, iOS 16 arm64 release)
@@ -1576,6 +1608,7 @@ jobs:
               (exe_bytes, b"METAL2VULKAN_DYN_FEEDBACK_LOOP", "NativeAdrenoMetal"),
               (exe_bytes, b"METAL2VULKAN_PASS_FUSION", "NativeAdrenoMetal"),
               (exe_bytes, b"NativeAdrenoMetal.publish", "NativeAdrenoMetal"),
+              (exe_bytes, b"CA_DISABLE_DETACHED", "NativeAdrenoMetal"),
               (tu_bytes, b"TU_DARWIN_SERVICE", "Turnip"),
               (tu_bytes, b"NativeAdrenoGpu", "Turnip"),
           ]
