@@ -191,7 +191,7 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..fc18582
+index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
 @@ -0,0 +1,1204 @@
@@ -1031,7 +1031,7 @@ index 0000000..fc18582
 +        gn_deliver(r);
 +        if(busy)idle_ticks=0;
 +        else if(idle_ticks<40)idle_ticks++;
-+        IOSleep(idle_ticks>=40?(r->station.phase==GWT_IDLE?50:25):5);
++        IOSleep(idle_ticks>=40?(r->station.phase==GWT_IDLE?100:25):5);
 +    }
 +    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
 +        r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,

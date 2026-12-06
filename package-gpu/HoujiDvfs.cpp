@@ -622,7 +622,7 @@ worker(void *, wait_result_t)
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (policy.quiet >= 6u);
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (policy.quiet >= 10u);
 		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
 			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);

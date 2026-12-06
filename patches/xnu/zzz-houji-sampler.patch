@@ -12,10 +12,10 @@ index 19b4065..bf468e0 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/houji_sample.c b/bsd/dev/houji_sample.c
 new file mode 100644
-index 0000000..a1a21c8
+index 0000000..b94c22f
 --- /dev/null
 +++ b/bsd/dev/houji_sample.c
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,260 @@
 +/*
 + * HOUJI process sampler: where is a daemon stuck?
 + *
@@ -121,7 +121,7 @@ index 0000000..a1a21c8
 +	}
 +}
 +
-+#define HOUJI_TOP_MAX_PROCS 256
++#define HOUJI_TOP_MAX_PROCS 512
 +#define HOUJI_TOP_SHOW 6
 +
 +struct houji_top_entry {
@@ -268,12 +268,16 @@ index 0000000..a1a21c8
 +	if (kernel_thread_start(houji_sample_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	}
-+	if (kernel_thread_start(houji_mad_thread, NULL, &thread) == KERN_SUCCESS) {
-+		thread_deallocate(thread);
++	unsigned mad_on = 0;
++	PE_parse_boot_argn("houji-mad", &mad_on, sizeof(mad_on));
++	if (mad_on) {
++		if (kernel_thread_start(houji_mad_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
 +	}
 +}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 5c88e69..673a7a0 100644
+index 5c88e69..20998bb 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -88,6 +88,13 @@
@@ -290,7 +294,7 @@ index 5c88e69..673a7a0 100644
  
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -926,3 +933,399 @@ sys_perf_notify(thread_t thread, int pid)
+@@ -926,3 +933,415 @@ sys_perf_notify(thread_t thread, int pid)
  
  	return ret;
  }
@@ -554,6 +558,7 @@ index 5c88e69..673a7a0 100644
 +static unsigned houji_kt_prev_n;
 +static struct houji_kt_snap houji_kt_cur[HOUJI_KT_SNAP_MAX];
 +static unsigned houji_kt_cur_n;
++static uint64_t houji_irq_prev_mach;
 +
 +void houji_kthread_record(uint64_t tid, uintptr_t fn_ptr);
 +uint64_t houji_top_task_time_mach(task_t task);
@@ -621,11 +626,26 @@ index 5c88e69..673a7a0 100644
 +	}
 +	task_unlock(kernel_task);
 +
++	uint64_t irq_now = 0;
++	for (int c = 0; c < 8; c++) {
++		processor_t pr = cpu_to_processor(c);
++		if (pr != PROCESSOR_NULL) {
++			irq_now += pr->pr_recount.rpr_interrupt_duration_mach;
++		}
++	}
 +	if (dt_ns == 0) {
++		houji_irq_prev_mach = irq_now;
 +		memcpy(houji_kt_prev, houji_kt_cur, houji_kt_cur_n * sizeof(houji_kt_cur[0]));
 +		houji_kt_prev_n = houji_kt_cur_n;
 +		return;
 +	}
++	uint64_t irq_ms = 0;
++	if (irq_now > houji_irq_prev_mach) {
++		uint64_t ins = 0;
++		absolutetime_to_nanoseconds(irq_now - houji_irq_prev_mach, &ins);
++		irq_ms = ins / 1000000ULL;
++	}
++	houji_irq_prev_mach = irq_now;
 +
 +	uint64_t top_tid[HOUJI_KT_TOP_SHOW];
 +	uint64_t top_ms[HOUJI_KT_TOP_SHOW];
@@ -683,8 +703,8 @@ index 5c88e69..673a7a0 100644
 +		    (unsigned long long)fn, (unsigned long long)top_cont[k],
 +		    (unsigned long long)top_ms[k]);
 +	}
-+	snprintf(line + n, sizeof(line) - (size_t)n, " (ktotal=%llums n=%u)",
-+	    (unsigned long long)ktotal_ms, houji_kt_cur_n);
++	snprintf(line + n, sizeof(line) - (size_t)n, " (ktotal=%llums irq=%llums n=%u)",
++	    (unsigned long long)ktotal_ms, (unsigned long long)irq_ms, houji_kt_cur_n);
 +	printf("%s\n", line);
 +
 +	memcpy(houji_kt_prev, houji_kt_cur, houji_kt_cur_n * sizeof(houji_kt_cur[0]));
