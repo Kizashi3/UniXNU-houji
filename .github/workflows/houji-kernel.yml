@@ -27,6 +27,15 @@ on:
       - "scripts/fix-payload-crc.py"
       - "scripts/make-houji-wifi-runtime-pack.py"
       - "scripts/embed-wifi-firmware-ci.py"
+      - "uefi/**"
+      - "configs/unixnu.toml.template"
+      - "scripts/build-houji-bootimg.py"
+      - "scripts/build-houji-trustcache.py"
+      - "scripts/deploy-shngroot-userdata.py"
+      - "scripts/restore-hjsprs-data.py"
+      - "scripts/stage-houji-darwinboot.py"
+      - "scripts/repack-uefi-kernel.py"
+      - "scripts/patch-uefi-darwinboot.py"
   workflow_dispatch:
     inputs:
       xcode:
