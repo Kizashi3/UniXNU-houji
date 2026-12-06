@@ -21,6 +21,8 @@ void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t sc
 void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 int houji_panel_try_set_properties(OSObject *obj);
 void houji_panel_boot_ui_ready(void);
+int houji_panel_wake_pending(void);
+void houji_panel_wake_frame(uint64_t startedAt, int visible);
 void houji_battery_set_display_blank(int blank);
 }
 
@@ -29,6 +31,8 @@ constexpr uint64_t kDsi0Phys = 0x0ae94000ULL;
 constexpr uint64_t kDsi0Size = 0x4000ULL;
 constexpr uint64_t kBootGuardTicks = 0x67000000ULL; /* ~90s @ 19.2MHz / ~72s @ 24MHz */
 constexpr uint64_t kCSPlatformBinary = 0x04000000ULL;
+constexpr uint64_t kWakeFirstVisWaitNs = 10000000ULL;  /* 10 ms: finish MIPI DSI GRAM scanout */
+constexpr uint64_t kWakeFailsafeWaitNs = 120000000ULL; /* 120 ms: never keep panel dark */
 
 IOLock *gPanelLock = nullptr;
 unsigned gPanelEnabled = 0;
@@ -40,6 +44,18 @@ uint32_t gBlReq = 0;          /* bit 31 = pending, bits 11:0 = target level */
 uint32_t gBlCur = 0xffffffffu;
 bool gBlBootHold = true;      /* hold constant boot brightness until Lock Screen presents */
 uint32_t gBlBootDeferred = 0; /* bit 31 = deferred level pending */
+
+/* Wake-from-black synchronization: keep DCS 0x51 = 0 until post-wake Lock Screen frames
+ * are scanned into DDIC GRAM, absorbing any stale frame or 1-frame black cutout, then ramp
+ * smoothly from HBL_MIN to target so OLED wake is seamless. */
+bool gBlWakeHold = false;
+bool gBlWakeRamping = false;
+uint32_t gBlWakeTarget = 0;
+uint64_t gBlWakeAt = 0;
+uint64_t gBlWakeFirstVisAt = 0;
+uint32_t gBlWakeVisCount = 0;
+uint32_t gBlWakeBlackCount = 0;
+volatile uint32_t gBlWakePendingAtomic = 0;
 
 uint32_t dsiRead(void *cookie, unsigned reg)
 {
@@ -60,6 +76,13 @@ uint64_t nowUs()
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000ULL;
+}
+
+uint64_t ticksToMs(uint64_t ticks)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns / 1000000ULL;
 }
 
 int sendDisplayPower(HoujiDsiCommand &cmd, bool on)
@@ -119,6 +142,13 @@ void panelProbeThread(void *, wait_result_t)
 
     for (;;) {
         uint32_t blPending = 0;
+        uint32_t blCurSnap = 0xffffffffu;
+        bool blWakeRamp = false;
+        bool wakeDeadlineLog = false;
+        uint32_t wakeTargetLog = 0;
+        uint32_t wakeVisLog = 0;
+        uint32_t wakeBlkLog = 0;
+        uint64_t wakeDtTicks = 0;
         unsigned desired = 0;
         bool doPower = false;
 
@@ -127,7 +157,33 @@ void panelProbeThread(void *, wait_result_t)
             if (panelOn && (gBlReq & 0x80000000u)) {
                 blPending = gBlReq;
                 gBlReq = 0;
+                blWakeRamp = gBlWakeRamping;
+                blCurSnap = gBlCur;
                 break;
+            }
+            if (panelOn && gBlWakeHold) {
+                const uint64_t now = mach_absolute_time();
+                const uint64_t waitNs = (gBlWakeVisCount >= 1u) ? kWakeFirstVisWaitNs : kWakeFailsafeWaitNs;
+                const uint64_t baseTs = (gBlWakeVisCount >= 1u) ? gBlWakeFirstVisAt : gBlWakeAt;
+                uint64_t deltaTicks = 0;
+                nanoseconds_to_absolutetime(waitNs, &deltaTicks);
+                const uint64_t deadline = baseTs + deltaTicks;
+                if (now >= deadline) {
+                    gBlWakeHold = false;
+                    __atomic_store_n(&gBlWakePendingAtomic, 0u, __ATOMIC_RELEASE);
+                    blPending = 0x80000000u | gBlWakeTarget;
+                    blWakeRamp = gBlWakeRamping;
+                    blCurSnap = gBlCur;
+                    wakeDeadlineLog = true;
+                    wakeTargetLog = gBlWakeTarget;
+                    wakeVisLog = gBlWakeVisCount;
+                    wakeBlkLog = gBlWakeBlackCount;
+                    wakeDtTicks = now - gBlWakeAt;
+                    break;
+                }
+                IOLockSleepDeadline(gPanelLock, &gPanelRequested,
+                                    static_cast<AbsoluteTime>(deadline), THREAD_UNINT);
+                continue;
             }
             desired = gPanelRequested;
             const bool awaitingFrame = (desired == 2 && !panelOn && gPanelReadyAt != gPanelWakeAt);
@@ -139,13 +195,26 @@ void panelProbeThread(void *, wait_result_t)
         }
         IOLockUnlock(gPanelLock);
 
+        if (wakeDeadlineLog) {
+            IOLog("HOUJI-BL: wake-deadline release target=%u vis=%u blk=%u dt_ms=%llu\n",
+                  wakeTargetLog, wakeVisLog, wakeBlkLog,
+                  (unsigned long long)ticksToMs(wakeDtTicks));
+        }
+
         if (blPending & 0x80000000u) {
             uint32_t level = blPending & 0xfffu;
-            if (level == gBlCur) continue;
+            if (level == blCurSnap) {
+                if (blWakeRamp) {
+                    IOLockLock(gPanelLock);
+                    gBlWakeRamping = false;
+                    IOLockUnlock(gPanelLock);
+                }
+                continue;
+            }
 
             /* Smooth ~200 ms iPhone-style exponential OLED lock-screen fade-out. */
-            if (level == 0 && gBlCur > HBL_MIN && gBlCur <= HBL_MAX) {
-                uint32_t next = (gBlCur * 13u) >> 4;
+            if (level == 0 && blCurSnap > HBL_MIN && blCurSnap <= HBL_MAX) {
+                uint32_t next = (blCurSnap * 13u) >> 4;
                 if (next >= HBL_MIN) {
                     level = next;
                     IOLockLock(gPanelLock);
@@ -157,11 +226,54 @@ void panelProbeThread(void *, wait_result_t)
                 } else {
                     level = 0;
                 }
+            } else if (blWakeRamp && level > 0 && level <= HBL_MAX) {
+                /* Smooth perceptually-linear OLED wake-up ramp from HBL_MIN to target. */
+                if (blCurSnap == 0) {
+                    const uint32_t first = (level < static_cast<uint32_t>(HBL_MIN)) ? level : static_cast<uint32_t>(HBL_MIN);
+                    if (first < level) {
+                        const uint32_t target = level;
+                        level = first;
+                        IOLockLock(gPanelLock);
+                        if (gBlReq == 0 && gBlWakeRamping) {
+                            gBlReq = 0x80000000u | target;
+                        }
+                        IOLockUnlock(gPanelLock);
+                    } else {
+                        IOLockLock(gPanelLock);
+                        gBlWakeRamping = false;
+                        IOLockUnlock(gPanelLock);
+                    }
+                } else if (blCurSnap < level && blCurSnap <= HBL_MAX) {
+                    const uint32_t stepMul = (blCurSnap * 11u) >> 3;
+                    const uint32_t stepAdd = blCurSnap + 16u;
+                    const uint32_t next = (stepMul > stepAdd) ? stepMul : stepAdd;
+                    if (next < level) {
+                        const uint32_t target = level;
+                        level = next;
+                        IOLockLock(gPanelLock);
+                        if (gBlReq == 0 && gBlWakeRamping) {
+                            gBlReq = 0x80000000u | target;
+                        }
+                        IOLockUnlock(gPanelLock);
+                        IOSleep(8);
+                    } else {
+                        IOLockLock(gPanelLock);
+                        gBlWakeRamping = false;
+                        IOLockUnlock(gPanelLock);
+                        IOSleep(8);
+                    }
+                } else {
+                    IOLockLock(gPanelLock);
+                    gBlWakeRamping = false;
+                    IOLockUnlock(gPanelLock);
+                }
             }
 
             const int rc = sendBacklightLevel(command, level);
             if (rc == 1) {
+                IOLockLock(gPanelLock);
                 gBlCur = level;
+                IOLockUnlock(gPanelLock);
             }
             IOLog("HOUJI-BL: applied DCS=51 level=%u result=%d\n", level, rc);
             if (command.failed) break;
@@ -191,9 +303,9 @@ void panelProbeThread(void *, wait_result_t)
                 panelOn = nextOn;
                 houji_battery_set_display_blank(nextOn ? 0 : 1);
                 /* Restore last user OLED brightness immediately after DCS 0x29 wake. */
-                if (nextOn && gBlCur <= HBL_MAX) {
+                if (nextOn) {
                     IOLockLock(gPanelLock);
-                    if (!(gBlReq & 0x80000000u)) {
+                    if (gBlCur <= HBL_MAX && !(gBlReq & 0x80000000u) && !gBlWakeHold) {
                         gBlReq = 0x80000000u | gBlCur;
                         gBlCur = 0xffffffffu;
                     }
@@ -207,6 +319,9 @@ void panelProbeThread(void *, wait_result_t)
 
     IOLockLock(gPanelLock);
     gPanelEnabled = 0;
+    gBlWakeHold = false;
+    gBlWakeRamping = false;
+    __atomic_store_n(&gBlWakePendingAtomic, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(gPanelLock);
     map->release();
     thread_terminate(current_thread());
@@ -281,6 +396,56 @@ extern "C" void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedB
     IOLockUnlock(gPanelLock);
 }
 
+extern "C" int houji_panel_wake_pending(void)
+{
+    return (__atomic_load_n(&gBlWakePendingAtomic, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible)
+{
+    (void)startedAt;
+    if (!gPanelLock || __atomic_load_n(&gBlWakePendingAtomic, __ATOMIC_ACQUIRE) == 0u) {
+        return;
+    }
+    bool released = false;
+    uint32_t target = 0;
+    uint32_t vis = 0;
+    uint32_t blk = 0;
+    uint64_t dtTicks = 0;
+
+    IOLockLock(gPanelLock);
+    if (gBlWakeHold) {
+        if (visible == 0) {
+            /* Absorb black cutout frames while DCS 0x51 remains 0. */
+            gBlWakeVisCount = 0;
+            gBlWakeFirstVisAt = 0;
+            ++gBlWakeBlackCount;
+        } else {
+            ++gBlWakeVisCount;
+            if (gBlWakeVisCount == 1u) {
+                gBlWakeFirstVisAt = mach_absolute_time();
+                IOLockWakeup(gPanelLock, &gPanelRequested, false);
+            } else {
+                gBlWakeHold = false;
+                __atomic_store_n(&gBlWakePendingAtomic, 0u, __ATOMIC_RELEASE);
+                target = gBlWakeTarget;
+                vis = gBlWakeVisCount;
+                blk = gBlWakeBlackCount;
+                dtTicks = mach_absolute_time() - gBlWakeAt;
+                gBlReq = 0x80000000u | target;
+                IOLockWakeup(gPanelLock, &gPanelRequested, false);
+                released = true;
+            }
+        }
+    }
+    IOLockUnlock(gPanelLock);
+
+    if (released) {
+        IOLog("HOUJI-BL: wake-frame release target=%u vis=%u blk=%u dt_ms=%llu\n",
+              target, vis, blk, (unsigned long long)ticksToMs(dtTicks));
+    }
+}
+
 extern "C" int houji_panel_try_set_properties(OSObject *obj)
 {
     if (!obj || !gPanelLock) return 0;
@@ -307,6 +472,40 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         gBlBootDeferred = 0x80000000u | level;
         IOLockUnlock(gPanelLock);
         IOLog("HOUJI-BL: boot-hold deferred fraction=%u -> level=%u\n", fraction, level);
+        return 1;
+    }
+    if (level == 0) {
+        gBlWakeHold = false;
+        gBlWakeRamping = false;
+        gBlWakeTarget = 0;
+        gBlWakeVisCount = 0;
+        gBlWakeFirstVisAt = 0;
+        __atomic_store_n(&gBlWakePendingAtomic, 0u, __ATOMIC_RELEASE);
+        gBlReq = 0x80000000u;
+        IOLockWakeup(gPanelLock, &gPanelRequested, false);
+        IOLockUnlock(gPanelLock);
+        IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", fraction, level);
+        return 1;
+    }
+    if (gBlWakeHold) {
+        gBlWakeTarget = level;
+        IOLockUnlock(gPanelLock);
+        IOLog("HOUJI-BL: wake-hold target=%u\n", level);
+        return 1;
+    }
+    if (gBlCur == 0) {
+        gBlWakeHold = true;
+        gBlWakeRamping = true;
+        gBlWakeTarget = level;
+        gBlWakeAt = mach_absolute_time();
+        gBlWakeFirstVisAt = 0;
+        gBlWakeVisCount = 0;
+        gBlWakeBlackCount = 0;
+        gBlReq = 0;
+        __atomic_store_n(&gBlWakePendingAtomic, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(gPanelLock, &gPanelRequested, false);
+        IOLockUnlock(gPanelLock);
+        IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
     gBlReq = 0x80000000u | level;

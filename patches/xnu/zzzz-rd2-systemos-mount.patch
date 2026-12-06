@@ -10,7 +10,7 @@ index 8bba078..4c5941e 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,1138 @@ static const char * init_programs[] = {
+@@ -7138,6 +7139,1298 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -295,6 +295,167 @@ index 8bba078..4c5941e 100644
 +	return houji_write_data_file(path, data, len, uid, gid, mode);
 +}
 +
++static int
++houji_ensure_dir(const char *path, uid_t uid, gid_t gid, mode_t mode)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int error = 0;
++
++	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
++		struct nameidata nd;
++		vnode_t dvp = NULLVP;
++		int tries = 0;
++
++		NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE,
++		    CAST_USER_ADDR_T(path), ctx);
++		nd.ni_cnd.cn_flags |= WILLBEDIR;
++		nd.ni_flag = NAMEI_COMPOUNDMKDIR;
++continue_lookup:
++		error = namei(&nd);
++		if (error == 0) {
++			dvp = nd.ni_dvp;
++			vp = nd.ni_vp;
++			if (vp == NULLVP) {
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_type, VDIR);
++				VATTR_SET(&va, va_uid, uid);
++				VATTR_SET(&va, va_gid, gid);
++				VATTR_SET(&va, va_mode, mode);
++				error = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++				if (error == EKEEPLOOKING && ++tries < 4) {
++					nd.ni_vp = vp;
++					goto continue_lookup;
++				}
++				if (error == 0 && vp != NULLVP) {
++					int uflags = 0;
++					if (vp->v_name == NULL) {
++						uflags |= VNODE_UPDATE_NAME;
++					}
++					if (vp->v_parent == NULLVP) {
++						uflags |= VNODE_UPDATE_PARENT;
++					}
++					if (uflags != 0) {
++						vnode_update_identity(vp, dvp,
++						    nd.ni_cnd.cn_nameptr,
++						    nd.ni_cnd.cn_namelen,
++						    nd.ni_cnd.cn_hash, uflags);
++					}
++				}
++			}
++			nameidone(&nd);
++			if (vp != NULLVP) {
++				vnode_put(vp);
++				vp = NULLVP;
++			}
++			if (dvp != NULLVP) {
++				vnode_put(dvp);
++			}
++		}
++		if (error == 0) {
++			error = vnode_lookup(path, 0, &vp, ctx);
++		}
++	}
++	if (error == 0 && vp != NULLVP) {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_WANTED(&va, va_mode);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		VATTR_SET(&va, va_mode, mode);
++		error = vnode_setattr(vp, &va, ctx);
++		vnode_put(vp);
++	}
++	vfs_context_rele(ctx);
++	return error;
++}
++
++static int
++houji_ensure_symlink(const char *linkpath, const char *target)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++	vnode_t dvp = NULLVP;
++	struct nameidata nd;
++	struct vnode_attr va;
++	char target_buf[256];
++	int error = 0;
++
++	if (vnode_lookup(linkpath, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++		vnode_put(vp);
++		vfs_context_rele(ctx);
++		return 0;
++	}
++	strlcpy(target_buf, target, sizeof(target_buf));
++	NDINIT(&nd, CREATE, OP_SYMLINK, LOCKPARENT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(linkpath), ctx);
++	error = namei(&nd);
++	if (error == 0) {
++		dvp = nd.ni_dvp;
++		vp = nd.ni_vp;
++		if (vp == NULLVP) {
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_type, VLNK);
++			VATTR_SET(&va, va_uid, 0);
++			VATTR_SET(&va, va_gid, 0);
++			VATTR_SET(&va, va_mode, 0755);
++			error = vnode_authattr_new(dvp, &va, 0, ctx);
++			if (error == 0) {
++				error = VNOP_SYMLINK(dvp, &vp, &nd.ni_cnd, &va,
++				    target_buf, ctx);
++			}
++			if (error == 0 && vp != NULLVP) {
++				int uflags = 0;
++				if (vp->v_name == NULL) {
++					uflags |= VNODE_UPDATE_NAME;
++				}
++				if (vp->v_parent == NULLVP) {
++					uflags |= VNODE_UPDATE_PARENT;
++				}
++				if (uflags != 0) {
++					vnode_update_identity(vp, dvp,
++					    nd.ni_cnd.cn_nameptr,
++					    nd.ni_cnd.cn_namelen,
++					    nd.ni_cnd.cn_hash, uflags);
++				}
++			}
++		}
++		nameidone(&nd);
++		if (vp != NULLVP) {
++			vnode_put(vp);
++		}
++		if (dvp != NULLVP) {
++			vnode_put(dvp);
++		}
++	}
++	vfs_context_rele(ctx);
++	return error;
++}
++
++static void
++houji_fix_timezone_and_fairplay(void)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	vnode_t vp = NULLVP;
++	int dir_err, link_err, shanghai_err, fp_err;
++
++	dir_err = houji_ensure_dir("/private/var/db/timezone", 0, 0, 0755);
++	link_err = houji_ensure_symlink("/private/var/db/timezone/zoneinfo",
++	    "/usr/share/zoneinfo.default");
++	fp_err = houji_ensure_dir("/private/var/mobile/Library/FairPlay",
++	    501, 501, 0755);
++	shanghai_err = vnode_lookup("/private/var/db/timezone/zoneinfo/Asia/Shanghai",
++	    0, &vp, ctx);
++	if (shanghai_err == 0 && vp != NULLVP) {
++		vnode_put(vp);
++	}
++	vfs_context_rele(ctx);
++	printf("HOUJI-TZ: dir=%d link=%d shanghai=%d fpdir=%d\n",
++	    dir_err, link_err, shanghai_err, fp_err);
++}
++
 +static void
 +houji_apply_data_tweaks(void)
 +{
@@ -306,12 +467,10 @@ index 8bba078..4c5941e 100644
 +	    "<key>com.apple.CommCenterMobileHelper</key><true/>"
 +	    "<key>com.apple.CommCenterRootHelper</key><true/>"
 +	    "<key>com.apple.searchd</key><true/>"
-+	    "<key>com.apple.assetsd</key><true/>"
 +	    "<key>com.apple.accessibility.axassetsd</key><true/>"
 +	    "<key>com.apple.accessoryupdaterd</key><true/>"
 +	    "<key>com.apple.voicemail.vmd</key><true/>"
 +	    "<key>com.apple.bluetoothd</key><true/>"
-+	    "<key>com.apple.fairplayd.H2</key><true/>"
 +	    "</dict></plist>\n";
 +	static const char purplebuddy[] = HOUJI_PLIST_HEADER
 +	    "<plist version=\"1.0\"><dict>"
@@ -410,6 +569,7 @@ index 8bba078..4c5941e 100644
 +	    "62339402-23CD-44D6-A850-53E6216F1EBC1/"
 +	    ".com.apple.mobile_container_manager.metadata.plist",
 +	    container_meta, sizeof(container_meta) - 1, 0, 0, 0644);
++	houji_fix_timezone_and_fairplay();
 +	printf("HOUJI-DATA-TWEAK: post-Setup state applied\n");
 +}
 +
@@ -1149,7 +1309,7 @@ index 8bba078..4c5941e 100644
  void
  load_init_program(proc_t p)
  {
-@@ -7183,6 +8316,23 @@ load_init_program(proc_t p)
+@@ -7183,6 +8476,23 @@ load_init_program(proc_t p)
  	}
  #endif
  

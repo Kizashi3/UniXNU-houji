@@ -74,7 +74,7 @@ new file mode 100644
 index 0000000..494ce9a
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWeakStubs.cpp
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +#include <stdint.h>
 +class OSObject;
 +extern "C" {
@@ -88,6 +88,8 @@ index 0000000..494ce9a
 +__attribute__((weak)) void houji_panel_frame_presented(uint64_t, uint64_t) {}
 +__attribute__((weak)) int houji_panel_try_set_properties(OSObject *) { return 0; }
 +__attribute__((weak)) void houji_panel_boot_ui_ready(void) {}
++__attribute__((weak)) int houji_panel_wake_pending(void) { return 0; }
++__attribute__((weak)) void houji_panel_wake_frame(uint64_t, int) {}
 +__attribute__((weak)) void houji_phasegov_tick(void) {}
 +__attribute__((weak)) void houji_dvfs_touch(void) {}
 +__attribute__((weak)) int native_ufs_fill2(unsigned long, unsigned long) { return 1; }
@@ -158,7 +160,7 @@ new file mode 100644
 index 0000000..7d379ac
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2280 @@
+@@ -0,0 +1,2369 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -206,6 +208,8 @@ index 0000000..7d379ac
 +extern "C" void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 +extern "C" int houji_panel_try_set_properties(OSObject *obj);
 +extern "C" void houji_panel_boot_ui_ready(void);
++extern "C" int houji_panel_wake_pending(void);
++extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible);
 +extern "C" void houji_phasegov_tick(void);
 +extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
@@ -1011,6 +1015,60 @@ index 0000000..7d379ac
 +	return true;
 +}
 +
++/* Fast non-black frame detector used ONLY while houji_panel_wake_pending() != 0
++ * (a few frames during lock->wake transition). Samples status bar, Lock Screen
++ * clock/date, wallpaper, and bottom controls; returns true on >= 2 visible pixels. */
++static bool
++houjiSurfaceHasVisiblePixels(SweetSurface *s)
++{
++	if (!s || !s->memory || s->pixelFormat != SWEET_FB_FORMAT_BGRA ||
++	    s->width < 16u || s->height < 16u || s->bytesPerRow < s->width * 4u ||
++	    s->elementWidth != 1u || s->elementHeight != 1u) {
++		return false;
++	}
++	const uint64_t endOff = (uint64_t)s->offset + (uint64_t)(s->height - 1u) * s->bytesPerRow + (uint64_t)s->width * 4ULL;
++	if (endOff > s->memory->getLength()) {
++		return false;
++	}
++	const uintptr_t base = s->kernelAddress();
++	if (base == 0) {
++		return false;
++	}
++	unsigned nonBlack = 0;
++	if (s->width == 1200u && s->height == 2670u) {
++		static const uint32_t kRows[] = { 100u, 320u, 420u, 500u, 580u, 900u, 1335u, 1800u, 2200u, 2500u };
++		static const uint32_t kCols[] = { 120u, 280u, 380u, 460u, 540u, 600u, 660u, 740u, 840u, 960u, 1080u };
++		for (unsigned r = 0; r < sizeof(kRows) / sizeof(kRows[0]); ++r) {
++			const uint32_t *row = reinterpret_cast<const uint32_t *>(
++			    base + s->offset + (uint64_t)kRows[r] * s->bytesPerRow);
++			for (unsigned c = 0; c < sizeof(kCols) / sizeof(kCols[0]); ++c) {
++				const uint32_t px = row[kCols[c]];
++				if (((px >> 16) & 0xffu) > 6u || ((px >> 8) & 0xffu) > 6u || (px & 0xffu) > 6u) {
++					if (++nonBlack >= 2u) {
++						return true;
++					}
++				}
++			}
++		}
++		return false;
++	}
++	for (unsigned r = 0; r < 8u; ++r) {
++		const uint32_t y = ((r * 2u + 1u) * s->height) / 16u;
++		const uint32_t *row = reinterpret_cast<const uint32_t *>(
++		    base + s->offset + (uint64_t)y * s->bytesPerRow);
++		for (unsigned c = 0; c < 8u; ++c) {
++			const uint32_t x = ((c * 2u + 1u) * s->width) / 16u;
++			const uint32_t px = row[x];
++			if (((px >> 16) & 0xffu) > 6u || ((px >> 8) & 0xffu) > 6u || (px & 0xffu) > 6u) {
++				if (++nonBlack >= 2u) {
++					return true;
++				}
++			}
++		}
++	}
++	return false;
++}
++
 +class IOMobileFramebufferUserClient;
 +
 +class AppleCLCD : public IOMobileFramebuffer {
@@ -1673,6 +1731,18 @@ index 0000000..7d379ac
 +		}
 +	}
 +
++	const bool wakeCheck = (houji_panel_wake_pending() != 0);
++	bool wakeVisible = false;
++	if (wakeCheck) {
++		for (unsigned L = 0; L < SWEET_FB_LAYERS; ++L) {
++			if ((mask & (1u << L)) && frame.surfaces[L] && frame.surfaces[L] != fScanout &&
++			    houjiSurfaceHasVisiblePixels(frame.surfaces[L])) {
++				wakeVisible = true;
++				break;
++			}
++		}
++	}
++
 +	/* Stage 3B Fast Path: Zero-Copy SM8650 DPU Direct Scanout for full-panel single-layer BGRA.
 +	 * Mode 1 = always direct; Mode 2 = Smart Hybrid (direct for normal pages, auto Stage 3A 4-buffer
 +	 * async copy with 24-frame hysteresis whenever heavy Control Center blur exceeds fHybridFenceUs). */
@@ -1747,7 +1817,10 @@ index 0000000..7d379ac
 +				}
 +				IOLockUnlock(fLock);
 +				releaseFrameSurfaces(frame);
-+				houji_panel_frame_presented(started, 0ULL);
++				houji_panel_frame_presented(started, 1200ULL * 2670ULL * 4ULL);
++				if (wakeCheck) {
++					houji_panel_wake_frame(started, wakeVisible ? 1 : 0);
++				}
 +				if (releaseBootBl) {
 +					fBootBlReleased = true;
 +					houji_panel_boot_ui_ready();
@@ -1867,6 +1940,9 @@ index 0000000..7d379ac
 +	while (elapsed > maximum && !__atomic_compare_exchange_n(&houji_fb_max_present_ticks,
 +	    &maximum, elapsed, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 +	houji_panel_frame_presented(started, copied);
++	if (wakeCheck) {
++		houji_panel_wake_frame(started, wakeVisible ? 1 : 0);
++	}
 +	if (releaseBootBl) {
 +		fBootBlReleased = true;
 +		houji_panel_boot_ui_ready();
@@ -2090,6 +2166,18 @@ index 0000000..7d379ac
 +		}
 +	}
 +
++	const bool wakeCheck = (houji_panel_wake_pending() != 0);
++	bool wakeVisible = false;
++	if (wakeCheck) {
++		for (unsigned L = 0; L < SWEET_FB_LAYERS; ++L) {
++			if ((mask & (1u << L)) && frame.surfaces[L] && frame.surfaces[L] != fScanout &&
++			    houjiSurfaceHasVisiblePixels(frame.surfaces[L])) {
++				wakeVisible = true;
++				break;
++			}
++		}
++	}
++
 +	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * layer);
 +		const uint8_t *a = rec + 0x64 + 16 * layer;
@@ -2224,6 +2312,9 @@ index 0000000..7d379ac
 +
 + __asm__ volatile("dsb sy":::"memory"); /* all scanout stores before retirement */
 + houji_panel_frame_presented(started, copied);
++ if (wakeCheck) {
++  houji_panel_wake_frame(started, wakeVisible ? 1 : 0);
++ }
 + if (!fBootBlReleased && copied > 0) {
 +  if (++fBootBlChecks >= 4u) {
 +   fBootBlReleased = true;
