@@ -66,3 +66,11 @@ Qualcomm ABL (fastboot boot 纯内存加载)
   - `win[0]`：合并后的只读 APFS 系统根卷（`OS + Cryptex1,SystemOS + Cryptex1,AppOS`）。
   - `win[1]`：`225 GiB` 可写持久 APFS Data 卷（用户数据、配置与无线凭证持久化）。
 - 日常仅通过纯内存 `fastboot boot` 切换启动镜像，不修改物理 `boot` 分区与 UFS 持久化窗口，保障随时一键回滚。
+
+---
+
+## 五、从零组装与 UEFI WCN7850 交接
+
+- **WCN7850 UEFI -> XNU 交接**：完整 168 字节 v5 报告头与 10 路供电硬件表位于 [uefi/houji-wifi-handoff/](../../uefi/houji-wifi-handoff/README.md)，通过 `scripts/stage-houji-darwinboot.py` 注入 `DarwinBoot.c`。
+- **完整生产级 ADT**：`scripts/make-houji-adt.py --mode full` 直接从用户自备的 20H392 `DeviceTree.d22ap.im4p` 导入 `/product` 节点并构建完整 8 核 + WCN7850 + `GpuAddon` + `ramoops` 拓扑。
+- **启动参数模板与零基打包**：已验证的 `p3w-4` 完整参数固化在 [configs/unixnu.toml.template](../../configs/unixnu.toml.template)（`914 B < 1024 B`），配合 `scripts/build-houji-trustcache.py` 与 `scripts/build-houji-bootimg.py` 可不依赖任何预建基础镜像完成组装。

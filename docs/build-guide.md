@@ -125,22 +125,42 @@ python3 scripts/fetch-ipsw-members.py \
   --member "087-86715-047.dmg=391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608"
 ```
 
-### 1.4 UEFI 基础镜像、设备树（DTB）与 ADT
+### 1.4 UEFI 固件、DarwinBoot WCN7850 交接、完整 ADT 与 TrustCache
 
-- **Mu-Silicium UEFI**：按照 [UniXNU UEFI 固件文档](https://unixnu.com/zh/porting/uefi-firmware) 构建包含 `DarwinBoot`、`HoujiInitrdDxe`（配置固定 FAT Payload CRC32）与 ARM64 `BootShim` 的 Xiaomi 14 基础 `boot.img`，并使用从原厂刷机包提取的 `houji.dtb`。可选地通过 `./scripts/apply-uefi-log-qr.sh ../UniXNU` 应用 UEFI 日志落盘补丁。
-- **生成 `houji` ADT**：
+1. **接入 Xiaomi 14 WCN7850 UEFI 交接与构建 DarwinBoot / UEFI**：
+   - 将本仓库的 `HoujiWifiBindAdt()` 交接钩子写入 `UniXNU/drivers/DarwinBoot/DarwinBoot.c`：
 
-```bash
-python3 scripts/make-houji-adt.py \
-  --output .cache/firmware/houji.adt \
-  --dram-size 0x10000000 \
-  --owned-memory-size 0x10000000 \
-  --cpu-count 8 \
-  --psci-method smc \
-  --trust-cache \
-  --panic-base 0xA7000000 \
-  --panic-size 0x400000
-```
+   ```bash
+   python3 scripts/stage-houji-darwinboot.py ../UniXNU/drivers/DarwinBoot
+   ```
+
+   - 按 [uefi/houji-wifi-handoff/README.md](../uefi/houji-wifi-handoff/README.md) 与 [houji-wcn7850-board.json](../uefi/houji-wifi-handoff/houji-wcn7850-board.json) 在 Mu-Silicium `Platforms/Xiaomi/houjiPkg` 中接入 10 路 SM8650 供电（含 `ldok6` `vdd-wlan-ant-share`）与 `F5B737F6-3B39-438D-84C0-17CB11070003` v5 协议，编译产出 `SILICIUM_UEFI.fd`（`0x300000 B`）、352 B `BootShim.bin`、`BOOTAA64.EFI` 与 `DarwinBoot.efi`。
+   - 可选：通过 `./scripts/apply-uefi-log-qr.sh ../UniXNU` 应用 UEFI FAT 日志与二维码标记补丁，或使用 `scripts/patch-uefi-darwinboot.py` / `scripts/repack-uefi-kernel.py` 局部更新 UEFI 固件卷。
+
+2. **从 Apple 20H392 IPSW 提取 D22AP DeviceTree 与官方 TrustCaches**（本地 `.cache/firmware/ipsw/20H392/`）：
+
+   ```bash
+   python3 scripts/fetch-ipsw-members.py \
+     --out-dir .cache/firmware/ipsw/20H392 \
+     --member "Firmware/all_flash/DeviceTree.d22ap.im4p" \
+     --member "Firmware/087-86698-044.dmg.trustcache" \
+     --member "Firmware/087-86593-047.dmg.trustcache" \
+     --member "Firmware/087-86715-047.dmg.trustcache"
+   ```
+
+3. **生成完整 `p3w-4` 生产级 ADT（含 D22AP `/product`、8 核、WCN7850、GpuAddon 与 `ramoops`）**：
+
+   ```bash
+   UNIXNU_UNIQUE_CHIP_ID=<你的8位十六进制平台种子> \
+   python3 scripts/make-houji-adt.py \
+     --mode full \
+     --apple-devicetree .cache/firmware/ipsw/20H392/DeviceTree.d22ap.im4p \
+     --dram-size 0x200000000 \
+     --cpu-count 8 \
+     --panic-base 0xA7000000 \
+     --panic-size 0x400000 \
+     --output .cache/firmware/houji.adt
+   ```
 
 > 平台唯一种子 `UNIXNU_UNIQUE_CHIP_ID`（8 位十六进制）仅在构建者本地或个人 Fork 的私密 Secret 中提供，**绝不写入任何仓库文件**。
 
@@ -196,9 +216,60 @@ Xiaomi 14 `houji` 在 `userdata` 分区尾部的 `SHNGROOT` 保留区内划分�
 > - 持久化 Data 卷绑定的是首次初始化生成的 APFS 卷身份与内容，而非仅凭 UUID 可重新合成。请在本机妥善备份原始 Data 种子；Actions 产物仅保留 3 天，不能当作长期备份。
 > - 仅在首次部署或有意重做持久化介质时，才在 TWRP 环境下按 `SHNGROOT` 几何偏移写入 `win[0]` / `win[1]`；日常内核、显示、GPU、温控与 Wi-Fi 迭代**完全无需触碰 UFS 分区**。
 
+### 生成 `SHNGROOT` 4 KiB 头部并规划 TWRP 写入
+
+将合并得到的 `merged-root.raw` 与稀疏种子 `owner-data-225g.hjsprs.gz` 交给 [scripts/deploy-shngroot-userdata.py](../scripts/deploy-shngroot-userdata.py)，自动计算精确偏移（`OS` 位于 `1 MiB`，`Data` 位于 `align4k(1 MiB + len(OS))`）、校验 `RootLayout.h` 全部约束并生成 `shngroot-header.bin` 与 TWRP 写入命令：
+
+```bash
+python3 scripts/deploy-shngroot-userdata.py plan-twrp \
+  --os-image .cache/artifacts/merged-root/merged-root.raw \
+  --data-hjsprs .cache/artifacts/data-seed/owner-data-225g.hjsprs.gz \
+  --out-dir out/shngroot-plan
+```
+
+在 TWRP 中按生成的 `shngroot-plan.json` 顺序写入 `win[0]`（`merged-root.raw`）、通过 [scripts/restore-hjsprs-data.py](../scripts/restore-hjsprs-data.py) 直接稀疏展开写入 `win[1]`（无需在宿主机生成 225 GiB 实文件），最后写入 4096 字节的 `shngroot-header.bin` 到 `userdata` 偏移 `0`。
+
+
 ---
 
 ## 阶段 5：组装纯内存启动镜像与宿主机门禁
+
+本仓库同时提供**从零组装完整启动镜像**（无需任何预建基础镜像）与**基于已有基础镜像快速迭代**两种方式：
+
+### 方式 A：从零构建 TrustCache、FAT Payload 与完整 Android 启动镜像
+
+1. **从零合并 `kernel.macho.trustcache`**（Apple Static + SystemOS + AppOS + 用户态 GPU CDHashes）：
+
+```bash
+python3 scripts/build-houji-trustcache.py \
+  --module .cache/firmware/ipsw/20H392/087-86698-044.dmg.trustcache \
+  --module .cache/firmware/ipsw/20H392/087-86593-047.dmg.trustcache \
+  --module .cache/artifacts/userland/cryptex-app.trustcache \
+  --cdhashes-json .cache/artifacts/userland/cdhashes.json \
+  --out out/kernel.macho.trustcache
+```
+
+2. **使用已验证 `configs/unixnu.toml.template` 从零生成完整启动镜像**（自动格式化 `176 MiB` FAT32 卷、打包 Android v0 头部、GF(2) 修正 CRC32 并执行宿主机门禁）：
+
+```bash
+python3 scripts/build-houji-bootimg.py \
+  --bootshim .cache/firmware/uefi/BootShim.bin \
+  --uefi-fd .cache/firmware/uefi/SILICIUM_UEFI.fd \
+  --dtb .cache/firmware/uefi/houji.dtb \
+  --bootaa64 .cache/firmware/uefi/BOOTAA64.EFI \
+  --darwinboot .cache/firmware/uefi/DarwinBoot.efi \
+  --kernel out/staged/kernel-with-fw.macho \
+  --adt .cache/firmware/houji.adt \
+  --trustcache out/kernel.macho.trustcache \
+  --gpuaddon .cache/artifacts/userland/houji-m2v2303.gpuaddon \
+  --config-template configs/unixnu.toml.template \
+  --payload-crc 0525501f \
+  --tag custom-r1 \
+  --keep-alive \
+  --output out/boot-houji-custom.img
+```
+
+### 方式 B：基于本机已构建的基础 UEFI 镜像执行 7 步打包（含内核后置修补）
 
 将阶段 2 下载的内核目录（含 `kernel.macho`）、阶段 3 下载的用户态目录（含 `houji-m2v2303.gpuaddon`、`cdhashes.json`、`cryptex-app.trustcache`），连同阶段 1 准备的本地基础 UEFI 镜像、`houji.adt` 与 `houji-wcn7850.gwfw`，传入 `scripts/package-houji-m2v-image.py`：
 
@@ -209,6 +280,8 @@ python3 scripts/package-houji-m2v-image.py \
   --base-image .cache/firmware/houji-uefi-base.img \
   --adt .cache/firmware/houji.adt \
   --fw-pack .cache/firmware/wifi-pack/houji-wcn7850.gwfw \
+  --config-template configs/unixnu.toml.template \
+  --config-template configs/unixnu.toml.template \
   --payload-crc 0525501f \
   --output-image out/boot-houji-custom.img \
   --tag custom-r1 \
@@ -255,6 +328,9 @@ fastboot boot out/boot-houji-custom.img
 ```bash
 # 1. UniXNU 仓库合规门禁（零二进制、零专有固件、零他板残留）
 python3 scripts/verify-houji-compliance.py
+python3 scripts/build-houji-trustcache.py --selftest
+python3 scripts/restore-hjsprs-data.py selftest
+python3 scripts/deploy-shngroot-userdata.py selftest
 
 # 2. SM8650 温控策略与 CPU/GPU DVFS 宿主机单元测试
 cc -O2 -Wall -Wextra -Werror -I package-gpu package-gpu/tests/houji_thermal_host.c -o /tmp/houji_thermal_host && /tmp/houji_thermal_host

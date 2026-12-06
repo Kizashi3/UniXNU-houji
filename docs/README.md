@@ -49,7 +49,8 @@ UniXNU-houji/
 │   └── data-seed-225g.yml          # 225 GiB 稀疏 APFS Data 种子构建与 fsck_apfs 校验
 ├── ci-hooks/                       # NativeAES 构造/析构基类绑定改写钩子
 ├── configs/
-│   └── houji_defconfig             # houji 内核构建开关配置
+│   ├── houji_defconfig             # houji 内核构建开关配置
+│   └── unixnu.toml.template        # 已验证 p3w-4 完整 DarwinBoot 配置与 < 1024 B 启动参数模板
 ├── docs/                           # 本技术文档目录
 ├── package-gpu/                    # Adreno 750 电源/命令/发布、CPU/GPU DVFS、TSENS 温控与宿主机单测
 ├── patches/
@@ -61,6 +62,8 @@ UniXNU-houji/
 ├── scripts/                        # 驱动构建、ADT 生成、IPSW 成员流式拉取、固件打包、镜像组装与合规校验脚本
 ├── targets/
 │   └── iphone16.json               # iOS 16.7.16 (20H392 / iPhone10,3 / d22ap) 目标系统身份描述
+├── uefi/
+│   └── houji-wifi-handoff/         # Xiaomi 14 WCN7850 UEFI -> XNU PCIe 交接头文件与 10 路供电硬件表
 └── vendor/
     ├── drivers/
     │   ├── HoujiFramebuffer/       # 120 Hz 显示桥接与现代背光初始化驱动

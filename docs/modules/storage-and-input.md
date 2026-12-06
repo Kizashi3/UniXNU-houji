@@ -36,3 +36,8 @@
 ### 键盘几何适配
 
 - 配合 `1200 × 2670` 屏幕比例，内核对 `UIKitCore` 键盘变换进行几何校正（`400 × 890` 逻辑布局），使系统键盘在锁屏密码、Wi-Fi 密码与 Safari 输入框内显示完整、键位精确对准。
+
+### `SHNGROOT` 介质头与 `HJSPRS01` 稀疏部署工具
+
+- [scripts/deploy-shngroot-userdata.py](../../scripts/deploy-shngroot-userdata.py)：按 `vendor/drivers/NativeUfs/RootLayout.h` 逐字节生成并校验 `4096 B` `SHNGROOT` 头部（含双窗口偏移、512 B 扇区属性与尾部 SHA-256），并输出 TWRP 写入方案。
+- [scripts/restore-hjsprs-data.py](../../scripts/restore-hjsprs-data.py)：校验并稀疏展开 `owner-data-225g.hjsprs.gz`（逐块 SHA-256 校验，支持本地稀疏文件展开与 TWRP 块设备直接偏移写入）。
