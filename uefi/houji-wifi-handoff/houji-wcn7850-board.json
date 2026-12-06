@@ -1,0 +1,79 @@
+{
+  "board": "Xiaomi 14 (houji)",
+  "soc": "Qualcomm SM8650 (Pineapple)",
+  "wifi_chip": "Qualcomm WCN7850 (CNSS Kiwi)",
+  "pci_vendor_id": "0x17cb",
+  "pci_device_id": "0x1107",
+  "pcie_root_complex": 0,
+  "handoff_protocol_guid": "F5B737F6-3B39-438D-84C0-17CB11070003",
+  "handoff_protocol_version": 5,
+  "handoff_adt_property": "/device-tree/chosen/houji-wifi-pcie",
+  "handoff_adt_bytes": 168,
+  "handoff_placeholder_magic": "HWF1",
+  "pcie_registers": {
+    "parf": [
+      "0x01c00000",
+      "0x3000"
+    ],
+    "phy": [
+      "0x01c06000",
+      "0x2000"
+    ],
+    "pcie_sm": [
+      "0x01d07000",
+      "0x7000"
+    ],
+    "dm_core": [
+      "0x60000000",
+      "0xf1d"
+    ],
+    "elbi": [
+      "0x60000f20",
+      "0xa8"
+    ],
+    "iatu": [
+      "0x60001000",
+      "0x1000"
+    ],
+    "conf": [
+      "0x60100000",
+      "0x100000"
+    ]
+  },
+  "pcie_memory_window": [
+    "0x60300000",
+    "0x3d00000"
+  ],
+  "iommu_msi_streams": {
+    "root": "0x1400",
+    "endpoint": "0x1401"
+  },
+  "gpio_pins": {
+    "wlan-en-gpio": 16,
+    "qcom,bt-en-gpio": 17,
+    "qcom,sw-ctrl-gpio": 18,
+    "qcom,wlan-sw-ctrl-gpio": 19,
+    "perst-gpio": 94,
+    "qcom,pcie-clkreq-gpio": 95,
+    "wake-gpio": 96
+  },
+  "power_rails_order": [
+    "ldob15",
+    "ldoc3",
+    "smpi4",
+    "smpc2",
+    "smpc3",
+    "smpc6",
+    "smpc1",
+    "ldoi1",
+    "ldoi3",
+    "ldok6"
+  ],
+  "houji_specific_rail": {
+    "resource": "ldok6",
+    "consumer": "vdd-wlan-ant-share",
+    "note": "Raise antenna-share regulator last before asserting WLAN_EN (GPIO 16); total 10 rails -> rail mask 0x3ff."
+  },
+  "phy_sequence_sha256": "980eb829648394dc1b8969a0cdc436bba3be9717cb455b08fb6c08d5ae3592ff",
+  "inherited_fastpath_note": "When UEFI enables the 10 SM8650 power rails and PCIe0 clocks while WLAN_EN/PERST reflect inherited active state, skip destructive PHY reset and report version=5 (stage=16 link-up or stage=18 XNUL post-resource fastpath). HoujiWiFi in XNU accepts both stage=16 and stage=18 v5 reports and completes link training if mode==2."
+}

@@ -1,0 +1,44 @@
+# Xiaomi 14 (houji / SM8650) verified iOS 16.7.16 (20H392) DarwinBoot configuration template.
+# Placeholders substituted by scripts/build-houji-bootimg.py or scripts/package-houji-m2v-image.py:
+#   __HOUJI_ROUND__      Run identifier tag (e.g. houji-m2v2303-p3w4-clean)
+#   __HOUJI_AUTOREBOOT__ Auto-reboot timer in seconds (0 = interactive keep-alive)
+#   __GPU_PRIME__        0 (recommended default) or 1
+#
+# IMPORTANT: The rendered `args` string MUST stay strictly under 1024 ASCII bytes
+# (DarwinBoot / XNU hard boot-args ceiling).
+version = 1
+
+[boot]
+timeout = 10
+default = "xnu"
+rotate = 0
+fallback_timeout = 0
+
+[kits]
+autoload = false
+
+[ui]
+title = "Xiaomi 14 (houji) - iOS 16"
+
+[[entry]]
+id = "xnu"
+title = "Start iOS 16.7"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "-v debug=0x14e houji-round=__HOUJI_ROUND__ houji-sample=Preferences,configd houji-native-touch=1 cpus=8 armcpu-self-ipi=1 sheng-smp=1 sheng-smp-gic=1 smp=1 smp-gic=1 houji-sys-pid=0 sheng-pmgr=2 rd=md0 ufs-md=1 ramdisk-reserve=96 unixnu-aes=1 msgbuf=0x800000 nvdedup=1 houji_hid=1 cs_integrity_skip=1 cs_blob_lax=1 amfi_get_out_of_my_way=1 srcache=1 sheng-log=1 houji-fb-test=0 houji-sweet-display=1 houji-legacy-diag=1 houji-legacy-display=1 houji-legacy-publish=0 wdt=-1 wdt_test=no_user_checkin houji-autoreboot=__HOUJI_AUTOREBOOT__ houji-bcb=recovery houji-keyevents=1 houji-legacy-cpu=0 houji-legacy-sync-cpu=0 sweetfb_noconsole=1 houji-touchprobe=1 houji-touchdma=1 houji-bootui=1 houji-hid-input=1 houji-pmic-buttons=1 houji-battery-mode=2 houji-ld-bind=1 houji-launchd-bind=1 gpu-timeline=0 nx769j-gpu=11 nx769j-quiet=1 houji_fb_gpu_sync=0 houji_fb_gpu_cache=0 houji-panel-power=1 houji-extensions-bind=2 gpu-prime=__GPU_PRIME__"
+
+[[entry]]
+id = "restart"
+title = "Restart phone"
+type = "action"
+action = "reset"
+
+[[entry]]
+id = "shutdown"
+title = "Power off phone"
+type = "action"
+action = "shutdown"
+
+[[driver]]
+path = "Payloads/DarwinBoot.efi"
+connect = false
