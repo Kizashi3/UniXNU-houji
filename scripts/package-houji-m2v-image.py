@@ -420,6 +420,7 @@ def main() -> int:
     ap.add_argument("--adt", type=Path, required=True, help="Generated Houji Apple Device Tree (.adt)")
     ap.add_argument("--fw-pack", type=Path, required=True, help="Locally built WCN7850 firmware pack (houji-wcn7850.gwfw)")
     ap.add_argument("--payload-crc", default="0525501f", help="Expected UEFI HoujiInitrdDxe FAT payload CRC32 hex")
+    ap.add_argument("--config-template", type=Path, default=None, help="Optional configs/unixnu.toml.template to render instead of rewriting existing unixnu.toml")
     ap.add_argument("--output-image", type=Path, required=True, help="Destination boot image path")
     ap.add_argument("--tag", required=True, help="houji-round=<tag> run identifier")
     ap.add_argument("--keep-alive", action="store_true", help="Set houji-autoreboot=0 for interactive sessions")
@@ -505,7 +506,17 @@ def main() -> int:
             with PyFatFS(str(image), offset=fat_offset, read_only=False, preserve_case=True) as fat:
                 old_trust = fat.readbytes(TRUST_PATH)
                 new_trust = append_trustcache_module(old_trust, hex_hashes, extra_raw_modules=extra_tc_modules)
-                old_cfg = fat.readbytes(CONFIG_PATH)
+                if args.config_template:
+                    ar = "0" if args.keep_alive else str(args.autoreboot if args.autoreboot is not None else 360)
+                    tpl = (
+                        args.config_template.read_text(encoding="utf-8")
+                        .replace("__HOUJI_ROUND__", args.tag)
+                        .replace("__HOUJI_AUTOREBOOT__", ar)
+                        .replace("__GPU_PRIME__", str(args.gpu_prime))
+                    )
+                    old_cfg = tpl.encode("utf-8")
+                else:
+                    old_cfg = fat.readbytes(CONFIG_PATH)
                 new_cfg, new_args = rewrite_unixnu_toml(
                     old_cfg, args.tag, args.keep_alive, args.gpu_prime, args.extra_boot_arg, args.autoreboot
                 )
