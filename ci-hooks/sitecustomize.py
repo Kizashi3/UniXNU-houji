@@ -1,3 +1,4 @@
+# UniXNU-houji CI build hook: bind NativeAES base entry points to kernel IOService.
 """Rewrite generated NativeAES bindings at write time, whatever script produces them.
 
 The build assembles its own build-native-aes-bindings.py inside out/houji/tree and derives
