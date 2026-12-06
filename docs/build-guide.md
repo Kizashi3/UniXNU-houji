@@ -11,6 +11,27 @@
 
 ---
 
+## 快捷方式：Fork + GitHub Actions 一键出包（推荐）
+
+参照 [UniXNU 设备打包脚本规范](https://unixnu.com/zh/porting/packaging)，你无需手动提取原厂固件或拼接多个构建产物，只需通过个人 Fork 运行 **`.github/workflows/package.yml`** 即可一次性拿到本机专属的 `boot.img`、`payload.img`、`kernel.macho` 与 `package.manifest.json`：
+
+1. **Fork 本仓库**至你的个人 GitHub 账号；
+2. 在 Fork 仓库的 **Settings → Secrets and variables → Actions** 中添加 Secret：
+   - `UNIXNU_UNIQUE_CHIP_ID`：8 位十六进制设备平台种子（必填，仅编入你自己的镜像 ADT，切勿提交到任何仓库）；
+3. 在 **Actions → `package`** 中点击 **Run workflow**（默认构建 `os=16`，UEFI 源码仓默认拉取纯源码 [`Kizashi3/uefi-houji`](https://github.com/Kizashi3/uefi-houji)）；
+4. 工作流将并行执行：
+   - `preflight-firmware`：按 `board.toml` `[firmware.image]` 与 `[firmware.linux_firmware]` 并发分段拉取官方小米线刷包与 `linux-firmware`，现场解出 `uefi.img`、`houji.dtb`、Adreno 750 GPU 固件与 WCN7850 Wi-Fi 固件，并立即删除原线刷包；
+   - `uefi`：检出纯源码 `Kizashi3/uefi-houji`，由 `scripts/import-houji-uefi.py` 现场生成高通 DXE `.inf` 包装与 `GpuZapAssets.h`，编译 `BootShim.bin`、`SILICIUM_UEFI.fd`、`DarwinBoot.efi` 与 `BOOTAA64.EFI`；
+   - `kernel`：复用 `houji-kernel.yml` 构建完整 XNU 内核；
+   - `userland`：复用 `houji-m2v-userland.yml` 构建 120 Hz Metal→Vulkan 图形栈与 `NGPUADD2`；
+   - `pack`：执行 `scripts/package.sh`（`deps → preflight → patches → build → pack → verify`），校验内核命令行 `< 1000 B`、`boot.img <= boot_partition_bytes` 与 `package.manifest.json` 完整性；
+5. 下载有效期 1 天的私有产物 `images-16`，随即运行 `gh run delete <run-id>` 删除该次运行记录。
+
+> 本地离线预检：`scripts/package.sh --check` 可在不启动构建的情况下校验 `board.toml`、配置选择与补丁顺序。
+> 首次刷机前仍需先通过 `merged-root.yml` 与 `data-seed-225g.yml` 完成一次性 `userdata` 写入（详见下文阶段 4）。
+
+---
+
 ## 总体构建流水线
 
 ```text

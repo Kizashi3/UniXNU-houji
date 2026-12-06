@@ -91,6 +91,18 @@ iOS 16 Userland / SpringBoard (Metal → metal2vulkan → Turnip Darwin)
 
 能够启动并运行具备硬件加速与温控闭环的 iOS 桌面属于阶段性移植里程碑，不代表可作为日常主力系统使用。
 
+### 一键出包（Fork + GitHub Actions）
+
+本仓库已参照 [UniXNU 设备打包规范](https://unixnu.com/zh/porting/packaging) 接入 TOML 驱动的一键打包脚本（`scripts/package.sh` + `.github/workflows/package.yml`），搭配纯源码 UEFI 仓库 [`Kizashi3/uefi-houji`](https://github.com/Kizashi3/uefi-houji) 使用，零版权二进制入库：
+
+1. **Fork 本仓库**至你的个人 GitHub 账号；
+2. 在 Fork 仓库的 **Settings → Secrets and variables → Actions** 中新增 Repository Secret `UNIXNU_UNIQUE_CHIP_ID`（本机 8 位十六进制平台种子，镜像会将其编入 ADT，仅对本机有效）；
+3. 进入 **Actions → `package` → Run workflow**，保持默认参数点击运行；
+4. 构建完成后下载有效期 1 天的私有产物 `images-16`（内含 `boot.img`、`payload.img`、`kernel.macho` 与 `package.manifest.json`），随后立即删除该次运行记录（`gh run delete <run-id>`）；
+5. 在完成一次性 `userdata` 部署（`merged-root` 与 `data-seed-225g`）后，使用 `fastboot boot boot.img` 启动。
+
+> 固件输入由 `board.toml` 的 `[firmware.image]` 与 `[firmware.linux_firmware]` 钉住官方源，CI 并发分段下载校验、提取所需输入后立即删除源包；本地构建亦可执行 `scripts/package.sh --check` 进行离线自检。
+
 ### 构建指南与技术文档
 
 本仓库严格遵循 UniXNU 规范，**不分发** Apple IPSW、系统根卷、Data 种子、Qualcomm 固件或预编译 `boot.img`。如需基于本仓库从零复现构建，或深入了解各子系统实现，请查阅 `docs/` 目录：
@@ -105,6 +117,7 @@ iOS 16 Userland / SpringBoard (Metal → metal2vulkan → Turnip Darwin)
 | 仓库 / 资料 | 用途 |
 | --- | --- |
 | [Kizashi3/UniXNU-houji](https://github.com/Kizashi3/UniXNU-houji) | Xiaomi 14 板级配置、XNU 补丁集、板级驱动、诊断工具与 CI 构建脚本 |
+| [Kizashi3/uefi-houji](https://github.com/Kizashi3/uefi-houji) | Xiaomi 14 纯源码 Mu-Silicium UEFI 固件树（零高通二进制，含 WCN7850 PCIe 与 DarwinBoot 交接） |
 | [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) | 上游通用构建框架、UEFI 引导包、OS Profile 与公共组件 |
 | [UniXNU 设备列表](https://github.com/UniXNU/UniXNU/blob/main/docs/devices/index.md) | 官方与社区设备移植索引 |
 | [UniXNU 文档](https://unixnu.com/) | 构建、引导、设备移植与日志分析文档 |
@@ -202,6 +215,18 @@ Key engineering areas include:
 
 Booting an accelerated, thermally managed desktop represents an engineering porting milestone rather than a daily-driver operating system release.
 
+### One-Click Packaging (Fork + GitHub Actions)
+
+Following the [UniXNU device packaging contract](https://unixnu.com/zh/porting/packaging), this repository provides a TOML-driven packaging pipeline (`scripts/package.sh` + `.github/workflows/package.yml`) paired with the pure-source UEFI repository [`Kizashi3/uefi-houji`](https://github.com/Kizashi3/uefi-houji), with zero copyrighted binaries committed to Git:
+
+1. **Fork this repository** to your personal GitHub account.
+2. Add repository secret `UNIXNU_UNIQUE_CHIP_ID` under **Settings → Secrets and variables → Actions** (your device's 8-hex-digit platform seed; baked into the ADT so the images belong to one device alone).
+3. Open **Actions → `package` → Run workflow** and start the run.
+4. Download the 1-day artifact `images-16` (`boot.img`, `payload.img`, `kernel.macho`, and `package.manifest.json`), then delete the workflow run (`gh run delete <run-id>`).
+5. After one-time `userdata` deployment (`merged-root` and `data-seed-225g`), boot with `fastboot boot boot.img`.
+
+> Stock firmware inputs are pinned in `board.toml` (`[firmware.image]` and `[firmware.linux_firmware]`): CI streams official archives via concurrent HTTP Range requests, extracts only required inputs, and immediately deletes the source archive. Run `scripts/package.sh --check` locally for preflight validation.
+
 ### Build Guide and Technical Documentation
 
 This repository follows UniXNU compliance rules and **does not redistribute** Apple IPSW files, OS/Data disk images, Qualcomm proprietary firmware blobs, or prebuilt `boot.img` images. See `docs/` for the full reproducible build pipeline and per-subsystem engineering documentation:
@@ -216,6 +241,7 @@ This repository follows UniXNU compliance rules and **does not redistribute** Ap
 | Repository / Resource | Purpose |
 | --- | --- |
 | [Kizashi3/UniXNU-houji](https://github.com/Kizashi3/UniXNU-houji) | Xiaomi 14 board configuration, XNU patch series, device drivers, diagnostics, and CI workflows |
+| [Kizashi3/uefi-houji](https://github.com/Kizashi3/uefi-houji) | Pure-source Xiaomi 14 Mu-Silicium UEFI firmware tree (zero Qualcomm binaries; includes WCN7850 PCIe & DarwinBoot handoff) |
 | [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) | Upstream build system, UEFI package, OS profiles, and reusable components |
 | [UniXNU Device List](https://github.com/UniXNU/UniXNU/blob/main/docs/devices/index.md) | Official and community device port directory |
 | [UniXNU Documentation](https://unixnu.com/) | Build, boot, porting, and log-analysis guides |
