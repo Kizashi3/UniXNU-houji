@@ -37,12 +37,32 @@ on:
       - "scripts/stage-houji-darwinboot.py"
       - "scripts/repack-uefi-kernel.py"
       - "scripts/patch-uefi-darwinboot.py"
+      - "scripts/package.sh"
+      - "scripts/houji-release.py"
+      - "scripts/download-houji-firmware.py"
+      - "scripts/extract-houji-firmware.py"
+      - "scripts/import-houji-uefi.py"
+      - "scripts/build-houji-uefi.py"
+      - "scripts/make-gpu-zap-assets.py"
+      - ".github/workflows/package.yml"
   workflow_dispatch:
     inputs:
       xcode:
         description: Xcode version on the macos-26 runner
         required: true
         default: "26.6"
+  workflow_call:
+    inputs:
+      xcode:
+        description: Xcode version on the macos-26 runner
+        required: false
+        type: string
+        default: "26.6"
+      artifact_name:
+        description: Optional uploaded userland artifact name
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -1750,7 +1770,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: houji-m2v-userland-${{ github.run_number }}
+          name: ${{ inputs.artifact_name != '' && inputs.artifact_name || format('houji-m2v-userland-{0}', github.run_number) }}
           retention-days: 7
           if-no-files-found: warn
           path: |

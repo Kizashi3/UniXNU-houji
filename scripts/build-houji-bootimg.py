@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble a complete Xiaomi 14 (houji) Android boot image from scratch.
 
-Builds a fresh FAT32 payload volume (`HOUJIESP`), populates all UEFI/DarwinBoot
+Builds a fresh FAT32 payload volume (`HOUJIXNU`), populates all UEFI/DarwinBoot
 and XNU payload files (no pre-existing `--base-image` required), renders
 `configs/unixnu.toml.template`, packs the Android v0 boot image
 (`gzip(BootShim + SILICIUM_UEFI.fd) + houji.dtb` + FAT payload), optionally
@@ -153,7 +153,7 @@ def main() -> int:
     ap.add_argument("--scratch-apfs", type=Path, default=None, help="Optional scratch-apfs.raw")
     ap.add_argument("--config-template", type=Path, default=DEFAULT_TEMPLATE)
     ap.add_argument("--payload-mib", type=int, default=176, help="FAT payload volume size in MiB (default: 176)")
-    ap.add_argument("--volume-label", default="HOUJIESP")
+    ap.add_argument("--volume-label", default="HOUJIXNU")
     ap.add_argument("--payload-crc", default="", help="Optional UEFI HoujiInitrdDxe pinned CRC32 hex (e.g. 0525501f)")
     ap.add_argument("--tag", required=True, help="houji-round=<tag> identifier")
     ap.add_argument("--keep-alive", action="store_true", help="Set houji-autoreboot=0")

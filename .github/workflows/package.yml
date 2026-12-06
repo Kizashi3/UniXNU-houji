@@ -1,0 +1,262 @@
+name: package
+
+# One-click Xiaomi 14 (houji / SM8650) iOS 16.7.16 (20H392) packaging workflow.
+# Fork Kizashi3/UniXNU-houji, set repository secret UNIXNU_UNIQUE_CHIP_ID to you
+# device's 8-hex-digit platform seed, and click "Run workflow".
+#
+# Per UniXNU policy:
+# - Zero copyrighted Apple or Qualcomm binaries are stored in Git.
+# - Official Xiaomi 14 fastboot firmware is streamed via HTTP Range, extracted,
+#   and the source archive is deleted immediately.
+# - UNIXNU_UNIQUE_CHIP_ID is baked into the ADT, so outputs belong to one device
+#   alone: download the 1-day artifact, then delete the run (`gh run delete`).
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["16"]
+        default: "16"
+      xcode:
+        description: "Xcode version on the macos-26 runner"
+        type: string
+        default: "26.6"
+      uefi_repo:
+        description: "Pure-source Xiaomi 14 UEFI repository (owner/repo)"
+        type: string
+        default: "Kizashi3/uefi-houji"
+      uefi_ref:
+        description: "Branch, tag, or commit of the UEFI repository"
+        type: string
+        default: "main"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight-firmware:
+    name: preflight firmware
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out houji device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Validate platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+            exit 1
+          fi
+
+      - name: Install firmware extraction tools
+        run: |
+          brew install dtc mtools erofs-utils e2fsprogs
+          {
+            echo "/opt/homebrew/opt/e2fsprogs/sbin"
+            echo "/opt/homebrew/sbin"
+            echo "/opt/homebrew/bin"
+          } >> "$GITHUB_PATH"
+          ok=1
+          for t in dtc fdtget fdtput fdtoverlay mdir mcopy fsck.erofs; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Run packaging dry-run check
+        working-directory: device
+        run: scripts/package.sh --os "${{ inputs.os }}" --check
+
+      - name: Download & extract pinned Xiaomi 14 official firmware (delete source archive)
+        working-directory: device
+        env:
+          HOUJI_FIRMWARE_URL: ${{ secrets.HOUJI_FIRMWARE_URL }}
+        run: |
+          python3 scripts/download-houji-firmware.py --device "$PWD" --connections 32
+          python3 scripts/extract-houji-firmware.py --device "$PWD" --delete-archive
+
+      - name: Stage ephemeral firmware bundle for downstream jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-preflight-fw-${{ github.run_id }}
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: erro
+          path: |
+            device/.cache/firmware/gpu/gmu_gen70900.bin
+            device/.cache/firmware/gpu/gen70900_sqe.fw
+            device/.cache/firmware/gpu/gen70900_aqe.fw
+            device/.cache/firmware/gpu/gen70900_zap.mbn
+            device/.cache/firmware/wifi/amss20.bin
+            device/.cache/firmware/wifi/regdb_xiaomi.bin
+            device/.cache/firmware/wifi/bd_n3.elf
+            device/.cache/firmware/wifi/phy_ucode20.elf
+            device/.cache/firmware/houji/porting-inputs/uefi.img
+            device/.cache/firmware/houji/porting-inputs.json
+            device/build/houji/houji.dtb
+
+  uefi:
+    name: build uefi-houji
+    needs: [preflight-firmware]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out houji device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pure-source uefi-houji repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.uefi_repo }}
+          ref: ${{ inputs.uefi_ref }}
+          path: uefi-houji
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install UEFI build tools
+        run: |
+          brew install llvm lld nasm
+          ok=1
+          for t in clang make git python3; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Download preflight firmware inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: houji-preflight-fw-${{ github.run_id }}
+          path: device
+
+      - name: Import stock Qualcomm UEFI modules & compile SILICIUM_UEFI.fd + BootShim
+        working-directory: device
+        run: |
+          python3 scripts/build-houji-uefi.py \
+            --device "$PWD" \
+            --uefi "$PWD/../uefi-houji" \
+            --out-dir "$PWD/build/uefi-out" \
+            -j "$(sysctl -n hw.ncpu)"
+
+      - name: Upload ephemeral UEFI outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-uefi-out-${{ github.run_id }}
+          retention-days: 1
+          if-no-files-found: erro
+          path: |
+            device/build/uefi-out/BootShim.bin
+            device/build/uefi-out/SILICIUM_UEFI.fd
+            device/build/uefi-out/DarwinBoot.efi
+            device/build/uefi-out/BOOTAA64.EFI
+            device/build/uefi-out/uefi-manifest.json
+
+  kernel:
+    name: build houji kernel
+    needs: [preflight-firmware]
+    uses: ./.github/workflows/houji-kernel.yml
+    with:
+      xcode: ${{ inputs.xcode }}
+      firmware_artifact: houji-preflight-fw-${{ github.run_id }}
+      artifact_name: houji-package-kernel-${{ github.run_id }}
+    secrets: inherit
+
+  userland:
+    name: build houji m2v userland
+    uses: ./.github/workflows/houji-m2v-userland.yml
+    with:
+      xcode: ${{ inputs.xcode }}
+      artifact_name: houji-package-userland-${{ github.run_id }}
+
+  pack:
+    name: pack & verify images
+    needs: [preflight-firmware, uefi, kernel, userland]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out houji device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Install packaging tools
+        run: |
+          brew install dtc llvm mtools
+          python3 -m pip install --break-system-packages capstone pyfatfs
+          ok=1
+          for t in dtc fdtget fdtput mformat mmd mcopy; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Download preflight firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: houji-preflight-fw-${{ github.run_id }}
+          path: device
+
+      - name: Download UEFI build
+        uses: actions/download-artifact@v4
+        with:
+          name: houji-uefi-out-${{ github.run_id }}
+          path: staging/uefi
+
+      - name: Download XNU kernel build
+        uses: actions/download-artifact@v4
+        with:
+          name: houji-package-kernel-${{ github.run_id }}
+          path: staging/kernel
+
+      - name: Download m2v userland build
+        uses: actions/download-artifact@v4
+        with:
+          name: houji-package-userland-${{ github.run_id }}
+          path: staging/userland
+
+      - name: Package & verify boot.img, payload.img, kernel.macho, package.manifest.json
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          KERNEL_MACHO=$(find "$GITHUB_WORKSPACE/staging/kernel" -name 'kernel.macho' -type f | head -n 1)
+          USERLAND_DIR=$(dirname "$(find "$GITHUB_WORKSPACE/staging/userland" -name 'houji-m2v2303.gpuaddon' -type f | head -n 1)")
+          test -f "$KERNEL_MACHO"
+          test -d "$USERLAND_DIR"
+          scripts/package.sh \
+            --os "${{ inputs.os }}" \
+            --no-deps \
+            --skip-firmware \
+            --uefi-out "$GITHUB_WORKSPACE/staging/uefi" \
+            --dtb "$PWD/build/houji/houji.dtb" \
+            --kernel "$KERNEL_MACHO" \
+            --userland-dir "$USERLAND_DIR" \
+            --tag "pkg-${{ github.run_number }}"
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}
+          retention-days: 1
+          if-no-files-found: erro
+          path: |
+            device/out/houji/*/*/boot/boot.img
+            device/out/houji/*/*/payload/payload.img
+            device/out/houji/*/*/kernel/kernel.macho
+            device/out/houji/*/*/package.manifest.json

@@ -88,7 +88,7 @@ roots = [
 ]
 
 [payload]
-volume = "HOUJIESP"
+volume = "HOUJIXNU"
 size_mib = 176
 loader = "firmware"
 title = "Xiaomi 14 houji iOS 16.7.16 (20H392)"
@@ -124,3 +124,60 @@ unique_chip_id = "required"
 
 [firmware]
 config = "houji"
+dsc = "Platforms/Xiaomi/houjiPkg/houji.dsc"
+fd = "Build/houjiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+preflight = [
+  "scripts/download-houji-firmware.py",
+  "scripts/extract-houji-firmware.py --delete-archive",
+  "scripts/import-houji-uefi.py",
+]
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Mu_Basecore",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+patches = ["Resources/MuPatches/Houji-MuBasecore.patch"]
+
+[firmware.defines]
+BUILDID_STRING = "houji-release"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+DEVICE_MODEL = "0"
+ENABLE_SECUREBOOT = "0"
+
+[firmware.image]
+# Official Xiaomi 14 (houji) HyperOS fastboot archive streamed via concurrent HTTP Range
+# requests by scripts/download-houji-firmware.py + scripts/extract-houji-firmware.py;
+# the archive is deleted immediately after extraction (--delete-archive).
+url = "https://cdnorg.d.miui.com/OS3.0.307.0.WNCCNXM/houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz"
+mirrors = [
+  "https://bn.d.miui.com/OS3.0.307.0.WNCCNXM/houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz",
+]
+md5 = "59aa823eacaa3a165cc71723621b2d0b"
+bytes = 9570518171
+sha256 = ""
+
+[firmware.linux_firmware]
+sqe_url = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/gen70900_sqe.fw"
+sqe_mirrors = [
+  "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/gen70900_sqe.fw",
+]
+sqe_bytes = 85364
+sqe_sha256 = "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842"
+
+[bootimg]
+dtb = "build/houji/houji.dtb"
+pagesize = 2048
+payload_crc32 = "0x0525501f"
+
+[package]
+unixnu = "../UniXNU"
+uefi_repo = "Kizashi3/uefi-houji"
+os_profile = "ios-16.7.16-20H392"
+boot_partition_bytes = 201326592
+max_command_line_bytes = 999
+
+[package.defconfig]
+"ios-16.7.16-20H392" = "houji_defconfig"
