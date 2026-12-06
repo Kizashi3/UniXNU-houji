@@ -17,6 +17,7 @@ ipsw/20H392/087-86593-047.dmg | Apple 20H392 IPSW (Cryptex1,SystemOS) | verify-f
 ipsw/20H392/Firmware/087-86698-044.dmg.trustcache | Apple 20H392 IPSW (StaticTrustCache) | verify-from-BuildManifest.plist | payload-trustcache
 ipsw/20H392/Firmware/087-86593-047.dmg.trustcache | Apple 20H392 IPSW (Cryptex1,SystemTrustCache) | verify-from-BuildManifest.plist | payload-trustcache
 ipsw/20H392/Firmware/087-86715-047.dmg.trustcache | Apple 20H392 IPSW (Cryptex1,AppTrustCache) | verify-from-BuildManifest.plist | houji-m2v-userland,payload-trustcache
+ipsw/20H392/Firmware/all_flash/DeviceTree.d22ap.im4p | Apple 20H392 IPSW (D22AP /product properties) | verify-from-BuildManifest.plist | scripts/make-houji-adt.py
 #
 # === 2. Qualcomm Adreno 750 (SM8650) GPU Firmware ===
 # Place under `.cache/firmware/gpu/` (or set UNIXNU_GPU_FIRMWARE_DIR).
