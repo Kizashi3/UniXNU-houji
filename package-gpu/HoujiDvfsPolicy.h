@@ -3,7 +3,7 @@
 #define HOUJI_DVFS_POLICY_H
 #include <stdint.h>
 
-/* Interaction headroom for houji's four validated EPSS domains (p3p). Keep a
+/* Interaction headroom for houji's four validated EPSS domains (p3q). Keep a
  * 50% big/prime (~1.50-1.65 GHz) and 40% E-core (~900-1000 MHz) floor during
  * touch/render activity on active domains (>= 10% busy), releasing after
  * 10 quiet samples (200 ms) so idle domains stay at factory minimum. */
@@ -27,9 +27,9 @@ houjiDvfsInteractiveFloor(const uint32_t *khz, unsigned n, unsigned busy,
 	return floor;
 }
 
-/* Immediate rise: instant full turbo on interactive load (floor > 0, busy >= 900);
- * 2-step burst only for idle background spikes (floor == 0, busy >= 920) so 20 ms
- * chatter never slams top voltage. 4 low windows (80 ms) interactive, 3 (60 ms) idle. */
+/* Immediate rise: during active UI (floor > 0), target 67% util (1.50x) and jump
+ * straight to max turbo at busy >= 780 so heavy blur/App Library encoding hits
+ * 2.4-3.3 GHz immediately; when idle (floor == 0), keep cool 1.25x + 2-step burst. */
 static inline unsigned
 houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
     unsigned busy, unsigned floor, unsigned *low)
@@ -47,9 +47,10 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		busy = 1000u;
 	}
 	unsigned want = n - 1u;
-	const unsigned burstThr = floor > 0u ? 900u : 920u;
+	const unsigned burstThr = floor > 0u ? 780u : 920u;
+	const uint64_t scale = floor > 0u ? 150ULL : 125ULL;
 	if (busy < burstThr) {
-		const uint64_t need = (uint64_t)khz[cur] * busy * 125ULL / 100000ULL;
+		const uint64_t need = (uint64_t)khz[cur] * busy * scale / 100000ULL;
 		want = floor;
 		while (want + 1u < n && khz[want] < need) {
 			++want;

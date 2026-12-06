@@ -109,13 +109,22 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Target 55% GPU utilization (p3p): locked 120 Hz in LOW_SVS 500 MHz (ARC 80)
-	 * with instant ramp on heavy blur/3D while avoiding needless 903 MHz turbo. */
-	uint64_t need = curKhz * load / 550ULL;
-	if (busy >= 750u && need < curKhz * 3ULL / 2ULL) {
-		need = curKhz * 3ULL / 2ULL;
+	/* Piecewise GPU target (p3q): light UI (< 52% busy) stays cool in LOW_SVS 500 MHz
+	 * (ARC 80), while heavy blur/App Library (>= 52%) scales aggressively (/400ULL) and
+	 * jumps straight to 770-903 MHz (12.4-16.5 GB/s BW) in 1 tick so 120 Hz never drops. */
+	uint64_t need = (load >= 520u) ? (curKhz * load / 400ULL) : (curKhz * load / 550ULL);
+	if (busy >= 780u) {
+		need = houjiGpuOppFreqKhz(cap);
+	} else if (busy >= 650u) {
+		uint64_t burst = curKhz * 3ULL / 2ULL;
+		if (burst < 770000ULL) {
+			burst = 770000ULL;
+		}
+		if (need < burst) {
+			need = burst;
+		}
 	}
-	if (queued >= 2u && busy >= 450u) {
+	if (queued >= 2u && busy >= 400u) {
 		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
@@ -177,6 +186,9 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		return cur;
 	}
 	p->low = 0u;
-	return (want + 3u < cur) ? (cur - 3u) : want;
+	/* Smooth -1 OPP step-down while actively scrolling/rendering (prevents App Library drops);
+	 * fast -3 OPP drop once idle so GPU returns straight to 231 MHz. */
+	const unsigned step = (active || queued || touch) ? 1u : 3u;
+	return (want + step < cur) ? (cur - step) : want;
 }
 #endif

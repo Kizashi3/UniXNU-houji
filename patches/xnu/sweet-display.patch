@@ -158,7 +158,7 @@ new file mode 100644
 index 0000000..7d379ac
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2266 @@
+@@ -0,0 +1,2280 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -995,13 +995,16 @@ index 0000000..7d379ac
 +	}
 +	static const uint32_t kRows[] = { 100u, 320u, 460u, 520u, 600u, 900u, 1800u, 2200u, 2500u };
 +	static const uint32_t kCols[] = { 120u, 280u, 380u, 460u, 540u, 600u, 660u, 740u, 840u, 960u, 1080u };
++	unsigned nonBlack = 0;
 +	for (unsigned r = 0; r < sizeof(kRows) / sizeof(kRows[0]); ++r) {
 +		const uint32_t *row = reinterpret_cast<const uint32_t *>(
 +		    base + s->offset + (uint64_t)kRows[r] * s->bytesPerRow);
 +		for (unsigned c = 0; c < sizeof(kCols) / sizeof(kCols[0]); ++c) {
 +			const uint32_t px = row[kCols[c]];
-+			if (((px >> 16) & 0xffu) > 4u || ((px >> 8) & 0xffu) > 4u || (px & 0xffu) > 4u) {
-+				return false;
++			if (((px >> 16) & 0xffu) > 8u || ((px >> 8) & 0xffu) > 8u || (px & 0xffu) > 8u) {
++				if (++nonBlack >= 3u) {
++					return false;
++				}
 +			}
 +		}
 +	}
@@ -1034,6 +1037,7 @@ index 0000000..7d379ac
 +	bool          fBootSplashShown = false;
 +	bool          fBootBlReleased = false;
 +	uint32_t      fBootBlChecks = 0;
++	uint64_t      fFirstPresentTime = 0;
 +	HoujiFrameQueue<HoujiDisplayFrame,3> fFrames;
 +	int           fGpuSync=0,fGpuCache=0;
 +	int           fAsyncPresent=1,fTePll=1,fDpuScanout=0,fDpuVsyncGate=1;
@@ -1651,11 +1655,21 @@ index 0000000..7d379ac
 +			}
 +		}
 +	}
++	if (fFirstPresentTime == 0) {
++		fFirstPresentTime = started;
++	}
 +	bool releaseBootBl = false;
 +	if (!fBootBlReleased && frame.surfaces[0] && frame.surfaces[0] != fScanout) {
 +		++fBootBlChecks;
-+		if (!houjiSurfaceLooksLikeBootSplash(frame.surfaces[0]) || fBootBlChecks >= 20u) {
++		const bool isSplash = houjiSurfaceLooksLikeBootSplash(frame.surfaces[0]);
++		uint64_t elapsedNs = 0;
++		absolutetime_to_nanoseconds(started - fFirstPresentTime, &elapsedNs);
++		const bool timedOut = (elapsedNs >= 45000000000ULL);
++		if (!isSplash || timedOut) {
 +			releaseBootBl = true;
++			IOLog("HOUJI-BL: boot-ui release chk=%u splash=%u tmo=%u elapsed_ms=%llu\n",
++			    fBootBlChecks, isSplash ? 1u : 0u, timedOut ? 1u : 0u,
++			    (unsigned long long)(elapsedNs / 1000000ULL));
 +		}
 +	}
 +
