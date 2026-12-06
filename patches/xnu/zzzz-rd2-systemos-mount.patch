@@ -10,7 +10,7 @@ index 8bba078..4c5941e 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,1299 @@ static const char * init_programs[] = {
+@@ -7138,6 +7139,1300 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -472,6 +472,7 @@ index 8bba078..4c5941e 100644
 +	    "<key>com.apple.voicemail.vmd</key><true/>"
 +	    "<key>com.apple.bluetoothd</key><true/>"
 +	    "<key>com.apple.fairplayd.H2</key><true/>"
++	    "<key>com.apple.wifip2pd</key><true/>"
 +	    "</dict></plist>\n";
 +	static const char purplebuddy[] = HOUJI_PLIST_HEADER
 +	    "<plist version=\"1.0\"><dict>"
@@ -1310,7 +1311,7 @@ index 8bba078..4c5941e 100644
  void
  load_init_program(proc_t p)
  {
-@@ -7183,6 +8477,23 @@ load_init_program(proc_t p)
+@@ -7183,6 +8478,23 @@ load_init_program(proc_t p)
  	}
  #endif
  

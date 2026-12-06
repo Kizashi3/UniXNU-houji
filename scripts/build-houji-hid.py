@@ -13,7 +13,7 @@ record = json.loads(recipe.read_text().strip().rstrip(","))
 src_dir = ROOT / "drivers/HoujiHID"
 out = ROOT / "build/houji-hid"
 out.mkdir(parents=True, exist_ok=True)
-names = ["IOHIDEvent.cpp", "IOHIDEventServiceQueue.cpp", "IOHIDEventServiceUserClient.cpp", "SweetHID.cpp", "HoujiNativeTouch.cpp", "HoujiPmicButtons.cpp", "HoujiPanelPower.cpp"]
+names = ["IOHIDEvent.cpp", "IOHIDEventServiceQueue.cpp", "IOHIDEventServiceUserClient.cpp", "SweetHID.cpp", "HoujiNativeTouch.cpp", "HoujiPmicButtons.cpp", "HoujiPanelPower.cpp", "HoujiThermalSensors.cpp"]
 def verify_native_vtable(source, manifest):
     image = source.read_bytes()
     if struct.unpack_from("<IIII", image) != (0xfeedfacf, 0x0100000c, 0, 1):

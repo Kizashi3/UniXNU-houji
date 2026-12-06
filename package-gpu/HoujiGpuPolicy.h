@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * GPU governor policy aligned 1-to-1 with ShengGmuVotesSource.h (SM8650 A750):
- * 11 active HFI OPP levels (1..11 = 231..834 MHz), boot level 5 (500 MHz).
+ * 12 active HFI OPP levels (1..12 = 231..903 MHz), boot level 5 (500 MHz).
  */
 #ifndef HOUJI_GPU_POLICY_H
 #define HOUJI_GPU_POLICY_H
@@ -109,22 +109,23 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Piecewise GPU target (p3q): light UI (< 52% busy) stays cool in LOW_SVS 500 MHz
-	 * (ARC 80), while heavy blur/App Library (>= 52%) scales aggressively (/400ULL) and
-	 * jumps straight to 770-903 MHz (12.4-16.5 GB/s BW) in 1 tick so 120 Hz never drops. */
-	uint64_t need = (load >= 520u) ? (curKhz * load / 400ULL) : (curKhz * load / 550ULL);
-	if (busy >= 780u) {
+	/* Piecewise GPU target (p3u): below 60% load, target ~64% util so light/medium
+	 * 120 Hz scrolling settles cleanly in 366-680 MHz without trapping at 903 MHz;
+	 * above 60% load or >= 72% busy, scale rapidly (/500ULL, burst 720 MHz, full cap
+	 * at busy >= 86% or queued >= 2 & busy >= 68%) so heavy blur never drops frames. */
+	uint64_t need = (load >= 600u) ? (curKhz * load / 500ULL) : (curKhz * load / 640ULL);
+	if (busy >= 860u || (queued >= 2u && busy >= 680u)) {
 		need = houjiGpuOppFreqKhz(cap);
-	} else if (busy >= 650u) {
-		uint64_t burst = curKhz * 3ULL / 2ULL;
-		if (burst < 770000ULL) {
-			burst = 770000ULL;
+	} else if (busy >= 720u) {
+		uint64_t burst = curKhz * 4ULL / 3ULL;
+		if (burst < 720000ULL) {
+			burst = 720000ULL;
 		}
 		if (need < burst) {
 			need = burst;
 		}
 	}
-	if (queued >= 2u && busy >= 400u) {
+	if (queued >= 2u && busy >= 450u) {
 		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
@@ -164,10 +165,10 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		want = floor;
 	}
 	if (!active && !queued && !wake) {
-		if (p->quiet < 10u) {
+		if (p->quiet < 6u) {
 			++p->quiet;
 		}
-		if (p->quiet >= 10u) {
+		if (p->quiet >= 6u) {
 			want = 1u;
 			p->reason = 4u;
 		}
@@ -182,13 +183,14 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	if (++p->low < 5u) {
+	/* Exit high-voltage turbo (> 680 MHz) quickly (hold=3, step=2); keep smooth
+	 * 1-OPP step-down at <= 680 MHz during active scrolling and fast -3 when idle. */
+	const unsigned hold = (cur > 8u) ? 3u : 4u;
+	if (++p->low < hold) {
 		return cur;
 	}
 	p->low = 0u;
-	/* Smooth -1 OPP step-down while actively scrolling/rendering (prevents App Library drops);
-	 * fast -3 OPP drop once idle so GPU returns straight to 231 MHz. */
-	const unsigned step = (active || queued || touch) ? 1u : 3u;
+	const unsigned step = (active || queued || touch) ? ((cur > 8u) ? 2u : 1u) : 3u;
 	return (want + step < cur) ? (cur - step) : want;
 }
 #endif

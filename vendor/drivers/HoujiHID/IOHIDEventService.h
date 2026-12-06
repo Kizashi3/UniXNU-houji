@@ -59,6 +59,8 @@ protected:
 	bool                    handleIsOpenLocked(const IOService *client) const;
 	virtual void            dispatchEvent(HoujiHIDEvent *event, IOOptionBits options = 0);
 
+	virtual bool            useBootDelays() const { return true; }
+
 	/* Published as HID properties by start(). */
 	virtual OSString *      getTransport();
 	virtual OSString *      getProduct();

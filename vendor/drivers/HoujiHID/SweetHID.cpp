@@ -50,38 +50,53 @@ OSDefineMetaClassAndStructors(HoujiHIDEventService, IOService);
 bool
 HoujiHIDEventService::start(IOService *provider)
 {
-	IOLog("SWEET HID: base start super provider=%p\n", provider);
-	IOSleep(6000);
+	const bool verbose = useBootDelays();
+	if (verbose) {
+		IOLog("SWEET HID: base start super provider=%p\n", provider);
+		IOSleep(6000);
+	}
 	if (!super::start(provider)) {
 		IOLog("SWEET HID: base start super failed\n");
 		return false;
 	}
-	IOLog("SWEET HID: base start locks\n");
-	IOSleep(6000);
+	if (verbose) {
+		IOLog("SWEET HID: base start locks\n");
+		IOSleep(6000);
+	}
 	_clientLock = IOLockAlloc();
 	_clients = OSArray::withCapacity(2);
-	IOLog("SWEET HID: base start workloop lookup\n");
-	IOSleep(6000);
+	if (verbose) {
+		IOLog("SWEET HID: base start workloop lookup\n");
+		IOSleep(6000);
+	}
 	_hidWorkLoop = getWorkLoop();
-	IOLog("SWEET HID: base start workloop=%p lock=%p clients=%p\n", _hidWorkLoop, _clientLock, _clients);
+	if (verbose) {
+		IOLog("SWEET HID: base start workloop=%p lock=%p clients=%p\n", _hidWorkLoop, _clientLock, _clients);
+	}
 	if (!_clientLock || !_clients || !_hidWorkLoop) {
 		return false;
 	}
 	_hidWorkLoop->retain();
-	IOLog("SWEET HID: base start gate\n");
-	IOSleep(6000);
+	if (verbose) {
+		IOLog("SWEET HID: base start gate\n");
+		IOSleep(6000);
+	}
 	_hidGate = IOCommandGate::commandGate(this);
 	if (!_hidGate) {
 		IOLog("SWEET HID: base start gate alloc failed\n");
 		return false;
 	}
-	IOLog("SWEET HID: base start add event source\n");
-	IOSleep(6000);
+	if (verbose) {
+		IOLog("SWEET HID: base start add event source\n");
+		IOSleep(6000);
+	}
 	if (_hidWorkLoop->addEventSource(_hidGate) != kIOReturnSuccess) {
 		IOLog("SWEET HID: base start add event source failed\n");
 		return false;
 	}
-	IOLog("SWEET HID: base start properties\n");
+	if (verbose) {
+		IOLog("SWEET HID: base start properties\n");
+	}
 
 	OSString *transport = getTransport();
 	OSString *product = getProduct();
@@ -125,7 +140,9 @@ HoujiHIDEventService::start(IOService *provider)
 	    setProperty("HIDServiceSupport", kOSBooleanTrue);
 	OSSafeReleaseNULL(plugin);
 	OSSafeReleaseNULL(plugins);
-	IOLog("SWEET HID: IOHIDLib properties published=%d\n", published);
+	if (verbose || !published) {
+		IOLog("SWEET HID: IOHIDLib properties published=%d\n", published);
+	}
 	return published;
 }
 
@@ -158,7 +175,9 @@ HoujiHIDEventService::open(IOService *client, IOOptionBits options, void *contex
 		ok = super::open(client, options, data);
 	}
 	OSSafeReleaseNULL(data);
-	IOLog("SWEET HID: %s open by %s -> %d\n", getName(), client ? client->getName() : "?", ok);
+	if (useBootDelays() || !ok) {
+		IOLog("SWEET HID: %s open by %s -> %d\n", getName(), client ? client->getName() : "?", ok);
+	}
 	return ok;
 }
 
@@ -325,7 +344,9 @@ HoujiHIDEventService::newUserClient(task_t owningTask, void *securityID, UInt32 
 {
 	IOUserClient *client;
 
-	IOLog("SWEET HID: %s newUserClient type=0x%x\n", getName(), (unsigned)type);
+	if (useBootDelays()) {
+		IOLog("SWEET HID: %s newUserClient type=0x%x\n", getName(), (unsigned)type);
+	}
 	if (type != kIOHIDEventServiceUserClientType) {
 		IOLog("SWEET HID: %s user client type 0x%x unsupported\n", getName(), (unsigned)type);
 		return super::newUserClient(owningTask, securityID, type, properties, handler);
@@ -351,7 +372,9 @@ HoujiHIDEventService::newUserClient(task_t owningTask, void *securityID, UInt32 
 		return kIOReturnUnsupported;
 	}
 	*handler = client;
-	IOLog("SWEET HID: %s user client started\n", getName());
+	if (useBootDelays()) {
+		IOLog("SWEET HID: %s user client started\n", getName());
+	}
 	return kIOReturnSuccess;
 }
 

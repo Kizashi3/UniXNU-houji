@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * TSENS v2 format: Linux drivers/thermal/qcom/tsens-v2.c.
- * Thresholds here are houji policy (caller trip e.g. 78 C CPU / 75 C GPU, 5 C hysteresis, 110 C floor).
+ * Multi-tier proportional thermal cap policy for SM8650 (houji):
+ *   warm (>= trip, e.g. 78 C CPU / 74 C GPU): -1 OPP / 200 ms, floored at ~60% OPP
+ *   hot  (>= trip + 6 C):                     -2 OPPs / 100 ms
+ *   crit (>= trip + 12 C):                    -4 OPPs / 100 ms
+ *   emerg(>= 105 C):                          immediate floor (1)
+ *   cool (< trip - 4 C):                      +1 OPP / 800 ms
  */
 #ifndef HOUJI_THERMAL_POLICY_H
 #define HOUJI_THERMAL_POLICY_H
@@ -9,6 +14,7 @@
 struct HoujiThermalPolicy {
 	unsigned cap;
 	unsigned cool;
+	unsigned warm;
 	bool ready;
 	bool limited;
 };
@@ -59,8 +65,7 @@ houjiTsensRead(Read read, Clock now, Pause pause, uint64_t deadline, int *deciC,
 }
 
 /* Called at 100 ms intervals. Invalid/missing sensors fail-safe to lowest OPP (1).
- * A cool first valid sample admits the full range. Above trip: -1 OPP per sample.
- * Below trip - 5 C: +1 OPP per 10 samples (1 s). At >= 110 C: immediate floor (1). */
+ * A cool first valid sample admits the full range. */
 static inline unsigned
 houjiThermalChoose(HoujiThermalPolicy *p, unsigned levels, bool valid, int deciC, int trip)
 {
@@ -70,6 +75,7 @@ houjiThermalChoose(HoujiThermalPolicy *p, unsigned levels, bool valid, int deciC
 	if (!valid) {
 		p->cap = 1;
 		p->cool = 0;
+		p->warm = 0;
 		p->limited = true;
 		return 1;
 	}
@@ -85,16 +91,30 @@ houjiThermalChoose(HoujiThermalPolicy *p, unsigned levels, bool valid, int deciC
 	if (p->cap > levels) {
 		p->cap = levels;
 	}
-	if (deciC >= 1100) {
+	if (deciC >= 1050) {
 		p->cap = 1;
 		p->cool = 0;
-	} else if (deciC >= trip) {
-		if (p->cap > 1) {
-			--p->cap;
-		}
+		p->warm = 0;
+	} else if (deciC >= trip + 120) {
+		p->cap = p->cap > 5u ? p->cap - 4u : 1u;
 		p->cool = 0;
-	} else if (deciC < trip - 50) {
-		if (++p->cool >= 10) {
+		p->warm = 0;
+	} else if (deciC >= trip + 60) {
+		p->cap = p->cap > 3u ? p->cap - 2u : 1u;
+		p->cool = 0;
+		p->warm = 0;
+	} else if (deciC >= trip) {
+		const unsigned warmFloor = (levels * 6u + 9u) / 10u;
+		p->cool = 0;
+		if (++p->warm >= 2u) {
+			p->warm = 0;
+			if (p->cap > warmFloor && p->cap > 1u) {
+				--p->cap;
+			}
+		}
+	} else if (deciC < trip - 40) {
+		p->warm = 0;
+		if (++p->cool >= 8u) {
 			if (p->cap < levels) {
 				++p->cap;
 			}
@@ -102,6 +122,7 @@ houjiThermalChoose(HoujiThermalPolicy *p, unsigned levels, bool valid, int deciC
 		}
 	} else {
 		p->cool = 0;
+		p->warm = 0;
 	}
 	return p->cap;
 }

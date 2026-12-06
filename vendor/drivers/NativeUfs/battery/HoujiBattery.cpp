@@ -15,7 +15,11 @@
 #include "HoujiAdsp.h"
 #include "HoujiBattmgr.h"
 #include "HoujiBatteryPolicy.h"
-extern "C" {volatile int32_t houji_battery_stats[16];}
+static int32_t gHoujiBatteryTempMc = (int32_t)(-2147483647 - 1);
+extern "C" {
+volatile int32_t houji_battery_stats[16];
+int32_t houji_battery_temperature_mc(void) { return __atomic_load_n(&gHoujiBatteryTempMc, __ATOMIC_ACQUIRE); }
+}
 namespace {
 uint64_t nowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
 constexpr unsigned kRing=16,kMessage=64;
@@ -111,6 +115,7 @@ class HoujiBatteryManager:public OSObject {
         loggedOnce=false;
         source->invalidate();
         if(source->terminate(kIOServiceRequired)){source->release();source=nullptr;}
+        __atomic_store_n(&gHoujiBatteryTempMc, (int32_t)(-2147483647 - 1), __ATOMIC_RELEASE);
         houji_battery_stats[0]=wasUp?3:2;
     }
     void publish(uint64_t now) {
@@ -127,6 +132,7 @@ class HoujiBatteryManager:public OSObject {
         houji_battery_stats[0]=4;houji_battery_stats[1]=bm.value[HoujiBmCapacity];
         houji_battery_stats[2]=bm.value[HoujiBmStatus];houji_battery_stats[3]=bm.value[HoujiBmUsbOnline];
         houji_battery_stats[4]=bm.valid;
+        __atomic_store_n(&gHoujiBatteryTempMc, (bm.valid&(1u<<HoujiBmTemperature)) ? (bm.value[HoujiBmTemperature]*10) : (int32_t)(-2147483647 - 1), __ATOMIC_RELEASE);
         HoujiBatteryState st={};
         houji_battery_derive_state(&bm,&st);
         const int32_t pct=(int32_t)st.current_capacity;

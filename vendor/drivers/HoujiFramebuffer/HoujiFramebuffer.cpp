@@ -22,6 +22,7 @@
 extern "C" int sweet_hid_start(IOService *provider);
 extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
 extern "C" int houji_native_touch_start(IOService *provider);
+extern "C" int houji_thermal_hid_start(IOService *provider);
 extern "C" void houji_battery_board_start(void);
 extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size);
 extern "C" void houji_native_touch_release();
@@ -2029,6 +2030,8 @@ houjiTouchThreadMain(void *arg, wait_result_t wr)
 	int hr = useNativeTouch ? houji_native_touch_start(resources) :
 	    (resources != nullptr ? sweet_hid_start(resources) : -1);
 	HOUJI_FB_LOG("touch v46: hid start rc=%d", hr);
+	int thr = resources != nullptr ? houji_thermal_hid_start(resources) : -1;
+	HOUJI_FB_LOG("touch v46: thermal hid start rc=%d", thr);
 	IOSleep(6000);
 	HOUJI_FB_LOG("touch v46: probe starting");
 	houjiTouchProbe();
