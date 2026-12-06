@@ -186,10 +186,14 @@ HoujiThermalSensorService::copyEvent(IOHIDEventType type, HoujiHIDEvent *matchin
 		return nullptr;
 	}
 	ev->setSenderID(getRegistryEntryID());
+	static uint32_t gLoggedMask = 0;
 	const uint64_t prev = __atomic_fetch_add(&gReads, 1ULL, __ATOMIC_RELAXED);
-	if (prev == 0ULL) {
-		IOLog("HOUJI-THERMAL-HID: first copyEvent sensor=%s mc=%d fixed=0x%x\n",
-		    _sensorName ? _sensorName : "?", (int)mc, (unsigned)fixed);
+	const uint32_t bit = (_kind == kKindTg0b) ? 2u : ((_kind == kKindTp4h) ? 4u : 0u);
+	const bool firstAny = (prev == 0ULL);
+	const bool firstKey = (bit != 0u) && ((__atomic_fetch_or(&gLoggedMask, bit, __ATOMIC_RELAXED) & bit) == 0u);
+	if (firstAny || firstKey) {
+		IOLog("HOUJI-THERMAL-HID: copyEvent sensor=%s mc=%d fixed=0x%x total=%llu\n",
+		    _sensorName ? _sensorName : "?", (int)mc, (unsigned)fixed, (unsigned long long)(prev + 1ULL));
 	}
 	return ev;
 }

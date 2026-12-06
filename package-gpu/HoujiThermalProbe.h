@@ -313,6 +313,7 @@ typedef struct {
 	uint8_t input_level[HOUJI_TL_INPUTS];
 	uint8_t level;
 	uint8_t driver;
+	uint8_t rise_count;
 } HoujiThermalLevelState;
 
 static inline void
@@ -323,6 +324,7 @@ houji_thermal_level_init(HoujiThermalLevelState *st)
 	}
 	st->level = HOUJI_TL_NOMINAL;
 	st->driver = 0u;
+	st->rise_count = 0u;
 }
 
 static inline uint8_t
@@ -346,11 +348,11 @@ static inline uint8_t
 houji_thermal_level_step(HoujiThermalLevelState *st,
     const int32_t group_mc[HOUJI_TG_COUNT], int32_t batt_mc)
 {
-	static const int32_t kCpuTrips[3] = {76000, 84000, 94000};
-	static const int32_t kCpuHyst[3]  = {4000, 4000, 5000};
+	static const int32_t kCpuTrips[3] = {80000, 87000, 95000};
+	static const int32_t kCpuHyst[3]  = {6000, 6000, 6000};
 	static const int32_t kGpuTrips[3] = {72000, 79000, 88000};
-	static const int32_t kGpuHyst[3]  = {4000, 4000, 5000};
-	static const int32_t kBatTrips[3] = {40000, 43000, 46000};
+	static const int32_t kGpuHyst[3]  = {5000, 5000, 5000};
+	static const int32_t kBatTrips[3] = {39500, 42500, 45500};
 	static const int32_t kBatHyst[3]  = {1500, 1500, 1500};
 
 	if (!st || !group_mc) {
@@ -370,6 +372,15 @@ houji_thermal_level_step(HoujiThermalLevelState *st,
 			best = st->input_level[i];
 			drv = (uint8_t)i;
 		}
+	}
+	if (best > st->level && best < HOUJI_TL_CRITICAL) {
+		/* Require 2 consecutive samples (~1 s) to rise to Fair/Serious so 0.5 s bursts do not chatter. */
+		if (++st->rise_count < 2u) {
+			return st->level;
+		}
+		st->rise_count = 0u;
+	} else {
+		st->rise_count = 0u;
 	}
 	st->level = best;
 	st->driver = drv;

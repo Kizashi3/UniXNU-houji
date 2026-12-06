@@ -41,17 +41,20 @@ index ad633d5..ca42b7d 100644
  /* Routine io_object_conforms_to */
  kern_return_t
  is_io_object_conforms_to(
-@@ -2538,6 +2540,9 @@ is_io_object_conforms_to(
+@@ -2538,6 +2540,12 @@ is_io_object_conforms_to(
  	}
  
  	*conforms = (NULL != object->metaCast( className ));
 +	if (!*conforms && (void *)object == houji_bl_service && strcmp(className, "AppleARMBacklight") == 0) {
 +		*conforms = true;
 +	}
++	if (!*conforms && strcmp(className, "IOHIDEventService") == 0 && object->metaCast("HoujiHIDEventService")) {
++		*conforms = true;
++	}
  
  	return kIOReturnSuccess;
  }
-@@ -4205,7 +4210,8 @@ is_io_service_get_busy_state(
+@@ -4205,7 +4213,8 @@ is_io_service_get_busy_state(
  {
  	CHECK( IOService, _service, service );
  

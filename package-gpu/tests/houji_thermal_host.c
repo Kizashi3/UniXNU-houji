@@ -119,21 +119,23 @@ test_pressure_level_hysteresis_and_non_latch(void)
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_NOMINAL);
 	assert(houji_thermal_ios_pressure(st.level) == 0u);
 
-	/* CPU d2 hits 76 C -> Fair (10) */
-	grp[HOUJI_TG_CPU_D2] = 76000;
+	/* CPU d2 hits 80 C: 1st sample debounced, 2nd sample rises to Fair (10) */
+	grp[HOUJI_TG_CPU_D2] = 80000;
+	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_NOMINAL);
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_FAIR);
 	assert(st.driver == HOUJI_TL_IN_D2 && houji_thermal_ios_pressure(st.level) == 10u);
 
-	/* Hysteresis: 73 C stays Fair (> 76 - 4 = 72) */
-	grp[HOUJI_TG_CPU_D2] = 73000;
+	/* Hysteresis: 75 C stays Fair (> 80 - 6 = 74) */
+	grp[HOUJI_TG_CPU_D2] = 75000;
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_FAIR);
 
-	/* Drops to 72 C -> back to Nominal */
-	grp[HOUJI_TG_CPU_D2] = 72000;
+	/* Drops to 74 C -> back to Nominal */
+	grp[HOUJI_TG_CPU_D2] = 74000;
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_NOMINAL);
 
-	/* GPU hits 80 C -> Serious (20) */
+	/* GPU hits 80 C: 2 consecutive samples -> Serious (20) */
 	grp[HOUJI_TG_GPU] = 80000;
+	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_NOMINAL);
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_SERIOUS);
 	assert(st.driver == HOUJI_TL_IN_GPU && houji_thermal_ios_pressure(st.level) == 20u);
 
@@ -141,8 +143,8 @@ test_pressure_level_hysteresis_and_non_latch(void)
 	grp[HOUJI_TG_GPU] = HOUJI_THERMAL_NONE;
 	assert(houji_thermal_level_step(&st, grp, 34000) == HOUJI_TL_NOMINAL);
 
-	/* Battery hits 46.5 C -> Critical (30); battery disappears -> Nominal */
-	assert(houji_thermal_level_step(&st, grp, 46500) == HOUJI_TL_CRITICAL);
+	/* Battery hits 46.0 C -> immediate Critical (30, no debounce); battery disappears -> Nominal */
+	assert(houji_thermal_level_step(&st, grp, 46000) == HOUJI_TL_CRITICAL);
 	assert(st.driver == HOUJI_TL_IN_BATT && houji_thermal_ios_pressure(st.level) == 30u);
 	assert(houji_thermal_level_step(&st, grp, HOUJI_THERMAL_NONE) == HOUJI_TL_NOMINAL);
 }
