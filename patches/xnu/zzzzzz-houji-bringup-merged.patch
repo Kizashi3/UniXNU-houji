@@ -84,10 +84,10 @@ index c69d246..59fe55e 100644
 +	return idle;
 +}
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8446b8e..1012a71 100644
+index 8446b8e..391eab3 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -246,6 +246,45 @@ rt_runq_is_low_latency(processor_set_t pset)
+@@ -246,6 +246,55 @@ rt_runq_is_low_latency(processor_set_t pset)
  
  TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
  
@@ -97,6 +97,16 @@ index 8446b8e..1012a71 100644
 + * CPU 5..6 = A720 Mid-2 (0x60), CPU 7 = Cortex-X4 Prime (0x80).
 + */
 +TUNABLE(uint32_t, houji_sched_qos, "houji_sched_qos", 1);
++
++static inline bool
++houji_thread_is_kernel(thread_t th)
++{
++	if (th == THREAD_NULL || th->t_tro == NULL) {
++		return true;
++	}
++	task_t task = get_threadtask_early(th);
++	return task == TASK_NULL || is_kerneltask(task);
++}
 +
 +static inline int
 +houji_pick_idle_cpu(uint64_t idle_map, int sched_pri, bool is_kernel)
@@ -133,13 +143,13 @@ index 8446b8e..1012a71 100644
  /* TODO: enable this, to 50us (less than the deferred IPI latency, to beat a spill) */
  TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 0); /* microseconds */
  static uint64_t nonurgent_preemption_timer_abs = 0;
-@@ -5137,6 +5176,33 @@ choose_processor(
+@@ -5137,6 +5186,33 @@ choose_processor(
  			if (mc_processor != PROCESSOR_NULL) {
  				processor = mc_processor->processor_primary;
  			}
 +			/* Houji SM8650 QoS-aware hint steering (p3o; houji_sched_qos=0 restores legacy X4-first). */
 +			uint64_t houji_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & pset->primary_map;
-+			const bool houji_is_kern = is_kerneltask(get_threadtask(thread));
++			const bool houji_is_kern = houji_thread_is_kernel(thread);
 +			if (!houji_sched_qos) {
 +				if (processor == PROCESSOR_NULL || processor->cpu_id < 2) {
 +					uint64_t big_idle = houji_idle & 0xFCULL;
@@ -167,18 +177,18 @@ index 8446b8e..1012a71 100644
  		}
  	}
  
-@@ -5332,6 +5398,10 @@ no_available_cpus:
+@@ -5332,6 +5408,10 @@ no_available_cpus:
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_primary_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask);
-+		int houji_cpu = houji_pick_idle_cpu(idle_primary_map, thread->sched_pri, is_kerneltask(get_threadtask(thread)));
++		int houji_cpu = houji_pick_idle_cpu(idle_primary_map, thread->sched_pri, houji_thread_is_kernel(thread));
 +		if (houji_cpu >= 0) {
 +			return processor_array[houji_cpu];
 +		}
  		uint64_t preferred_idle_primary_map = idle_primary_map & pset->perfcontrol_cpu_preferred_bitmask;
  
  		/* there shouldn't be a pending AST if the processor is idle */
-@@ -8575,7 +8645,15 @@ try_again:
+@@ -8575,7 +8655,15 @@ try_again:
  		primary_map = bit_ror64(primary_map, 1);
  	}
  
