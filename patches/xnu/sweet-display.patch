@@ -160,7 +160,7 @@ new file mode 100644
 index 0000000..ec139c2
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2397 @@
+@@ -0,0 +1,2409 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -1307,6 +1307,10 @@ index 0000000..ec139c2
 +		houji_bl_service = this;
 +		setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,CoreBrightness,mediaserverd,powerd,UserEventAgent,thermalmonitord");
 +		setProperty("backlight-control", true);
++		/* Enable iOS 16 modern nits-based CoreBrightness path so DisplayBrightness is populated as an
++		 * NSDictionary (Brightness/Nits/NitsPhysical/DisplayType) rather than a legacy CFNumber, which
++		 * prevents CBSliderCommitTelemetry's post-drag NSInvalidArgumentException crash in backboardd. */
++		setProperty("new-backlight-architecture", true);
 +		OSDictionary *b = OSDictionary::withCapacity(3);
 +		OSDictionary *p = OSDictionary::withCapacity(1);
 +		if (b && p) {
@@ -1318,26 +1322,34 @@ index 0000000..ec139c2
 +		}
 +		OSSafeReleaseNULL(b);
 +		OSSafeReleaseNULL(p);
-+		/* Provide 16.16 fixed-point calibration & marketing LUT matching CoreBrightness's 5/140/400 nits
-+		 * curve so thermalmonitord's MaxBrightness/BrightnessWeakCap ramps stay in nits instead of
-+		 * hitting CoreBrightness's uncalibrated 0.0..1.0 fallback (which clamps brightness to frac=1). */
++		/* Provide 16.16 fixed-point calibration & 11-point perceptual marketing LUT (5..400 nits)
++		 * so slider drags and thermalmonitord MaxBrightness/BrightnessWeakCap ramps operate cleanly
++		 * in nits (50% slider = 104 nits -> DCS 0x51 level ~737). */
 +		OSDictionary *cal = OSDictionary::withCapacity(9);
 +		if (cal) {
 +			houjiSetDictNumber(cal, "current-for-max-backlight", 100ULL << 16, 32);
 +			houjiSetDictNumber(cal, "current-for-mid-backlight", 35ULL << 16, 32);
 +			houjiSetDictNumber(cal, "hardware-max-current-limit", 100ULL << 16, 32);
 +			houjiSetDictNumber(cal, "lMaxProduct", 400ULL << 16, 32);
-+			houjiSetDictNumber(cal, "lMidProduct", 140ULL << 16, 32);
++			houjiSetDictNumber(cal, "lMidProduct", 104ULL << 16, 32);
 +			houjiSetDictNumber(cal, "lMinProduct", 5ULL << 16, 32);
 +			houjiSetDictNumber(cal, "lMaxPanel", 400ULL << 16, 32);
-+			houjiSetDictNumber(cal, "lMidPanel", 140ULL << 16, 32);
++			houjiSetDictNumber(cal, "lMidPanel", 104ULL << 16, 32);
 +			houjiSetDictNumber(cal, "lMinPanel", 5ULL << 16, 32);
 +			setProperty("backlight-calibration-parameters", cal);
 +		}
 +		OSSafeReleaseNULL(cal);
-+		const int32_t kMarketingTable[3] = {
++		const int32_t kMarketingTable[11] = {
 +			(int32_t)(5u << 16),
-+			(int32_t)(140u << 16),
++			(int32_t)(9u << 16),
++			(int32_t)(21u << 16),
++			(int32_t)(41u << 16),
++			(int32_t)(68u << 16),
++			(int32_t)(104u << 16),
++			(int32_t)(147u << 16),
++			(int32_t)(199u << 16),
++			(int32_t)(258u << 16),
++			(int32_t)(325u << 16),
 +			(int32_t)(400u << 16),
 +		};
 +		OSData *lut = OSData::withBytes(kMarketingTable, sizeof(kMarketingTable));
@@ -1345,7 +1357,7 @@ index 0000000..ec139c2
 +			setProperty("backlight-marketing-table", lut);
 +		}
 +		OSSafeReleaseNULL(lut);
-+		IOLog("HOUJI-BL: registered on AppleCLCD (DSI0 DCS 0x51, range 25..2866, cal=5/140/400)\n");
++		IOLog("HOUJI-BL: registered on AppleCLCD (DSI0 DCS 0x51, range 25..2866, cal=5/104/400 nba=1)\n");
 +	}
 +	setProperty("external", false);
 +	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);

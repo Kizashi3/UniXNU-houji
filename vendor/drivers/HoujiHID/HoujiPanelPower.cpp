@@ -33,6 +33,28 @@ constexpr uint64_t kBootGuardTicks = 0x67000000ULL; /* ~90s @ 19.2MHz / ~72s @ 2
 constexpr uint64_t kCSPlatformBinary = 0x04000000ULL;
 constexpr uint64_t kWakeFirstVisWaitNs = 10000000ULL;  /* 10 ms: finish MIPI DSI GRAM scanout */
 constexpr uint64_t kWakeFailsafeWaitNs = 120000000ULL; /* 120 ms: never keep panel dark */
+constexpr int32_t kBlMinNitsFixed = 5 << 16;   /* 5.0 nits (16.16 fixed-point) */
+constexpr int32_t kBlMaxNitsFixed = 400 << 16; /* 400.0 nits (16.16 fixed-point) */
+
+uint32_t nitsFixedToLevel(int32_t nitsFixed)
+{
+    if (nitsFixed <= 0) {
+        return 0;
+    }
+    if (nitsFixed <= kBlMinNitsFixed) {
+        return HBL_MIN;
+    }
+    if (nitsFixed >= kBlMaxNitsFixed) {
+        return HBL_MAX;
+    }
+    const uint64_t span = static_cast<uint64_t>(kBlMaxNitsFixed - kBlMinNitsFixed);
+    const uint64_t num = static_cast<uint64_t>(nitsFixed - kBlMinNitsFixed) *
+                         static_cast<uint64_t>(HBL_MAX - HBL_MIN);
+    uint32_t level = static_cast<uint32_t>(HBL_MIN + (num + span / 2ULL) / span);
+    if (level < HBL_MIN) level = HBL_MIN;
+    if (level > HBL_MAX) level = HBL_MAX;
+    return level;
+}
 
 IOLock *gPanelLock = nullptr;
 unsigned gPanelEnabled = 0;
@@ -451,27 +473,60 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
     if (!obj || !gPanelLock) return 0;
     OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
     if (!dict) return 0;
-    OSObject *val = dict->getObject("brightness");
-    if (!val) return 0;
-    OSNumber *num = OSDynamicCast(OSNumber, val);
-    if (!num) {
-        OSDictionary *sub = OSDynamicCast(OSDictionary, val);
-        if (!sub) return 0;
-        num = OSDynamicCast(OSNumber, sub->getObject("value"));
-        if (!num) return 0;
-    }
-    uint32_t fraction = num->unsigned32BitValue();
-    if (fraction > HBL_SCALE) fraction = HBL_SCALE;
+
+    bool isNits = false;
+    uint32_t rawVal = 0;
     uint32_t level = 0;
-    if (fraction > 0) {
-        level = (uint32_t)(((uint64_t)fraction * (uint64_t)fraction * HBL_MAX) >> 32);
-        if (level < HBL_MIN) level = HBL_MIN;
+
+    if (OSObject *nitsObj = dict->getObject("brightness-nits")) {
+        OSNumber *nitsNum = OSDynamicCast(OSNumber, nitsObj);
+        if (!nitsNum) return 0;
+        const int32_t nitsFixed = static_cast<int32_t>(nitsNum->unsigned32BitValue());
+        isNits = true;
+        rawVal = (nitsFixed > 0) ? static_cast<uint32_t>(nitsFixed) : 0u;
+        level = nitsFixedToLevel(nitsFixed);
+    } else if (OSObject *val = dict->getObject("brightness")) {
+        OSNumber *num = OSDynamicCast(OSNumber, val);
+        if (!num) {
+            OSDictionary *sub = OSDynamicCast(OSDictionary, val);
+            if (!sub) return 0;
+            num = OSDynamicCast(OSNumber, sub->getObject("value"));
+            if (!num) return 0;
+        }
+        uint32_t fraction = num->unsigned32BitValue();
+        if (fraction > HBL_SCALE) fraction = HBL_SCALE;
+        rawVal = fraction;
+        if (fraction > 0) {
+            level = (uint32_t)(((uint64_t)fraction * (uint64_t)fraction * HBL_MAX) >> 32);
+            if (level < HBL_MIN) level = HBL_MIN;
+        }
+    } else {
+        /* Acknowledge CoreBrightness auxiliary modern-backlight registry writes cleanly. */
+        if (dict->getObject("DisplayBrightnessSliderPosition") ||
+            dict->getObject("DisplayBrightnessNitsNVRAM") ||
+            dict->getObject("DisplayBrightness") ||
+            dict->getObject("brightness-nits-cap") ||
+            dict->getObject("BLNitsCap") ||
+            dict->getObject("PreStrobeConfigNits")) {
+            return 1;
+        }
+        return 0;
     }
+
+    const uint32_t nitsWhole = rawVal >> 16;
+    const uint32_t nitsFrac = ((rawVal & 0xffffu) * 100u) >> 16;
+
     IOLockLock(gPanelLock);
     if (gBlBootHold) {
         gBlBootDeferred = 0x80000000u | level;
         IOLockUnlock(gPanelLock);
-        IOLog("HOUJI-BL: boot-hold deferred fraction=%u -> level=%u\n", fraction, level);
+        if (isNits) {
+            IOLog("HOUJI-BL: boot-hold deferred nits=%u.%02u -> level=%u\n",
+                  nitsWhole, nitsFrac, level);
+        } else {
+            IOLog("HOUJI-BL: boot-hold deferred fraction=%u -> level=%u\n",
+                  rawVal, level);
+        }
         return 1;
     }
     if (level == 0) {
@@ -484,7 +539,11 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         gBlReq = 0x80000000u;
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
-        IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", fraction, level);
+        if (isNits) {
+            IOLog("HOUJI-BL: set nits=%u.%02u -> level=0\n", nitsWhole, nitsFrac);
+        } else {
+            IOLog("HOUJI-BL: set fraction=%u -> level=0\n", rawVal);
+        }
         return 1;
     }
     if (gBlWakeHold) {
@@ -508,10 +567,18 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
+    if (level == gBlCur && !(gBlReq & 0x80000000u)) {
+        IOLockUnlock(gPanelLock);
+        return 1;
+    }
     gBlReq = 0x80000000u | level;
     IOLockWakeup(gPanelLock, &gPanelRequested, false);
     IOLockUnlock(gPanelLock);
-    IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", fraction, level);
+    if (isNits) {
+        IOLog("HOUJI-BL: set nits=%u.%02u -> level=%u\n", nitsWhole, nitsFrac, level);
+    } else {
+        IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", rawVal, level);
+    }
     return 1;
 }
 
