@@ -19,6 +19,7 @@ uint64_t houji_cpu_idle_mach(int cpu);
 uint64_t houji_gpu_submit_activity(void);
 uint32_t houji_gpu_outstanding(void);
 void houji_thermal_probe_start(void);
+unsigned houji_thermal_pressure_level(void);
 }
 
 #include "GpuBridge.h"
@@ -138,7 +139,7 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			const int trip = (i < 4u) ? 780 : 740;
+			const int trip = (i < 4u) ? 700 : 660;
 			if (ok && t >= trip) {
 				++g.hot;
 			}
@@ -209,7 +210,9 @@ namespace CpuDvfs {
 constexpr unsigned kDomains = 4u, kRows = 40u;
 constexpr unsigned kCpuDomain[8] = {0, 0, 3, 3, 3, 1, 1, 2};
 constexpr unsigned kCounts[4] = {2, 2, 1, 3};
-constexpr uint32_t kCaps[4] = {2265600u, 2956800u, 3302400u, 3148800u};
+constexpr uint32_t kEffCaps[4] = {1804800u, 2265600u, 2592000u, 2380800u};
+constexpr uint32_t kTurboCaps[4] = {2265600u, 2956800u, 3302400u, 3148800u};
+uint32_t gCpuTurbo = 0u;
 
 struct Domain {
 	IOMemoryMap *map;
@@ -260,7 +263,8 @@ initDomain(unsigned id)
 			return false;
 		}
 		prev = khz;
-		if (khz > kCaps[id]) {
+		const uint32_t capKhz = gCpuTurbo ? kTurboCaps[id] : kEffCaps[id];
+		if (khz > capKhz) {
 			continue;
 		}
 		w.khz[w.n] = khz;
@@ -394,6 +398,13 @@ worker(void *, wait_result_t)
 			if (!thermal) {
 				thermal = 1u;
 			}
+			const unsigned pressure = houji_thermal_pressure_level();
+			if (pressure >= 2u && w.n > 2u) {
+				const unsigned pCap = (pressure >= 3u) ? ((w.n * 9u + 19u) / 20u) : ((w.n * 7u + 9u) / 10u);
+				if (pCap >= 1u && pCap < thermal) {
+					thermal = pCap;
+				}
+			}
 			if (at >= thermal) {
 				at = thermal - 1u;
 				w.low = 0u;
@@ -437,6 +448,7 @@ start()
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) {
 		return __atomic_load_n(&gCpuDvfsActive, __ATOMIC_ACQUIRE) != 0;
 	}
+	PE_parse_boot_argn("houji_cpu_turbo", &gCpuTurbo, sizeof(gCpuTurbo));
 	for (unsigned id = 0; id < kDomains; ++id) {
 		if (!initDomain(id)) {
 			IOLog("HOUJI CPU DVFS: d=%u factory LUT validation refused; falling back\n", id);
@@ -504,8 +516,13 @@ worker(void *, wait_result_t)
 	if (!houjiGpuOppFreqKhz(level)) {
 		level = HOUJI_GPU_BOOT_LEVEL;
 	}
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz); GMU HFI + XO + TSENS p3u\n",
-	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u, userCap, houjiGpuOppFreqKhz(userCap) / 1000u);
+	unsigned bw0Arg = 1u;
+	PE_parse_boot_argn("houji_gpu_bw0", &bw0Arg, sizeof(bw0Arg));
+	bool bwZeroAllowed = (bw0Arg != 0u);
+	bool bwZeroed = false;
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u; GMU HFI + XO + TSENS p3w\n",
+	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u,
+	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u);
 
 	HoujiGpuGovernorPolicy policy = {};
 	uint64_t lastUs = nowUs();
@@ -513,7 +530,7 @@ worker(void *, wait_result_t)
 	uint64_t idleAt = lastUs;
 	uint64_t wakeUntil = 0, touchWakeUntil = 0, lastTouchBurst = 0;
 	uint64_t lastSubmits = houji_gpu_submit_activity();
-	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0;
+	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0;
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
@@ -546,23 +563,11 @@ worker(void *, wait_result_t)
 		busyTotalNs += busyNs;
 		if (level == 1u) {
 			atMinNs += ns;
+			if (bwZeroed) {
+				bwZeroNs += ns;
+			}
 		} else if (level >= userCap) {
 			atMaxNs += ns;
-		}
-
-		const uint64_t submits = houji_gpu_submit_activity();
-		const unsigned queued = houji_gpu_outstanding();
-		const bool active = (busyNs != 0) || (submits != lastSubmits) || (queued != 0);
-		lastSubmits = submits;
-		if (!active && (now - idleAt) >= 80000ULL) {
-			isIdle = true;
-		}
-		if (active && isIdle) {
-			isIdle = false;
-			wakeUntil = now + 50000ULL;
-		}
-		if (active) {
-			idleAt = now;
 		}
 
 		const uint64_t touchAbs = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
@@ -573,6 +578,25 @@ worker(void *, wait_result_t)
 				absolutetime_to_nanoseconds(curAbs - touchAbs, &touchNs);
 			}
 		}
+		const bool touchActive = touchNs < 350000000ULL;
+
+		const uint64_t submits = houji_gpu_submit_activity();
+		const unsigned queued = houji_gpu_outstanding();
+		const bool active = (busyNs != 0) || (submits != lastSubmits) || (queued != 0);
+		/* Only arm 578 MHz idle->active wake boost on real work or touch; ignore trivial 10 FPS idle swaps. */
+		const bool realWork = (busyPermille >= 80u) || (queued != 0u) || (active && touchActive);
+		lastSubmits = submits;
+		if (!realWork && (now - idleAt) >= 80000ULL) {
+			isIdle = true;
+		}
+		if (realWork && isIdle) {
+			isIdle = false;
+			wakeUntil = now + 50000ULL;
+		}
+		if (realWork) {
+			idleAt = now;
+		}
+
 		const uint64_t burstAbs = __atomic_load_n(&gTouchBurstTime, __ATOMIC_RELAXED);
 		uint64_t burstNs = 0;
 		if (burstAbs) {
@@ -584,17 +608,30 @@ worker(void *, wait_result_t)
 		if (!thermal) {
 			thermal = 1u;
 		}
+		static const unsigned kPressureGpuCap[4] = {HOUJI_GPU_OPP_COUNT, 9u, 6u, 4u};
+		const unsigned pressure = houji_thermal_pressure_level();
+		const unsigned pCap = kPressureGpuCap[pressure < 4u ? pressure : 3u];
+		if (pCap < thermal) {
+			thermal = pCap;
+		}
 		const unsigned cap = thermal < userCap ? thermal : userCap;
 		const unsigned wake = (now < wakeUntil ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
-		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, active ? 1u : 0u,
-		    touchNs < 350000000ULL ? 1u : 0u, wake, queued);
+		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, realWork ? 1u : 0u,
+		    touchActive ? 1u : 0u, wake, queued);
 		if (!houjiGpuOppFreqKhz(want)) {
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		if (want != level) {
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (policy.quiet >= 6u);
+		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
-			const int rc = nx769j_gpu::gpuVotePerf(want, &perf, &bw, &err);
+			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
+			if (rc != 0 && wantZeroBw) {
+				IOLog("HOUJI GPU DVFS: bw=0 rejected (rc=%d fw-err=%x); falling back to bw=1\n", rc, err);
+				bwZeroAllowed = false;
+				wantZeroBw = false;
+				rc = nx769j_gpu::gpuVotePerfBw(want, false, &perf, &bw, &err);
+			}
 			if (rc != 0) {
 				++failed;
 				IOLog("HOUJI GPU DVFS FAIL: want=%u rc=%d perf=%u bw=%u fw-err=%x; isolating\n",
@@ -602,17 +639,18 @@ worker(void *, wait_result_t)
 				return;
 			}
 			level = want;
+			bwZeroed = wantZeroBw;
 			++changes;
 		}
 
 		if (now - reportUs >= 10000000ULL) {
 			reportUs = now;
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu atMax-ms=%llu rsn=%u\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu atMax-ms=%llu rsn=%u\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
-			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(atMaxNs / 1000000ULL),
-			    policy.reason);
+			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
+			    (unsigned long long)(atMaxNs / 1000000ULL), policy.reason);
 		}
 	}
 }

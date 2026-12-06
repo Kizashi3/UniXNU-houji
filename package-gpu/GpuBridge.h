@@ -16,6 +16,7 @@ void gmuWrite(uint32_t gpuDword, uint32_t value);    // a GMU register numbered 
 int gmuReadCore(uint32_t gmuDword, uint32_t *value); // GMU core window dword (a6xx_gmu.xml offset, e.g. 0x5040)
 int gmuWriteCore(uint32_t gmuDword, uint32_t value);
 int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError);
+int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError);
 volatile uint8_t *smmu();                            // the whole adreno SMMU window, mapped by stage 4
 size_t smmuBytes();
 uint64_t nowUs();

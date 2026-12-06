@@ -1808,6 +1808,12 @@ houjiLogThread (void *param, wait_result_t wr)
 	gLogBuf = buf;
 	uint32_t seq = 0;
 	uint32_t tick = 0;
+	uint32_t lastMsgIdx = 0xffffffffu;
+	uint32_t logMs = 30000u;
+	PE_parse_boot_argn ("houji_log_ms", &logMs, sizeof (logMs));
+	if (logMs < 5000u) logMs = 5000u;
+	if (logMs > 120000u) logMs = 120000u;
+	const uint32_t logEvery = (logMs + 4999u) / 5000u;
 	int warned = 0;
 
 	(void) wr;
@@ -1874,52 +1880,56 @@ houjiLogThread (void *param, wait_result_t wr)
 			IOLog ("HOUJI-LOG: window open lba=%llu blocks=%llu\n",
 			    (unsigned long long)first, (unsigned long long)kLogReserveBlocks);
 		}
-		struct houji_msgbuf *mb = msgbufp;
-		if (!mb || !mb->msg_bufc || mb->msg_magic != 0x063061 ||
-		    mb->msg_size <= 0 || mb->msg_size > (1 << 23)) {
-			continue;
-		}
-		uint32_t size = (uint32_t)mb->msg_size;
-		uint32_t idx = (uint32_t)mb->msg_bufx % size;
-		uint32_t off = 0;
-		gSnapshotActive = 1;
-		uint32_t blocks;
-		memcpy (buf + off, "HOUJILOG", 8); off += 8;
-		*(uint32_t *)(void *)(buf + off) = 1; off += 4;
-		*(uint32_t *)(void *)(buf + off) = size; off += 4;
-		*(uint32_t *)(void *)(buf + off) = idx; off += 4;
-		*(uint32_t *)(void *)(buf + off) = ++seq; off += 4;
-		*(uint64_t *)(void *)(buf + off) = 0; off += 8;
-		memcpy (buf + off, mb->msg_bufc, size); off += size;
-		blocks = (off + 4095) / 4096;
-		if (blocks > (uint32_t)kLogReserveBlocks) {
-			blocks = (uint32_t)kLogReserveBlocks;
-		}
-		/* The DMA data area holds only kDataMax bytes; a 1 MiB msgbuf is ~257
-		 * 4K blocks, so one hostWrite4k would be rejected as BadArgument before
-		 * any SCSI command. Write it in kDataMax-sized chunks (FUA for durability). */
-		bool writeOk = true;
-		for (uint32_t done = 0; done < blocks; ) {
-			uint32_t chunk = blocks - done;
-			if (chunk > kDataMax / 4096) chunk = kDataMax / 4096;
-			if (hostWrite4k (0, gLogRegionFirst + done, chunk,
-			    buf + (uint64_t)done * 4096, true) != kIOReturnSuccess) {
-				writeOk = false;
-				break;
+		if (seq == 0 || (tick % logEvery) == 0) {
+			struct houji_msgbuf *mb = msgbufp;
+			if (mb && mb->msg_bufc && mb->msg_magic == 0x063061 &&
+			    mb->msg_size > 0 && mb->msg_size <= (1 << 23)) {
+				uint32_t size = (uint32_t)mb->msg_size;
+				uint32_t idx = (uint32_t)mb->msg_bufx % size;
+				bool writeOk = true;
+				if (seq == 0 || idx != lastMsgIdx) {
+					uint32_t off = 0;
+					gSnapshotActive = 1;
+					uint32_t blocks;
+					memcpy (buf + off, "HOUJILOG", 8); off += 8;
+					*(uint32_t *)(void *)(buf + off) = 1; off += 4;
+					*(uint32_t *)(void *)(buf + off) = size; off += 4;
+					*(uint32_t *)(void *)(buf + off) = idx; off += 4;
+					*(uint32_t *)(void *)(buf + off) = ++seq; off += 4;
+					*(uint64_t *)(void *)(buf + off) = 0; off += 8;
+					memcpy (buf + off, mb->msg_bufc, size); off += size;
+					blocks = (off + 4095) / 4096;
+					if (blocks > (uint32_t)kLogReserveBlocks) {
+						blocks = (uint32_t)kLogReserveBlocks;
+					}
+					/* Write msgbuf in kDataMax-sized chunks (FUA for durability). */
+					for (uint32_t done = 0; done < blocks; ) {
+						uint32_t chunk = blocks - done;
+						if (chunk > kDataMax / 4096) chunk = kDataMax / 4096;
+						if (hostWrite4k (0, gLogRegionFirst + done, chunk,
+						    buf + (uint64_t)done * 4096, true) != kIOReturnSuccess) {
+							writeOk = false;
+							break;
+						}
+						done += chunk;
+					}
+					gSnapshotActive = 0;
+					if (writeOk) {
+						lastMsgIdx = idx;
+						if (seq == 1) {
+							IOLog ("HOUJI-LOG: first write ok (period=%ums)\n", logEvery * 5000u);
+						}
+					} else if (!warned) {
+						warned = 1;
+						IOLog ("HOUJI-LOG: write failed scsi=%x sense=%x result=%x\n",
+						    (unsigned)gRootDiagnostic.scsi, (unsigned)gRootDiagnostic.sense,
+						    (unsigned)gRootDiagnostic.result);
+					}
+				}
+				if (writeOk) {
+					houjiConRingWrite (buf);
+				}
 			}
-			done += chunk;
-		}
-		gSnapshotActive = 0;
-		if (writeOk) {
-			if (seq == 1) { IOLog ("HOUJI-LOG: first write ok\n"); }
-		} else if (!warned) {
-			warned = 1;
-			IOLog ("HOUJI-LOG: write failed scsi=%x sense=%x result=%x\n",
-			    (unsigned)gRootDiagnostic.scsi, (unsigned)gRootDiagnostic.sense,
-			    (unsigned)gRootDiagnostic.result);
-		}
-		if (writeOk) {
-			houjiConRingWrite (buf);
 		}
 		IOSleep (5000);
 	}

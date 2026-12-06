@@ -57,6 +57,8 @@ HoujiThermalLevelState gLevelState;
 // Lock-free atomic snapshot read by HoujiThermalSensorService::copyEvent().
 int32_t gD22Snapshot[HOUJI_D22_KIND_COUNT];
 uint32_t gPressureLevel = HOUJI_TL_NOMINAL;
+uint64_t gCpuBusySum[8];
+uint32_t gCpuBusyCount = 0u;
 
 uint32_t gStarted = 0;
 uint32_t gPeriodMs = 500u;
@@ -235,6 +237,19 @@ logReport(uint32_t samples, int32_t battMc, bool includeLmh)
 		IOLog("%s\n", line);
 		houji_thermal_row_limit(line, sizeof(line), gLimit);
 		IOLog("%s\n", line);
+		if (gCpuBusyCount > 0u) {
+			const uint64_t d = gCpuBusyCount;
+			IOLog("HOUJI-THERMAL-CPU: busy-permille c0=%u c1=%u c2=%u c3=%u c4=%u c5=%u c6=%u c7=%u (n=%u)\n",
+			    (unsigned)(gCpuBusySum[0] / d), (unsigned)(gCpuBusySum[1] / d),
+			    (unsigned)(gCpuBusySum[2] / d), (unsigned)(gCpuBusySum[3] / d),
+			    (unsigned)(gCpuBusySum[4] / d), (unsigned)(gCpuBusySum[5] / d),
+			    (unsigned)(gCpuBusySum[6] / d), (unsigned)(gCpuBusySum[7] / d),
+			    (unsigned)gCpuBusyCount);
+			for (unsigned c = 0; c < 8u; ++c) {
+				gCpuBusySum[c] = 0ULL;
+			}
+			gCpuBusyCount = 0u;
+		}
 	}
 }
 
@@ -283,11 +298,13 @@ worker(void *, wait_result_t)
 				}
 				const uint64_t di = v - old;
 				const unsigned b = di >= dt ? 0u : (unsigned)((dt - di) * 1000ULL / dt);
+				gCpuBusySum[c] += b;
 				const unsigned dom = houji_thermal_cpu_domain[c];
 				if (b > busy[dom]) {
 					busy[dom] = b;
 				}
 			}
+			++gCpuBusyCount;
 		}
 
 		sampleTemperatures();

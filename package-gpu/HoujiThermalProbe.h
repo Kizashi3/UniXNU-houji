@@ -348,11 +348,11 @@ static inline uint8_t
 houji_thermal_level_step(HoujiThermalLevelState *st,
     const int32_t group_mc[HOUJI_TG_COUNT], int32_t batt_mc)
 {
-	static const int32_t kCpuTrips[3] = {80000, 87000, 95000};
-	static const int32_t kCpuHyst[3]  = {6000, 6000, 6000};
-	static const int32_t kGpuTrips[3] = {72000, 79000, 88000};
-	static const int32_t kGpuHyst[3]  = {5000, 5000, 5000};
-	static const int32_t kBatTrips[3] = {39500, 42500, 45500};
+	static const int32_t kCpuTrips[3] = {68000, 76000, 86000};
+	static const int32_t kCpuHyst[3]  = {5000, 5000, 6000};
+	static const int32_t kGpuTrips[3] = {62000, 70000, 80000};
+	static const int32_t kGpuHyst[3]  = {5000, 5000, 6000};
+	static const int32_t kBatTrips[3] = {37000, 40000, 43000};
 	static const int32_t kBatHyst[3]  = {1500, 1500, 1500};
 
 	if (!st || !group_mc) {

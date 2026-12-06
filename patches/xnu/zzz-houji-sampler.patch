@@ -12,10 +12,10 @@ index 19b4065..bf468e0 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/houji_sample.c b/bsd/dev/houji_sample.c
 new file mode 100644
-index 0000000..b88ba2d
+index 0000000..a1a21c8
 --- /dev/null
 +++ b/bsd/dev/houji_sample.c
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,256 @@
 +/*
 + * HOUJI process sampler: where is a daemon stuck?
 + *
@@ -35,7 +35,11 @@ index 0000000..b88ba2d
 +
 +extern task_t proc_task(proc_t);
 +extern int hz;
++extern uint64_t mach_absolute_time(void);
++extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 +extern void houji_sample_task(const char *name, int pid, task_t task);
++extern uint64_t houji_top_task_time_mach(task_t task);
++extern void houji_top_kernel_dump(uint64_t dt_ns);
 +
 +static char houji_sample_names[128];
 +
@@ -117,10 +121,143 @@ index 0000000..b88ba2d
 +	}
 +}
 +
++#define HOUJI_TOP_MAX_PROCS 256
++#define HOUJI_TOP_SHOW 6
++
++struct houji_top_entry {
++	int pid;
++	char name[20];
++	uint64_t mach;
++};
++
++static struct houji_top_entry houji_top_prev[HOUJI_TOP_MAX_PROCS];
++static unsigned houji_top_prev_n;
++static struct houji_top_entry houji_top_cur[HOUJI_TOP_MAX_PROCS];
++static unsigned houji_top_cur_n;
++
++static int
++houji_top_collect_proc(proc_t p, __unused void *arg)
++{
++	if (houji_top_cur_n >= HOUJI_TOP_MAX_PROCS) {
++		return PROC_RETURNED_DONE;
++	}
++	task_t task = proc_task(p);
++	if (task == TASK_NULL) {
++		return PROC_RETURNED;
++	}
++	struct houji_top_entry *e = &houji_top_cur[houji_top_cur_n++];
++	e->pid = proc_pid(p);
++	e->name[0] = '\0';
++	proc_name(e->pid, e->name, sizeof(e->name));
++	e->mach = houji_top_task_time_mach(task);
++	return PROC_RETURNED;
++}
++
++static void
++houji_top_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	unsigned period_s = 30;
++	if (PE_parse_boot_argn("houji-top-sec", &period_s, sizeof(period_s))) {
++		if (period_s < 10) {
++			period_s = 10;
++		} else if (period_s > 300) {
++			period_s = 300;
++		}
++	}
++
++	(void)tsleep(&chan, PZERO, "houjitop", 15 * hz);
++	uint64_t last_abs = mach_absolute_time();
++	houji_top_prev_n = 0;
++	houji_top_cur_n = 0;
++	proc_iterate(PROC_ALLPROCLIST, houji_top_collect_proc, NULL, NULL, NULL);
++	memcpy(houji_top_prev, houji_top_cur, houji_top_cur_n * sizeof(houji_top_cur[0]));
++	houji_top_prev_n = houji_top_cur_n;
++	houji_top_kernel_dump(0);
++
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "houjitop", (int)period_s * hz);
++		uint64_t now_abs = mach_absolute_time();
++		uint64_t dt_ns = 0;
++		absolutetime_to_nanoseconds(now_abs - last_abs, &dt_ns);
++		last_abs = now_abs;
++
++		houji_top_cur_n = 0;
++		proc_iterate(PROC_ALLPROCLIST, houji_top_collect_proc, NULL, NULL, NULL);
++
++		int top_pid[HOUJI_TOP_SHOW];
++		char top_name[HOUJI_TOP_SHOW][20];
++		uint64_t top_ms[HOUJI_TOP_SHOW];
++		unsigned top_n = 0;
++		uint64_t utotal_ms = 0;
++
++		for (unsigned i = 0; i < houji_top_cur_n; i++) {
++			uint64_t prev_m = 0;
++			for (unsigned j = 0; j < houji_top_prev_n; j++) {
++				if (houji_top_prev[j].pid == houji_top_cur[i].pid) {
++					prev_m = houji_top_prev[j].mach;
++					break;
++				}
++			}
++			if (houji_top_cur[i].mach <= prev_m) {
++				continue;
++			}
++			uint64_t dns = 0;
++			absolutetime_to_nanoseconds(houji_top_cur[i].mach - prev_m, &dns);
++			uint64_t ms = dns / 1000000ULL;
++			utotal_ms += ms;
++			if (ms < 5ULL) {
++				continue;
++			}
++			unsigned pos = top_n;
++			while (pos > 0 && ms > top_ms[pos - 1]) {
++				if (pos < HOUJI_TOP_SHOW) {
++					top_ms[pos] = top_ms[pos - 1];
++					top_pid[pos] = top_pid[pos - 1];
++					strlcpy(top_name[pos], top_name[pos - 1], sizeof(top_name[pos]));
++				}
++				pos--;
++			}
++			if (pos < HOUJI_TOP_SHOW) {
++				top_ms[pos] = ms;
++				top_pid[pos] = houji_top_cur[i].pid;
++				strlcpy(top_name[pos], houji_top_cur[i].name, sizeof(top_name[pos]));
++				if (top_n < HOUJI_TOP_SHOW) {
++					top_n++;
++				}
++			}
++		}
++
++		char line[360];
++		int n = snprintf(line, sizeof(line), "HOUJI-TOP-PROC (%llus):",
++		    (unsigned long long)(dt_ns / 1000000000ULL));
++		for (unsigned k = 0; k < top_n && n < (int)sizeof(line) - 48; k++) {
++			n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d]=%llums",
++			    top_name[k], top_pid[k], (unsigned long long)top_ms[k]);
++		}
++		snprintf(line + n, sizeof(line) - (size_t)n, " (utotal=%llums n=%u)",
++		    (unsigned long long)utotal_ms, houji_top_cur_n);
++		printf("%s\n", line);
++
++		houji_top_kernel_dump(dt_ns);
++
++		memcpy(houji_top_prev, houji_top_cur, houji_top_cur_n * sizeof(houji_top_cur[0]));
++		houji_top_prev_n = houji_top_cur_n;
++	}
++}
++
 +void
 +houji_sample_start(void)
 +{
 +	thread_t thread;
++	unsigned top_on = 1;
++
++	PE_parse_boot_argn("houji-top", &top_on, sizeof(top_on));
++	if (top_on) {
++		if (kernel_thread_start(houji_top_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
 +
 +	if (!PE_parse_boot_argn("houji-sample", houji_sample_names, sizeof(houji_sample_names))) {
 +		strlcpy(houji_sample_names, "SpringBoard,backboardd", sizeof(houji_sample_names));
@@ -136,21 +273,24 @@ index 0000000..b88ba2d
 +	}
 +}
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 5c88e69..096be94 100644
+index 5c88e69..673a7a0 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -88,6 +88,10 @@
+@@ -88,6 +88,13 @@
  #include <kern/task_ident.h>
  
  #include <vm/vm_map.h>
 +#include <vm/vm_shared_region.h>
 +#include <mach/arm/thread_status.h>
++#include <kern/recount.h>
++#include <kern/clock.h>
++#include <mach/vm_param.h>
 +
 +extern arm_saved_state_t *find_user_regs(thread_t);
  
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -926,3 +930,235 @@ sys_perf_notify(thread_t thread, int pid)
+@@ -926,3 +933,399 @@ sys_perf_notify(thread_t thread, int pid)
  
  	return ret;
  }
@@ -386,3 +526,182 @@ index 5c88e69..096be94 100644
 +		}
 +	}
 +}
++
++/*
++ * HOUJI-TOP: per-process and per-kernel-thread CPU time delta profiler.
++ * Captures every kernel thread's creation continuation so even unnamed
++ * IOSleep()-based kernel threads map cleanly to their symbol in kernel.macho.
++ */
++#define HOUJI_KT_START_MAX 512
++#define HOUJI_KT_SNAP_MAX  384
++#define HOUJI_KT_TOP_SHOW  5
++
++struct houji_kt_start {
++	uint64_t tid;
++	uint64_t fn;
++};
++
++struct houji_kt_snap {
++	uint64_t tid;
++	uint64_t mach;
++	uint64_t cont;
++	int cpu;
++};
++
++static struct houji_kt_start houji_kt_starts[HOUJI_KT_START_MAX];
++static uint32_t houji_kt_start_idx;
++static struct houji_kt_snap houji_kt_prev[HOUJI_KT_SNAP_MAX];
++static unsigned houji_kt_prev_n;
++static struct houji_kt_snap houji_kt_cur[HOUJI_KT_SNAP_MAX];
++static unsigned houji_kt_cur_n;
++
++void houji_kthread_record(uint64_t tid, uintptr_t fn_ptr);
++uint64_t houji_top_task_time_mach(task_t task);
++void houji_top_kernel_dump(uint64_t dt_ns);
++
++static uint64_t
++houji_unslide_ptr(uintptr_t p)
++{
++	if (!p) {
++		return 0;
++	}
++	uint64_t u = (uint64_t)VM_KERNEL_UNSLIDE(p);
++	return u ? u : (uint64_t)p;
++}
++
++void
++houji_kthread_record(uint64_t tid, uintptr_t fn_ptr)
++{
++	uint32_t slot = __atomic_fetch_add(&houji_kt_start_idx, 1u, __ATOMIC_RELAXED) % HOUJI_KT_START_MAX;
++	houji_kt_starts[slot].tid = tid;
++	houji_kt_starts[slot].fn = houji_unslide_ptr(fn_ptr);
++}
++
++static uint64_t
++houji_kthread_lookup_fn(uint64_t tid)
++{
++	for (unsigned i = 0; i < HOUJI_KT_START_MAX; i++) {
++		if (houji_kt_starts[i].tid == tid) {
++			return houji_kt_starts[i].fn;
++		}
++	}
++	return 0;
++}
++
++uint64_t
++houji_top_task_time_mach(task_t task)
++{
++	if (task == TASK_NULL) {
++		return 0;
++	}
++	struct recount_times_mach t = recount_task_times(task);
++	return t.rtm_user + t.rtm_system;
++}
++
++void
++houji_top_kernel_dump(uint64_t dt_ns)
++{
++	thread_t thread;
++	houji_kt_cur_n = 0;
++
++	task_lock(kernel_task);
++	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
++		if (houji_kt_cur_n >= HOUJI_KT_SNAP_MAX) {
++			break;
++		}
++		if ((thread->options & TH_OPT_IDLE_THREAD) != 0) {
++			continue;
++		}
++		struct houji_kt_snap *s = &houji_kt_cur[houji_kt_cur_n++];
++		s->tid = thread_tid(thread);
++		s->mach = recount_thread_time_mach(thread);
++		s->cont = houji_unslide_ptr((uintptr_t)thread->continuation);
++		processor_t lp = thread->last_processor;
++		s->cpu = (lp != PROCESSOR_NULL) ? lp->cpu_id : -1;
++	}
++	task_unlock(kernel_task);
++
++	if (dt_ns == 0) {
++		memcpy(houji_kt_prev, houji_kt_cur, houji_kt_cur_n * sizeof(houji_kt_cur[0]));
++		houji_kt_prev_n = houji_kt_cur_n;
++		return;
++	}
++
++	uint64_t top_tid[HOUJI_KT_TOP_SHOW];
++	uint64_t top_ms[HOUJI_KT_TOP_SHOW];
++	uint64_t top_cont[HOUJI_KT_TOP_SHOW];
++	int top_cpu[HOUJI_KT_TOP_SHOW];
++	unsigned top_n = 0;
++	uint64_t ktotal_ms = 0;
++
++	for (unsigned i = 0; i < houji_kt_cur_n; i++) {
++		uint64_t prev_m = 0;
++		for (unsigned j = 0; j < houji_kt_prev_n; j++) {
++			if (houji_kt_prev[j].tid == houji_kt_cur[i].tid) {
++				prev_m = houji_kt_prev[j].mach;
++				break;
++			}
++		}
++		if (houji_kt_cur[i].mach <= prev_m) {
++			continue;
++		}
++		uint64_t dns = 0;
++		absolutetime_to_nanoseconds(houji_kt_cur[i].mach - prev_m, &dns);
++		uint64_t ms = dns / 1000000ULL;
++		ktotal_ms += ms;
++		if (ms < 5ULL) {
++			continue;
++		}
++		unsigned pos = top_n;
++		while (pos > 0 && ms > top_ms[pos - 1]) {
++			if (pos < HOUJI_KT_TOP_SHOW) {
++				top_ms[pos] = top_ms[pos - 1];
++				top_tid[pos] = top_tid[pos - 1];
++				top_cont[pos] = top_cont[pos - 1];
++				top_cpu[pos] = top_cpu[pos - 1];
++			}
++			pos--;
++		}
++		if (pos < HOUJI_KT_TOP_SHOW) {
++			top_ms[pos] = ms;
++			top_tid[pos] = houji_kt_cur[i].tid;
++			top_cont[pos] = houji_kt_cur[i].cont;
++			top_cpu[pos] = houji_kt_cur[i].cpu;
++			if (top_n < HOUJI_KT_TOP_SHOW) {
++				top_n++;
++			}
++		}
++	}
++
++	char line[420];
++	int n = snprintf(line, sizeof(line), "HOUJI-TOP-KERN (%llus):",
++	    (unsigned long long)(dt_ns / 1000000000ULL));
++	for (unsigned k = 0; k < top_n && n < (int)sizeof(line) - 72; k++) {
++		uint64_t fn = houji_kthread_lookup_fn(top_tid[k]);
++		n += snprintf(line + n, sizeof(line) - (size_t)n, " t%llu(c%d,fn=%#llx,ct=%#llx)=%llums",
++		    (unsigned long long)top_tid[k], top_cpu[k],
++		    (unsigned long long)fn, (unsigned long long)top_cont[k],
++		    (unsigned long long)top_ms[k]);
++	}
++	snprintf(line + n, sizeof(line) - (size_t)n, " (ktotal=%llums n=%u)",
++	    (unsigned long long)ktotal_ms, houji_kt_cur_n);
++	printf("%s\n", line);
++
++	memcpy(houji_kt_prev, houji_kt_cur, houji_kt_cur_n * sizeof(houji_kt_cur[0]));
++	houji_kt_prev_n = houji_kt_cur_n;
++}
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 35cc23b..e1cde9c 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1913,6 +1913,10 @@ kernel_thread_create(
+ #endif
+ 	thread->reserved_stack = thread->kernel_stack;
+ 
++	{
++		extern void houji_kthread_record(uint64_t tid, uintptr_t fn_ptr);
++		houji_kthread_record(thread->thread_id, (uintptr_t)continuation);
++	}
+ 	if (debug_task & 1) {
+ 		kprintf("kernel_thread_create: thread = %p continuation = %p\n", thread, continuation);
+ 	}

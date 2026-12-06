@@ -538,11 +538,14 @@ int gmuWriteCore(uint32_t gmuDword, uint32_t value)
 	if (!r && gColdDevice.io.barrier) gColdDevice.io.barrier(gColdDevice.io.cookie);
 	return r;
 }
-int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError)
+int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError)
 {
 	if (!gHfiLock || gStage < 0x83 || gColdDevice.poisoned || gColdDevice.hfi.poisoned) return -1;
 	unsigned bw = 1;
 	const unsigned perf = ShengGmuPerfVote(level, &bw);
+	if (zeroBw && level == 1u) {
+		bw = 0u;
+	}
 	const uint32_t vote[3] = {1, perf, bw};
 	uint32_t out[16] = {}, error = 0;
 	size_t count = 0;
@@ -555,6 +558,10 @@ int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *ou
 	if (outError) *outError = error;
 	if (status != AdrenoHfiSuccess) return int(status);
 	return error ? -2 : 0;
+}
+int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError)
+{
+	return gpuVotePerfBw(level, false, outPerf, outBw, outError);
 }
 volatile uint8_t *smmu() { return gSmmuMap ? reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) : nullptr; }
 size_t smmuBytes() { return kSmmuWindow; }

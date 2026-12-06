@@ -191,10 +191,10 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..a80c4b2
+index 0000000..fc18582
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1194 @@
+@@ -0,0 +1,1204 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -309,6 +309,8 @@ index 0000000..a80c4b2
 +    IO80211Interface *service;unsigned stopping,worker_running;
 +    const char *error_domain,*operation;unsigned pci_trace,smmu_last_offset,smmu_last_value,smmu_seen,debug_wait;
 +    unsigned mhi_last_offset,mhi_last_value,mhi_seen;
++    uint64_t last_full_scan_ms,last_sweep_start_ms,auth_since_ms;
++    unsigned ps_boot_enabled,scan_pace_ms,scan_paced_count;
 +};
 +/* Wi-Fi's APSS QMP session. Platform-enabled profiles also hold the common
 + * mailbox lease from open through close; another AOP client cannot enter a
@@ -769,6 +771,8 @@ index 0000000..a80c4b2
 +    if(r->scan_kind!=GWN_SCAN_JOIN && r->scan_kind!=GWN_SCAN_ROAM) {
 +        r->scan_notice_pending=1;r->scan_notice_status=status;r->scan_notice_id=id;
 +    }
++    if(!status && r->wmi.bss_count>=5 && (r->scan_request.frequency_count>=10 || r->wmi.bss_count>=15))
++        r->last_full_scan_ms=gw_now(r);
 +    IOLog("HOUJI WIFI: scan id=%u status=%u BSS=%u kind=%u\n",id,status,r->wmi.bss_count,r->scan_kind);
 +}
 +static int gw_handoff(void) {
@@ -1005,7 +1009,13 @@ index 0000000..a80c4b2
 +        r->error_domain="WIFI_SETUP";r->operation="publish-interface";
 +        IOLockLock(r->lock);r->ready=1;r->powered=1;IOLockUnlock(r->lock);
 +        if(!r->owner->publishInterface())r->error=9;}
-+    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; not yet associated\n");
++    r->ps_boot_enabled=1u;
++    (void)PE_parse_boot_argn("houji-wifi-ps",&r->ps_boot_enabled,sizeof(r->ps_boot_enabled));
++    r->scan_pace_ms=60000u;
++    (void)PE_parse_boot_argn("houji-wifi-scan-ms",&r->scan_pace_ms,sizeof(r->scan_pace_ms));
++    if(r->scan_pace_ms>300000u)r->scan_pace_ms=300000u;
++    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; ps=%u scan-pace=%ums\n",
++        r->ps_boot_enabled,r->scan_pace_ms);
 +    unsigned idle_ticks=0,last_rx=0,last_tx=0;
 +    while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +        r->error_domain="TRANSPORT";r->operation="transport-poll";
@@ -1021,7 +1031,7 @@ index 0000000..a80c4b2
 +        gn_deliver(r);
 +        if(busy)idle_ticks=0;
 +        else if(idle_ticks<40)idle_ticks++;
-+        IOSleep(idle_ticks>=40?25:5);
++        IOSleep(idle_ticks>=40?(r->station.phase==GWT_IDLE?50:25):5);
 +    }
 +    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
 +        r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
@@ -2149,7 +2159,7 @@ index 0000000..b0d6a18
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
 new file mode 100644
-index 0000000..325bac2
+index 0000000..e0c9853
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_apple.h
 @@ -0,0 +1,233 @@
@@ -2388,7 +2398,7 @@ index 0000000..325bac2
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_ce.h b/iokit/Kernel/arm/houji_wifi_ce.h
 new file mode 100644
-index 0000000..682a883
+index 0000000..12fc39f
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_ce.h
 @@ -0,0 +1,158 @@
@@ -2552,7 +2562,7 @@ index 0000000..682a883
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_dp.h b/iokit/Kernel/arm/houji_wifi_dp.h
 new file mode 100644
-index 0000000..21c841a
+index 0000000..f9ea1e5
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_dp.h
 @@ -0,0 +1,813 @@
@@ -3842,7 +3852,7 @@ index 0000000..782a072
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_mhi.h b/iokit/Kernel/arm/houji_wifi_mhi.h
 new file mode 100644
-index 0000000..8e407ad
+index 0000000..d148751
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_mhi.h
 @@ -0,0 +1,360 @@
@@ -4208,7 +4218,7 @@ index 0000000..8e407ad
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_network.h b/iokit/Kernel/arm/houji_wifi_network.h
 new file mode 100644
-index 0000000..aabbeaf
+index 0000000..9b32c9a
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network.h
 @@ -0,0 +1,326 @@
@@ -4540,10 +4550,10 @@ index 0000000..aabbeaf
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji_wifi_network_impl.h
 new file mode 100644
-index 0000000..7ec2ae0
+index 0000000..4887a99
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,448 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
@@ -4956,15 +4966,28 @@ index 0000000..7ec2ae0
 +        if(!r->ready || !r->powered)return GWI_NOT_READY;
 +        struct gww_scan_request scan;unsigned cached=0;
 +        int error=gwn_scan_decode(&q,&scan,&cached);if(error)return error;
-+        if(cached && r->wmi.bss_count && !r->scan_pending && !r->wmi.scanning) {
++        uint64_t now_ms=gw_now(r);
++        unsigned in_sweep=(r->last_sweep_start_ms>0 && now_ms>=r->last_sweep_start_ms && (now_ms-r->last_sweep_start_ms)<3500ULL);
++        unsigned paced=(!cached && r->scan_pace_ms && r->station.phase==GWT_IDLE && !r->profile_valid &&
++            scan.ssid_count==0 && r->wmi.bss_count>=5 && !in_sweep &&
++            r->last_full_scan_ms>0 && now_ms>=r->last_full_scan_ms &&
++            (now_ms-r->last_full_scan_ms)<(uint64_t)r->scan_pace_ms);
++        if((cached || paced) && r->wmi.bss_count && !r->scan_pending && !r->wmi.scanning) {
 +            if(cursor){cursor->index=0;cursor->generation=r->wmi.scan_id;}
 +            r->scan_notice_pending=1;r->scan_notice_status=0;r->scan_notice_id=r->wmi.scan_id;
++            if(paced) {
++                r->scan_paced_count++;
++                if(r->scan_paced_count<=5 || (r->scan_paced_count%5)==0)
++                    IOLog("HOUJI WIFI: scan paced #%u age=%llums bss=%u\n",
++                        r->scan_paced_count,(unsigned long long)(now_ms-r->last_full_scan_ms),r->wmi.bss_count);
++            }
 +            if(capacity){gwq_copy(output,q.data,q.bytes);*bytes=q.bytes;}
 +            return GWI_OK;
 +        }
 +        if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
 +           (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN && r->station.phase!=GWT_STOPPING))return GWI_BUSY;
 +        r->scan_request=scan;r->scan_pending=1;
++        if(!in_sweep && scan.ssid_count==0 && r->station.phase==GWT_IDLE)r->last_sweep_start_ms=now_ms;
 +        if(cursor){cursor->index=0;cursor->generation=r->wmi.scan_id;}
 +        IOLog("HOUJI WIFI: scan queued type=%#x active=%u cached=%u ssids=%u freqs=%u\n",
 +            q.type,scan.active,cached,scan.ssid_count,scan.frequency_count);
@@ -6092,7 +6115,7 @@ index 0000000..9de3b54
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_regulatory.h b/iokit/Kernel/arm/houji_wifi_regulatory.h
 new file mode 100644
-index 0000000..b272f25
+index 0000000..dd89a47
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_regulatory.h
 @@ -0,0 +1,126 @@
@@ -6842,10 +6865,10 @@ index 0000000..64c9af9
 +}
 diff --git a/iokit/Kernel/arm/houji_wifi_session_impl.h b/iokit/Kernel/arm/houji_wifi_session_impl.h
 new file mode 100644
-index 0000000..c36f3e2
+index 0000000..656290c
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,209 @@
 +/* Worker-only connection scheduling. A live profile is a volatile session
 + * credential, never a disk store. Explicit leave/power-off erases it. */
 +static void gn_forget_profile(houji_wifi_runtime *r) {
@@ -6880,6 +6903,10 @@ index 0000000..c36f3e2
 +    if(join->has_bssid){q->bssid_count=1;gwq_copy(q->bssids[0],join->bssid,6);}
 +}
 +static int gn_begin_scan(houji_wifi_runtime *r,unsigned kind,struct gww_scan_request *q) {
++    if(r->station.ps_enabled) {
++        (void)gwt_set_powersave(&r->station,0);
++        IOLog("HOUJI WIFI: STA powersave=0 (scan)\n");
++    }
 +    q->connected=r->station.phase==GWT_RUN;q->home_frequency=q->connected?r->station.request.bss.frequency:0;
 +    int error=gww_scan_begin(&r->wmi,&r->wio,q);
 +    if(!error){r->scan_kind=kind;r->scan_wait=1;r->join_scan_id=r->wmi.scan_id;}
@@ -6921,6 +6948,7 @@ index 0000000..c36f3e2
 +        gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
 +        if(r->wmi.scanning){(void)gww_scan_cancel(&r->wmi,&r->wio);return;}
 +        unsigned reason=r->disconnect_pending;r->disconnect_pending=0;r->scan_wait=r->scan_kind=0;
++        if(r->station.ps_enabled){(void)gwt_set_powersave(&r->station,0);IOLog("HOUJI WIFI: STA powersave=0 (disc)\n");}
 +        r->reclaim_pending=r->dp.queues!=0;(void)gwt_disconnect(&r->station,reason);
 +    }
 +    if(!r->powered)return;
@@ -7038,6 +7066,16 @@ index 0000000..c36f3e2
 +            gn_directed_scan(&desired,&scan);gwn_clear(&desired,sizeof(desired));r->next_roam_scan=now+120000;
 +            (void)gn_begin_scan(r,GWN_SCAN_ROAM,&scan);
 +        }
++    }
++    if(r->station.phase==GWT_RUN && r->dp.authorized) {
++        if(!r->auth_since_ms)r->auth_since_ms=now;
++        if(r->ps_boot_enabled && !r->station.ps_enabled && !r->wmi.scanning && !r->scan_pending &&
++           !r->join_pending && !r->disconnect_pending && now>=r->auth_since_ms && (now-r->auth_since_ms)>=2000ULL) {
++            if(!gwt_set_powersave(&r->station,1))
++                IOLog("HOUJI WIFI: STA powersave=1 (inact=100ms)\n");
++        }
++    } else {
++        r->auth_since_ms=0;
 +    }
 +}
 diff --git a/iokit/Kernel/arm/houji_wifi_smmu.h b/iokit/Kernel/arm/houji_wifi_smmu.h
@@ -7223,10 +7261,10 @@ index 0000000..ed20469
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_station.h b/iokit/Kernel/arm/houji_wifi_station.h
 new file mode 100644
-index 0000000..46a76fb
+index 0000000..868a451
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_station.h
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,541 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 station control: Linux v6.12 ath12k wmi.h/wmi.c/mac.c/hw.c.
 + * Legacy 20 MHz, open authentication, PSK or SAE with CCMP-128. The kernel
@@ -7300,6 +7338,7 @@ index 0000000..46a76fb
 +    unsigned stop_stage,stop_confirm,delete_confirm,reason,seq,authorized,installed;
 +    unsigned tx_pending,tx_failed,mgmt_retries,key_pending,key_confirm,key_index,key_pairwise;
 +    unsigned active_policy; /* ACTIVE WMI policy submitted, not a firmware readback. */
++    unsigned ps_enabled;
 +    uint32_t cookie,tx_cookie;uint64_t deadline,tx_deadline,mgmt_retry_at,key_deadline,key_rsc;
 +    uint8_t rates[16],rate_count,key_hash[32],installed_hash[5][32];
 +};
@@ -7317,7 +7356,7 @@ index 0000000..46a76fb
 +    if(!s || !s->wmi || reason>65535)return GWT_ARGUMENT;
 +    if(s->phase==GWT_IDLE || s->phase==GWT_STOPPING)return GWT_OK;
 +    if(s->phase==GWT_FAILED)return GWT_UNAVAILABLE;
-+    s->reason=reason?reason:3;s->authorized=0;s->stop_stage=0;s->stop_confirm=0;s->delete_confirm=0;
++    s->reason=reason?reason:3;s->authorized=0;s->ps_enabled=0;s->stop_stage=0;s->stop_confirm=0;s->delete_confirm=0;
 +    if(s->peer_mapped && s->ops.port)s->ops.port(s->ops.context,s->peer_id,0);
 +    gwt_phase(s,GWT_STOPPING);return GWT_OK;
 +}
@@ -7346,7 +7385,19 @@ index 0000000..46a76fb
 +    }
 +    uint8_t p[16];gwt_command(p,sizeof(p),0x9001,108);
 +    if(gwt_send(s,p,sizeof(p)))return GWT_TRANSPORT;
-+    s->active_policy=1;return GWT_OK;
++    s->active_policy=1;s->ps_enabled=0;return GWT_OK;
++}
++static inline int gwt_set_powersave(struct gwt_state *s,unsigned enable) {
++    if(!s || !s->wmi || !s->io || !s->wmi->vdev || !s->wmi->fw_ready || s->wmi->error)return GWT_UNAVAILABLE;
++    if(enable) {
++        uint8_t pp[20];gwt_command(pp,sizeof(pp),0x9002,109);
++        gwq_w32(pp+12,3u);gwq_w32(pp+16,100u); /* WMI_STA_PS_PARAM_INACTIVITY_TIME = 100 ms */
++        if(gwt_send(s,pp,sizeof(pp)))return GWT_TRANSPORT;
++    }
++    uint8_t p[16];gwt_command(p,sizeof(p),0x9001,108);
++    gwq_w32(p+12,enable?1u:0u);
++    if(gwt_send(s,p,sizeof(p)))return GWT_TRANSPORT;
++    s->ps_enabled=enable?1u:0u;return GWT_OK;
 +}
 +static inline int gwt_vdev_command(struct gwt_state *s,unsigned id,unsigned tag) {
 +    uint8_t p[12];gwt_command(p,sizeof(p),id,tag);return gwt_send(s,p,sizeof(p));
@@ -7757,7 +7808,7 @@ index 0000000..46a76fb
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_wmi.h b/iokit/Kernel/arm/houji_wifi_wmi.h
 new file mode 100644
-index 0000000..5225283
+index 0000000..fca8ebd
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_wmi.h
 @@ -0,0 +1,563 @@
@@ -29304,7 +29355,7 @@ new file mode 100644
 index 0000000..28aebbe
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ccopy.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/codec/ccopy.c"
 diff --git a/libkern/crypto/houji_wifi_sae_crypto.c b/libkern/crypto/houji_wifi_sae_crypto.c
 new file mode 100644
@@ -29429,124 +29480,124 @@ new file mode 100644
 index 0000000..ffe3018
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_dec32be.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/codec/dec32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_ec_p256_m31.c b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
 new file mode 100644
 index 0000000..46c593a
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_ec_p256_m31.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/ec/ec_p256_m31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_enc32be.c b/libkern/crypto/houji_wifi_sae_enc32be.c
 new file mode 100644
 index 0000000..fadcbab
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_enc32be.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/codec/enc32be.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_add.c b/libkern/crypto/houji_wifi_sae_i31_add.c
 new file mode 100644
 index 0000000..ed397a4
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_add.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_add.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_bitlen.c b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
 new file mode 100644
 index 0000000..6cd0b49
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_bitlen.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_bitlen.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decmod.c b/libkern/crypto/houji_wifi_sae_i31_decmod.c
 new file mode 100644
 index 0000000..0aa540e
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decmod.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decmod.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decode.c b/libkern/crypto/houji_wifi_sae_i31_decode.c
 new file mode 100644
 index 0000000..e23c212
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decode.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_decred.c b/libkern/crypto/houji_wifi_sae_i31_decred.c
 new file mode 100644
 index 0000000..6934470
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_decred.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_decred.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_encode.c b/libkern/crypto/houji_wifi_sae_i31_encode.c
 new file mode 100644
 index 0000000..9fbc232
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_encode.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_encode.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_modpow.c b/libkern/crypto/houji_wifi_sae_i31_modpow.c
 new file mode 100644
 index 0000000..b457cb7
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_modpow.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_modpow.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_montmul.c b/libkern/crypto/houji_wifi_sae_i31_montmul.c
 new file mode 100644
 index 0000000..929861c
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_montmul.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_montmul.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_muladd.c b/libkern/crypto/houji_wifi_sae_i31_muladd.c
 new file mode 100644
 index 0000000..88d0db6
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_muladd.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_muladd.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_ninv31.c b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
 new file mode 100644
 index 0000000..3361565
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_ninv31.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_ninv31.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_rshift.c b/libkern/crypto/houji_wifi_sae_i31_rshift.c
 new file mode 100644
 index 0000000..b976309
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_rshift.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_rshift.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_sub.c b/libkern/crypto/houji_wifi_sae_i31_sub.c
 new file mode 100644
 index 0000000..752a281
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_sub.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_sub.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i31_tmont.c b/libkern/crypto/houji_wifi_sae_i31_tmont.c
 new file mode 100644
 index 0000000..3e4e346
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i31_tmont.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i31_tmont.c"
 diff --git a/libkern/crypto/houji_wifi_sae_i32_div32.c b/libkern/crypto/houji_wifi_sae_i32_div32.c
 new file mode 100644
 index 0000000..15c3c3d
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_i32_div32.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/int/i32_div32.c"
 diff --git a/libkern/crypto/houji_wifi_sae_sha2small.c b/libkern/crypto/houji_wifi_sae_sha2small.c
 new file mode 100644
 index 0000000..eaa6fec
 --- /dev/null
 +++ b/libkern/crypto/houji_wifi_sae_sha2small.c
-@@ -0,0 +1,1 @@
+@@ -0,0 +1 @@
 +#include "houji_wifi_bearssl/src/hash/sha2small.c"
