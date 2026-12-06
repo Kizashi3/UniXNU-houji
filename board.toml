@@ -1,4 +1,4 @@
-# Xiaomi 14 (houji): XNU first-entry build; no system volume or storage driver yet.
+# Xiaomi 14 (houji / SM8650): iOS 16.7.16 (20H392) UniXNU community device configuration.
 [board]
 name = "houji"
 soc = "SM8650"
@@ -88,10 +88,10 @@ roots = [
 ]
 
 [payload]
-volume = "GIULIAESP"
+volume = "HOUJIESP"
 size_mib = 192
 loader = "firmware"
-title = "Xiaomi 14 houji XNU first entry (no system volume)"
+title = "Xiaomi 14 houji iOS 16.7.16 (20H392)"
 # The first-entry handoff window, not total installed device RAM.
 dram_size = "0x10000000"
 panic_screen = false
