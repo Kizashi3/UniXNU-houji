@@ -856,6 +856,17 @@ jobs:
               fi
             fi
             test -f out/houji/tree/drivers/ArmCpu/ArmCpu.cpp
+            if [ -f "$DEVICE_DIR/patches/drivers/ArmCpu/houji-secondary-resume.patch" ]; then
+              if git -C out/houji/tree/drivers/ArmCpu apply --check "$DEVICE_DIR/patches/drivers/ArmCpu/houji-secondary-resume.patch" 2>/dev/null; then
+                git -C out/houji/tree/drivers/ArmCpu apply "$DEVICE_DIR/patches/drivers/ArmCpu/houji-secondary-resume.patch"
+                echo "Applied houji-secondary-resume.patch to ArmCpu"
+              elif git -C out/houji/tree/drivers/ArmCpu apply --reverse --check "$DEVICE_DIR/patches/drivers/ArmCpu/houji-secondary-resume.patch" 2>/dev/null; then
+                echo "houji-secondary-resume.patch already applied to ArmCpu"
+              else
+                echo "ERROR: houji-secondary-resume.patch failed to apply cleanly to ArmCpu"
+                exit 1
+              fi
+            fi
             echo "ArmCpu sources OK"
           } 2>&1 | tee -a "$DIAG_DIR/early-steps.log"
 

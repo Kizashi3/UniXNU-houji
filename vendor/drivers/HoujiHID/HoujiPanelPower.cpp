@@ -25,6 +25,7 @@ int houji_panel_wake_pending(void);
 void houji_panel_wake_frame(uint64_t startedAt, int visible);
 int houji_panel_is_blank(void);
 void houji_battery_set_display_blank(int blank);
+void houji_cpu_hotplug_wake_hint(void);
 }
 
 namespace {
@@ -448,6 +449,7 @@ extern "C" void houji_panel_observe(uint32_t selector, const uint64_t *scalars, 
         gPanelRequested = desired;
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
+        if (desired == 2) houji_cpu_hotplug_wake_hint();
         IOLog("HOUJI-PANEL: backboardd requested on=%u\n", desired - 1u);
         return;
     }
@@ -607,7 +609,7 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
     if (gBlWakeHold) {
         gBlWakeTarget = level;
         IOLockUnlock(gPanelLock);
-        if (unblanked) houji_battery_set_display_blank(0);
+        if (unblanked) { houji_battery_set_display_blank(0); houji_cpu_hotplug_wake_hint(); }
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
@@ -623,19 +625,19 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         __atomic_store_n(&gBlWakePendingAtomic, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
-        if (unblanked) houji_battery_set_display_blank(0);
+        if (unblanked) { houji_battery_set_display_blank(0); houji_cpu_hotplug_wake_hint(); }
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
     if (level == gBlCur && !(gBlReq & 0x80000000u)) {
         IOLockUnlock(gPanelLock);
-        if (unblanked) houji_battery_set_display_blank(0);
+        if (unblanked) { houji_battery_set_display_blank(0); houji_cpu_hotplug_wake_hint(); }
         return 1;
     }
     gBlReq = 0x80000000u | level;
     IOLockWakeup(gPanelLock, &gPanelRequested, false);
     IOLockUnlock(gPanelLock);
-    if (unblanked) houji_battery_set_display_blank(0);
+    if (unblanked) { houji_battery_set_display_blank(0); houji_cpu_hotplug_wake_hint(); }
     if (blVerboseLog()) {
         if (isNits) {
             IOLog("HOUJI-BL: set nits=%u.%02u -> level=%u\n", nitsWhole, nitsFrac, level);

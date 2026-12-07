@@ -1,0 +1,51 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 048c2f9..421e67d 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -686,7 +686,6 @@ void ArmCpu::startSecondary (void)
+ void ArmCpu::initCPU (bool boot)
+ {
+   if (secondary) {
+-    if (!boot) { panic ("ArmCpu: secondary resume is unsupported"); }
+     armcpu_smp_step[logicalId] = 5;
+     uint64_t mpidr;
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+@@ -703,7 +702,7 @@ void ArmCpu::initCPU (bool boot)
+     enableCPUTimeBase (true);
+     setCPUState (kIOCPUStateRunning);
+     armcpu_smp_step[logicalId] = 7;
+-    armcpu_smp_running = armcpu_smp_running + 1;
++    if (boot) { armcpu_smp_running = armcpu_smp_running + 1; }
+     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
+     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
+     if (gSelfIpi) { signalCPU (this); }
+@@ -1028,7 +1027,28 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+   cleanToMemory (ResetHandlerData, 0x1000);
+   cleanToMemory (const_boot_args, 0x1000);
+   armcpu_smp_step[logicalId] = 4;
+-  int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
++  const uint64_t targetAff = affinity & 0xff00ffffffULL;
++  // Ensure a recently offlined core has physically reached PSCI OFF before CPU_ON.
++  if (gCounterHz != 0) {
++    const uint64_t waitStart = counter ();
++    const uint64_t waitLimit = gCounterHz / 20ULL; // 50 ms
++    while (psciCall (hvc, 0xc4000004ULL, targetAff, 0, 0) != 1) {
++      if (counter () - waitStart > waitLimit) { break; }
++      __asm__ volatile ("yield" ::: "memory");
++    }
++  }
++  // Re-wake and reprogram the secondary redistributor before every CPU_ON when smp-gic=1.
++  if (gRemoteGic) { (void)wakeRedistributor (false); }
++  int64_t result = psciCall (hvc, 0xc4000003ULL, targetAff, entry, 0);
++  if (result == -4 && gCounterHz != 0) {
++    // PSCI_ALREADY_ON: core may still be finishing CPU_OFF; retry briefly.
++    const uint64_t retryStart = counter ();
++    const uint64_t retryLimit = gCounterHz / 50ULL; // 20 ms
++    while (result == -4 && counter () - retryStart < retryLimit) {
++      __asm__ volatile ("yield" ::: "memory");
++      result = psciCall (hvc, 0xc4000003ULL, targetAff, entry, 0);
++    }
++  }
+   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+ }

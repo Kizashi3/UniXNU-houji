@@ -6,6 +6,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -20,6 +22,10 @@ uint64_t houji_gpu_submit_activity(void);
 uint32_t houji_gpu_outstanding(void);
 void houji_thermal_probe_start(void);
 unsigned houji_thermal_pressure_level(void);
+int houji_cpu_hotplug_set_enabled(int en);
+int houji_cpu_offline(int cpu);
+int houji_cpu_online(int cpu);
+int houji_cpu_state(int cpu);
 extern volatile uint32_t native_adreno_wptr_fence[4];
 }
 
@@ -213,6 +219,9 @@ gpuCap()
 // ---- 4-Domain CPU EPSS Dynamic Governor ----
 namespace CpuDvfs {
 constexpr unsigned kDomains = 4u, kRows = 40u;
+volatile uint32_t gBigCoresOffline = 0;
+volatile uint32_t gHotplugWakeEvent = 0;
+volatile uint32_t gHotplugEarlyWake = 0;
 constexpr unsigned kCpuDomain[8] = {0, 0, 3, 3, 3, 1, 1, 2};
 constexpr unsigned kCounts[4] = {2, 2, 1, 3};
 constexpr uint32_t kEffCaps[4] = {1804800u, 2265600u, 2592000u, 2380800u};
@@ -385,9 +394,14 @@ worker(void *, wait_result_t)
 		const bool boosted = !blank && (touchAgeNs < 200000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
 
+		const bool bigOff = (__atomic_load_n(&gBigCoresOffline, __ATOMIC_ACQUIRE) != 0u);
 		for (unsigned id = 0; id < kDomains; ++id) {
 			Domain &w = gDom[id];
 			if (w.bad) {
+				continue;
+			}
+			if (bigOff && id != 0u) {
+				w.load = 0u;
 				continue;
 			}
 			w.load = busy[id];
@@ -526,6 +540,231 @@ socPowerAuditOnce()
 	    usbGdsc, usbMst, usbPipe, pcie0, pcie1, pcie1P, ufsG, ufsMem, camAxi, vidAxi, dispAxi);
 }
 
+void
+usb3PowerDownOnce()
+{
+	/* Phase 1b: Fastboot leaves SM8650 USB30_PRIM GDSC + branch clocks ON (~150-250 mW).
+	 * Gate with boot-arg houji-usb3-off=0 to disable. Uses exact Linux v6.12 gcc-sm8650.c offsets. */
+	uint32_t usbOff = 1u;
+	PE_parse_boot_argn("houji-usb3-off", &usbOff, sizeof(usbOff));
+	if (!usbOff) {
+		IOLog("HOUJI USB3 OFF: skipped by boot-arg houji-usb3-off=0\n");
+		return;
+	}
+
+	IODeviceMemory *m39 = IODeviceMemory::withRange(0x00139000ULL, 0x1000ULL);
+	IOMemoryMap *map39 = m39 ? m39->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (m39) m39->release();
+	if (!map39) {
+		IOLog("HOUJI USB3 OFF: map 0x139000 failed\n");
+		return;
+	}
+	const uintptr_t b39 = static_cast<uintptr_t>(map39->getVirtualAddress());
+	auto rd39 = [b39](uint32_t o) -> uint32_t {
+		return *reinterpret_cast<const volatile uint32_t *>(b39 + o);
+	};
+	auto wr39 = [b39](uint32_t o, uint32_t v) {
+		*reinterpret_cast<volatile uint32_t *>(b39 + o) = v;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	};
+
+	const uint32_t gdsc0 = rd39(0x004u);
+	const uint32_t mst0  = rd39(0x018u);
+	const uint32_t slp0  = rd39(0x024u);
+	const uint32_t mock0 = rd39(0x028u);
+	const uint32_t aux0  = rd39(0x060u);
+	const uint32_t caux0 = rd39(0x064u);
+	const uint32_t pipe0 = rd39(0x068u);
+	const uint32_t cnoc0 = rd39(0x088u);
+	const uint32_t aggr0 = rd39(0x08cu);
+
+	uint32_t dctl0 = 0xdeadbeefu;
+	if ((gdsc0 & 0x80000000u) && !(mst0 & 0x80000000u) && !(cnoc0 & 0x80000000u)) {
+		IODeviceMemory *md = IODeviceMemory::withRange(0x0a60c000ULL, 0x1000ULL);
+		IOMemoryMap *mapd = md ? md->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+		if (md) md->release();
+		if (mapd) {
+			const uintptr_t bd = static_cast<uintptr_t>(mapd->getVirtualAddress());
+			volatile uint32_t *dctl = reinterpret_cast<volatile uint32_t *>(bd + 0x704u);
+			const volatile uint32_t *dsts = reinterpret_cast<const volatile uint32_t *>(bd + 0x70cu);
+			dctl0 = *dctl;
+			if (dctl0 & 0x80000000u) {
+				*dctl = dctl0 & ~0x80000000u;
+				__asm__ volatile ("dsb sy" ::: "memory");
+				for (unsigned i = 0; i < 50u; ++i) {
+					if ((*dsts & (1u << 22)) != 0u) break;
+					IODelay(100);
+				}
+			}
+			mapd->release();
+		}
+	}
+
+	if (pipe0 & 1u) {
+		wr39(0x068u, pipe0 & ~1u);
+		IODelay(50);
+	}
+	static const uint32_t kBranches[] = { 0x064u, 0x060u, 0x028u, 0x024u, 0x018u, 0x088u, 0x08cu };
+	for (unsigned k = 0; k < sizeof(kBranches) / sizeof(kBranches[0]); ++k) {
+		const uint32_t off = kBranches[k];
+		const uint32_t cur = rd39(off);
+		if (cur & 1u) {
+			wr39(off, cur & ~1u);
+			for (unsigned i = 0; i < 200u; ++i) {
+				if (rd39(off) & 0x80000000u) break;
+				IODelay(10);
+			}
+		}
+	}
+
+	if ((gdsc0 & 0x80000000u) || !(gdsc0 & 1u)) {
+		wr39(0x004u, rd39(0x004u) | 1u);
+		for (unsigned i = 0; i < 500u; ++i) {
+			if (!(rd39(0x004u) & 0x80000000u)) break;
+			IODelay(10);
+		}
+	}
+
+	const uint32_t gdsc1 = rd39(0x004u);
+	const uint32_t mst1  = rd39(0x018u);
+	const uint32_t pipe1 = rd39(0x068u);
+	const uint32_t cnoc1 = rd39(0x088u);
+	const uint32_t aggr1 = rd39(0x08cu);
+	map39->release();
+
+	uint32_t phyg0 = 0xdeadbeefu, phyg1 = 0xdeadbeefu;
+	IODeviceMemory *m50 = IODeviceMemory::withRange(0x00150000ULL, 0x1000ULL);
+	IOMemoryMap *map50 = m50 ? m50->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (m50) m50->release();
+	if (map50) {
+		volatile uint32_t *pg = reinterpret_cast<volatile uint32_t *>(map50->getVirtualAddress() + 0x018u);
+		phyg0 = *pg;
+		if ((phyg0 & 0x80000000u) || !(phyg0 & 1u)) {
+			*pg = phyg0 | 1u;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			for (unsigned i = 0; i < 500u; ++i) {
+				if (!(*pg & 0x80000000u)) break;
+				IODelay(10);
+			}
+		}
+		phyg1 = *pg;
+		map50->release();
+	}
+
+	IOLog("HOUJI USB3 OFF: gdsc=%08x->%08x phyg=%08x->%08x mst=%08x->%08x pipe=%08x->%08x "
+	      "axi=%08x/%08x->%08x/%08x aux=%08x/%08x slp=%08x mock=%08x dctl=%08x\n",
+	    gdsc0, gdsc1, phyg0, phyg1, mst0, mst1, pipe0, pipe1,
+	    cnoc0, aggr0, cnoc1, aggr1, aux0, caux0, slp0, mock0, dctl0);
+}
+
+void
+hotplugWaitMs(uint32_t ms)
+{
+	if (__atomic_exchange_n(&gHotplugWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	assert_wait_timeout((event_t)&gHotplugWakeEvent, THREAD_UNINT, ms, kMillisecondScale);
+	if (__atomic_exchange_n(&gHotplugWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+	(void)__atomic_exchange_n(&gHotplugWakeEvent, 0u, __ATOMIC_ACQ_REL);
+}
+
+void
+hotplugWorker(void *, wait_result_t)
+{
+	uint32_t en = 1u;
+	PE_parse_boot_argn("houji-cpu-hotplug", &en, sizeof(en));
+	if (!en) {
+		IOLog("HOUJI-HOTPLUG: disabled by boot-arg houji-cpu-hotplug=0\n");
+		return;
+	}
+	IOSleep(15000);
+	houji_cpu_hotplug_set_enabled(1);
+	IOLog("HOUJI-HOTPLUG: armed (blank>=3s -> PSCI CPU_OFF cpu2..7; wake -> PSCI CPU_ON)\n");
+
+	uint32_t offlineMask = 0u;
+	uint64_t blankSinceNs = 0ULL;
+	uint32_t offCycles = 0u, onCycles = 0u, failCount = 0u;
+
+	for (;;) {
+		const bool earlyWake = (__atomic_exchange_n(&gHotplugEarlyWake, 0u, __ATOMIC_ACQ_REL) != 0u);
+		const bool blank = (houji_panel_is_blank() != 0);
+		if (!blank || earlyWake) {
+			blankSinceNs = 0ULL;
+			if (offlineMask != 0u) {
+				const uint64_t t0 = nowUs();
+				uint32_t brought = 0u;
+				int lastErr = 0;
+				for (int c = 2; c <= 7; ++c) {
+					if (!(offlineMask & (1u << c))) continue;
+					const int rc = houji_cpu_online(c);
+					if (rc == 0) {
+						offlineMask &= ~(1u << c);
+						brought |= (1u << c);
+					} else {
+						lastErr = rc;
+						++failCount;
+					}
+				}
+				if (offlineMask == 0u) {
+					__atomic_store_n(&gBigCoresOffline, 0u, __ATOMIC_RELEASE);
+				}
+				++onCycles;
+				IOLog("HOUJI-HOTPLUG: onlined mask=0x%02x rem=0x%02x err=%d cycles=%u/%u fails=%u in %u ms (early=%u)\n",
+				    brought, offlineMask, lastErr, offCycles, onCycles, failCount,
+				    (unsigned)((nowUs() - t0) / 1000ULL), earlyWake ? 1u : 0u);
+			}
+			hotplugWaitMs(500u);
+			continue;
+		}
+
+		const uint64_t tNow = nowNs();
+		if (blankSinceNs == 0ULL) {
+			blankSinceNs = tNow;
+		}
+		if (offlineMask == 0u && (tNow - blankSinceNs) >= 3000000000ULL && failCount < 6u) {
+			for (unsigned id = 1u; id < kDomains; ++id) {
+				if (!gDom[id].bad && gDom[id].cur != 0u) {
+					(void)vote(id, 0u);
+				}
+			}
+			const uint64_t t0 = nowUs();
+			bool aborted = false;
+			int lastErr = 0;
+			for (int c = 7; c >= 2; --c) {
+				if (houji_panel_is_blank() == 0 ||
+				    __atomic_load_n(&gHotplugEarlyWake, __ATOMIC_ACQUIRE) != 0u) {
+					aborted = true;
+					break;
+				}
+				const int rc = houji_cpu_offline(c);
+				if (rc == 0) {
+					offlineMask |= (1u << c);
+				} else {
+					lastErr = rc;
+					++failCount;
+					break;
+				}
+			}
+			if (aborted) {
+				continue;
+			}
+			if (offlineMask == 0xfcu) {
+				__atomic_store_n(&gBigCoresOffline, 1u, __ATOMIC_RELEASE);
+			}
+			++offCycles;
+			IOLog("HOUJI-HOTPLUG: offlined mask=0x%02x err=%d cycles=%u/%u fails=%u in %u ms\n",
+			    offlineMask, lastErr, offCycles, onCycles, failCount,
+			    (unsigned)((nowUs() - t0) / 1000ULL));
+		}
+		hotplugWaitMs(500u);
+	}
+}
+
+
 bool
 start()
 {
@@ -534,6 +773,7 @@ start()
 	}
 	psciProbeOnce();
 	socPowerAuditOnce();
+	usb3PowerDownOnce();
 	PE_parse_boot_argn("houji_cpu_turbo", &gCpuTurbo, sizeof(gCpuTurbo));
 	for (unsigned id = 0; id < kDomains; ++id) {
 		if (!initDomain(id)) {
@@ -549,6 +789,10 @@ start()
 	thread_t t = nullptr;
 	if (kernel_thread_start_priority(worker, nullptr, 31, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
+		thread_t ht = nullptr;
+		if (kernel_thread_start_priority(hotplugWorker, nullptr, 31, &ht) == KERN_SUCCESS) {
+			thread_deallocate(ht);
+		}
 		return true;
 	}
 	__atomic_store_n(&gCpuDvfsActive, 0u, __ATOMIC_RELEASE);
@@ -837,6 +1081,14 @@ houji_dvfs_touch(void)
 		    !__atomic_compare_exchange_n(&gTouchBurstTime, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		}
 	}
+}
+
+void
+houji_cpu_hotplug_wake_hint(void)
+{
+	__atomic_store_n(&CpuDvfs::gHotplugEarlyWake, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&CpuDvfs::gHotplugWakeEvent, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&CpuDvfs::gHotplugWakeEvent);
 }
 
 int

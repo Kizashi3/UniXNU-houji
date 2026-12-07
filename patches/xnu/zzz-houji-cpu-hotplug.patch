@@ -1,0 +1,97 @@
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index c4a6c82..bc4ce05 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -634,6 +634,10 @@ cpu_signal_handler_internal(boolean_t disable_signal)
+ 	}
+ }
+ 
++#if defined(BCM2837)
++volatile uint32_t houji_cpu_hotplug_enabled = 0;
++#endif
++
+ void
+ cpu_exit_wait(int cpu_id)
+ {
+@@ -679,6 +683,32 @@ cpu_exit_wait(int cpu_id)
+ 		while (!((*(volatile unsigned int*)&cpu_data_ptr->cpu_sleep_token) == ARM_CPU_ON_SLEEP_PATH)) {
+ 		}
+ 		;
++#if defined(BCM2837)
++		if (houji_cpu_hotplug_enabled && !ml_is_quiescing()) {
++			/* Wait until EL3 PSCI confirms physical CPU_OFF (AFFINITY_INFO == 1: OFF). */
++			const uint64_t aff = (uint64_t)cpu_data_ptr->cpu_phys_id & 0xff00ffffffULL;
++			uint64_t freq = 0, t0 = 0, now = 0;
++			__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
++			__asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (t0));
++			const uint64_t limit = freq ? (freq / 20ULL) : 1000000ULL;
++			for (;;) {
++				register uint64_t x0 __asm__ ("x0") = 0xc4000004ULL;
++				register uint64_t x1 __asm__ ("x1") = aff;
++				register uint64_t x2 __asm__ ("x2") = 0;
++				register uint64_t x3 __asm__ ("x3") = 0;
++				__asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3)
++				    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++				      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++				if ((int64_t)x0 == 1) {
++					break;
++				}
++				__asm__ volatile ("yield; isb; mrs %0, cntvct_el0" : "=r" (now));
++				if (now - t0 > limit) {
++					break;
++				}
++			}
++		}
++#endif
+ 	}
+ }
+ 
+@@ -861,6 +891,15 @@ ml_cpu_can_exit(__unused int cpu_id, processor_reason_t reason)
+ 	if (ml_is_quiescing()) {
+ 		return true;
+ 	}
++#if defined(BCM2837)
++	if (houji_cpu_hotplug_enabled &&
++	    reason == REASON_SYSTEM &&
++	    cpu_id > 0 && cpu_id < MAX_CPUS &&
++	    CpuDataEntries[cpu_id].cpu_data_vaddr != NULL &&
++	    CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
++		return true;
++	}
++#endif
+ #if HAS_CLUSTER && USE_APPLEARMSMP
+ 	/*
+ 	 * Until the feature is known to be stable, guard it with a boot-arg
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 45cc0d2..1999896 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -355,6 +355,28 @@ cpu_sleep(void)
+ #endif
+ 	}
+ #else
++#if defined(BCM2837)
++	if (cpu_data_ptr != &BootCpuData && !ml_is_quiescing()) {
++		PE_cpu_machine_quiesce(cpu_data_ptr->cpu_id);
++		__asm__ volatile ("msr daifset, #15" ::: "memory");
++		cpu_data_ptr->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
++		__builtin_arm_dsb(DSB_SY);
++		flush_dcache((vm_offset_t)&cpu_data_ptr->cpu_sleep_token,
++		    sizeof(cpu_data_ptr->cpu_sleep_token), FALSE);
++		CleanPoC_Dcache();
++		__asm__ volatile ("dsb sy\n\tisb" ::: "memory");
++		register uint64_t x0 __asm__ ("x0") = 0x84000002ULL; /* PSCI_CPU_OFF */
++		register uint64_t x1 __asm__ ("x1") = 0;
++		register uint64_t x2 __asm__ ("x2") = 0;
++		register uint64_t x3 __asm__ ("x3") = 0;
++		__asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3)
++		    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		      "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		for (;;) {
++			__asm__ volatile ("dsb sy\n\twfi" ::: "memory");
++		}
++	}
++#endif
+ 	PE_cpu_machine_quiesce(cpu_data_ptr->cpu_id);
+ #endif
+ 	/*NOTREACHED*/

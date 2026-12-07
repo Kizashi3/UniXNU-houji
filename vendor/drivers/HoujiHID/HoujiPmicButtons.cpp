@@ -12,6 +12,7 @@ void thread_deallocate(thread_t thread);
 IOReturn houji_native_touch_consumer_report(uint8_t mask);
 void houji_pmic_buttons_start(void);
 int houji_panel_is_blank(void);
+void houji_cpu_hotplug_wake_hint(void);
 }
 
 namespace {
@@ -180,6 +181,9 @@ void sampleKeys(void *, wait_result_t)
                     IOLog("HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4\n");
                 }
                 if (armed && reported != state) {
+                    if ((state & kPower) && houji_panel_is_blank()) {
+                        houji_cpu_hotplug_wake_hint();
+                    }
                     const IOReturn status = houji_native_touch_consumer_report((uint8_t)state);
                     IOLog("HOUJI-PMICBTN: old=%x new=%x HID-return=%x\n",
                           reported, state, (unsigned)status);
