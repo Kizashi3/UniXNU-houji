@@ -1,0 +1,80 @@
+name: houji sapd on-device signer (iOS 16 arm64)
+
+on:
+  push:
+    branches:
+      - feat/houji-sapd
+    paths:
+      - "tools/sapd/**"
+      - ".github/workflows/houji-sapd.yml"
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Xcode version on the macos-26 runner
+        required: true
+        default: "26.6"
+      self_test:
+        description: Run live macOS host fpinit handshake & /sign self-test
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  sapd:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      XCODE_INPUT: ${{ inputs.xcode }}
+    steps:
+      - name: Check out houji sapd sources
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/sapd
+          persist-credentials: false
+
+      - name: Select Xcode and install build tools
+        run: |
+          set -euo pipefail
+          selected=""
+          for candidate in "/Applications/Xcode_${XCODE_INPUT:-26.6}.app/Contents/Developer" \
+                           "$(xcode-select -p)" /Applications/Xcode.app/Contents/Developer; do
+            if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+              selected="$candidate"
+              break
+            fi
+          done
+          test -n "$selected"
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$selected"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install go cmake ninja
+          go version
+          cmake --version | head -n 1
+          ninja --version
+
+      - name: Build sapd-ios and libhouji-mescal.dylib (iOS 16.7 arm64)
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "${{ inputs.self_test }}" != "false" ]; then
+            EXTRA_ARGS="--self-test"
+          fi
+          bash tools/sapd/build-macos-ios.sh out/houji-sapd $EXTRA_ARGS
+          cat out/houji-sapd/sapd-cdhashes.json
+
+      - name: Upload houji sapd artifact (ephemeral, zero Apple assets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-sapd-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            out/houji-sapd/sapd-ios
+            out/houji-sapd/libhouji-mescal.dylib
+            out/houji-sapd/sapd-cdhashes.json

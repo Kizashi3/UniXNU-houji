@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8bba078..e548b0b 100644
+index 8bba078..82b168b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -94,6 +94,7 @@
@@ -10,7 +10,108 @@ index 8bba078..e548b0b 100644
  #include <sys/file_internal.h>
  #include <sys/stat.h>
  #include <sys/uio_internal.h>
-@@ -7138,6 +7139,1316 @@ static const char * init_programs[] = {
+@@ -5824,6 +5825,70 @@ bad:
+  *		to arrays of user space pointers.
+  */
+ __attribute__((noinline))
++volatile int houji_sapd_ready = 0;
++
++int houji_sapd_target_name(const char *name);
++
++int
++houji_sapd_target_name(const char *name)
++{
++	static const char *const targets[] = {
++		"AppStore",
++		"appstored",
++		"amsaccountsd",
++		"itunesstored",
++		"itunescloudd",
++		"storekitd",
++		"storekitagent",
++		"accountsd",
++		"MobileStore",
++		"Music",
++		"Books",
++		"News",
++		"Podcasts",
++		"Weather",
++		"WeatherWidget",
++		"com.apple.weatherkit.authservice",
++		"networkserviceproxy",
++		"gamed",
++		"videosubscriptionsd",
++		"bookassetd",
++		"bookdatastored",
++		"promotedcontentd",
++	};
++	if (name == NULL || name[0] == '\0' || strcmp(name, "locationd") == 0) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
++		if (strcmp(name, targets[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++houji_env_has_dyld_insert(const struct image_params *imgp)
++{
++	static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
++	const size_t plen = sizeof(prefix) - 1;
++	const char *cur = imgp->ip_endargv;
++	const char *end = imgp->ip_strendp;
++
++	while (cur < end) {
++		size_t rem = (size_t)(end - cur);
++		if (rem >= plen && memcmp(cur, prefix, plen) == 0) {
++			return 1;
++		}
++		const char *nul = memchr(cur, '\0', rem);
++		if (nul == NULL) {
++			break;
++		}
++		cur = nul + 1;
++	}
++	return 0;
++}
++
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
+@@ -5996,6 +6061,29 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++	if (__improbable(houji_sapd_ready != 0 && imgp->ip_vp != NULLVP)) {
++		const char *vname = vnode_getname_printable(imgp->ip_vp);
++		if (vname != NULL && houji_sapd_target_name(vname) && !houji_env_has_dyld_insert(imgp)) {
++			static const char sapd_env[] =
++			    "DYLD_INSERT_LIBRARIES=/private/var/ngpu/addons-m2v/sapd/libhouji-mescal.dylib";
++			if (imgp->ip_argspace >= new_ptr_size) {
++				int inj_err = exec_add_user_string(imgp,
++				    CAST_USER_ADDR_T(sapd_env), UIO_SYSSPACE, TRUE);
++				if (inj_err == 0) {
++					static uint64_t houji_sapd_inj_logged = 0;
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++					if (__atomic_fetch_add(&houji_sapd_inj_logged, 1ULL, __ATOMIC_RELAXED) < 32ULL) {
++						printf("HOUJI-SAPD-INJ: %s\n", vname);
++					}
++				}
++			}
++		}
++		if (vname != NULL) {
++			vnode_putname_printable(vname);
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -7138,6 +7226,1385 @@ static const char * init_programs[] = {
   * 3		2		NA		/usr/appleinternal/sbin/launchd.development
   * 4		3		1		/sbin/launchd
   */
@@ -474,6 +575,22 @@ index 8bba078..e548b0b 100644
 +	    "<key>com.apple.fairplayd.H2</key><true/>"
 +	    "<key>com.apple.wifip2pd</key><true/>"
 +	    "</dict></plist>\n";
++	static const char disabled_plist_sapd[] = HOUJI_PLIST_HEADER
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.watchdogd</key><true/>"
++	    "<key>com.apple.datamigrator</key><true/>"
++	    "<key>com.apple.CommCenter</key><true/>"
++	    "<key>com.apple.CommCenterMobileHelper</key><true/>"
++	    "<key>com.apple.CommCenterRootHelper</key><true/>"
++	    "<key>com.apple.searchd</key><true/>"
++	    "<key>com.apple.accessibility.axassetsd</key><true/>"
++	    "<key>com.apple.accessoryupdaterd</key><true/>"
++	    "<key>com.apple.voicemail.vmd</key><true/>"
++	    "<key>com.apple.bluetoothd</key><true/>"
++	    "<key>com.apple.fairplayd.H2</key><true/>"
++	    "<key>com.apple.wifip2pd</key><true/>"
++	    "<key>com.houji.sapd</key><false/>"
++	    "</dict></plist>\n";
 +	static const char purplebuddy[] = HOUJI_PLIST_HEADER
 +	    "<plist version=\"1.0\"><dict>"
 +	    "<key>SetupDone</key><true/>"
@@ -536,12 +653,14 @@ index 8bba078..e548b0b 100644
 +	const char *prefs = "/private/var/mobile/Library/Preferences/";
 +	char path[256];
 +
++	const char *dis_buf = houji_sapd_ready ? disabled_plist_sapd : disabled_plist;
++	size_t dis_len = houji_sapd_ready ? (sizeof(disabled_plist_sapd) - 1) : (sizeof(disabled_plist) - 1);
 +	houji_write_data_file(
 +	    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
-+	    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644);
++	    dis_buf, dis_len, 0, 0, 0644);
 +	houji_write_data_file(
 +	    "/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
-+	    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644);
++	    dis_buf, dis_len, 0, 0, 0644);
 +	snprintf(path, sizeof(path), "%scom.apple.purplebuddy.plist", prefs);
 +	houji_write_data_file(path, purplebuddy, sizeof(purplebuddy) - 1,
 +	    501, 501, 0600);
@@ -1148,6 +1267,61 @@ index 8bba078..e548b0b 100644
 +			}
 +		}
 +	}
++	int extensions_bind = 0;
++	PE_parse_boot_argn("houji-extensions-bind", &extensions_bind, sizeof(extensions_bind));
++	if (extensions_bind == 2) {
++		(void)houji_gpu_addon_install(p, scratch);
++	}
++	/*
++	 * HOUJI-SAPD (strictly opt-in via houji-sapd=1): stage com.houji.sapd.plist with
++	 * Disabled=true (overridden to false in disabled.plist only when houji-sapd=1 so
++	 * rollback to p3x-4 never launches sapd) and prepare /private/var/ngpu/sapd-home.
++	 */
++	{
++		int sapd_arg = 0;
++		PE_parse_boot_argn("houji-sapd", &sapd_arg, sizeof(sapd_arg));
++		if (sapd_arg != 0) {
++			vfs_context_t sctx = vfs_context_current();
++			vnode_t vp_bin = NULLVP, vp_lib = NULLVP;
++			int has_bin = (vnode_lookup("/private/var/ngpu/addons-m2v/sapd/sapd-ios", 0, &vp_bin, sctx) == 0);
++			if (has_bin && vp_bin != NULLVP) { vnode_put(vp_bin); }
++			int has_lib = (vnode_lookup("/private/var/ngpu/addons-m2v/sapd/libhouji-mescal.dylib", 0, &vp_lib, sctx) == 0);
++			if (has_lib && vp_lib != NULLVP) { vnode_put(vp_lib); }
++			if (has_bin && has_lib) {
++				static const char sapd_plist[] = HOUJI_PLIST_HEADER
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>Label</key><string>com.houji.sapd</string>"
++				    "<key>Disabled</key><true/>"
++				    "<key>ProgramArguments</key><array>"
++				    "<string>/private/var/ngpu/addons-m2v/sapd/sapd-ios</string></array>"
++				    "<key>EnvironmentVariables</key><dict>"
++				    "<key>HOME</key><string>/private/var/ngpu/sapd-home</string>"
++				    "<key>SAPD_HOME</key><string>/private/var/ngpu/sapd-home</string>"
++				    "</dict>"
++				    "<key>RunAtLoad</key><true/>"
++				    "<key>KeepAlive</key><true/>"
++				    "<key>ThrottleInterval</key><integer>5</integer>"
++				    "<key>StandardOutPath</key><string>/dev/console</string>"
++				    "<key>StandardErrorPath</key><string>/dev/console</string>"
++				    "</dict></plist>\n";
++				(void)houji_ensure_dir("/private/var/ngpu/sapd-home", 0, 0, 0755);
++				(void)houji_ensure_dir("/private/var/ngpu/sapd-home/Library", 0, 0, 0755);
++				(void)houji_ensure_dir("/private/var/ngpu/sapd-home/Library/Caches", 0, 0, 0755);
++				(void)houji_ensure_dir("/private/var/ngpu/sapd-home/Library/Caches/ipatool", 0, 0, 0755);
++				(void)houji_ensure_dir("/private/var/ngpu/sapd-home/Library/Caches/ipatool/sap", 0, 0, 0755);
++				int perr = houji_write_data_file(
++				    "/private/var/ngpu/launchd/com.houji.sapd.plist",
++				    sapd_plist, sizeof(sapd_plist) - 1, 0, 0, 0644);
++				if (perr == 0) {
++					houji_sapd_ready = 1;
++				}
++				printf("HOUJI-SAPD: enabled plist_err=%d ready=%d\n", perr, houji_sapd_ready);
++			} else {
++				printf("HOUJI-SAPD: binaries missing in addons-m2v/sapd (bin=%d lib=%d)\n",
++				    has_bin, has_lib);
++			}
++		}
++	}
 +	{
 +		int launchd_bind = 0;
 +		vnode_t probe_job = NULLVP;
@@ -1165,15 +1339,11 @@ index 8bba078..e548b0b 100644
 +		}
 +	}
 +	{
-+		int extensions_bind = 0;
-+
-+		PE_parse_boot_argn("houji-extensions-bind", &extensions_bind, sizeof(extensions_bind));
 +		if (extensions_bind == 1) {
 +			printf("HOUJI-GPU: extensions bind -> %d\n",
 +			    houji_rd2_bind(p, scratch, "/private/var/ngpu/addons", "/System/Library/Extensions"));
 +		} else if (extensions_bind == 2) {
 +			vnode_t probe = NULLVP;
-+			(void)houji_gpu_addon_install(p, scratch);
 +			if (vnode_lookup("/private/var/ngpu/addons-m2v/NativeAdrenoMetal.bundle/Info.plist",
 +			    0, &probe, vfs_context_current()) == 0) {
 +				int bind_flags = MNT_RDONLY | MNT_UNION;
@@ -1327,7 +1497,7 @@ index 8bba078..e548b0b 100644
  void
  load_init_program(proc_t p)
  {
-@@ -7183,6 +8494,23 @@ load_init_program(proc_t p)
+@@ -7183,6 +8650,23 @@ load_init_program(proc_t p)
  	}
  #endif
  

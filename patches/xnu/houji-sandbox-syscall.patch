@@ -1,4 +1,5 @@
 diff --git a/security/mac_base.c b/security/mac_base.c
+index 9f90247..36d4863 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
 @@ -86,6 +86,7 @@
@@ -9,7 +10,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  #include <sys/kauth.h>
  #include <sys/sysproto.h>
  
-@@ -603,6 +604,8 @@
+@@ -603,6 +604,8 @@ mac_policy_fixup_mmd_list(struct mac_module_data *new)
  	new->base_addr = new;
  }
  
@@ -18,7 +19,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  int
  mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
      void *xd)
-@@ -634,6 +637,13 @@
+@@ -634,6 +637,13 @@ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
  		panic("policy's OPs field is NULL");
  	}
  
@@ -32,7 +33,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  	error = 0;
  
  	if (mac_late) {
-@@ -1560,6 +1570,227 @@
+@@ -1560,6 +1570,257 @@ mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
   *                !0                      Not success
   *
   */
@@ -53,6 +54,8 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 + */
 +extern int proc_pidpathinfo_internal(proc_t p, uint64_t arg, char *buffer,
 +    uint32_t buffersize, int32_t *retval);
++extern volatile int houji_sapd_ready;
++extern int houji_sapd_target_name(const char *name);
 +
 +static uint64_t houji_sandbox_seen;
 +static uint64_t houji_tcc_media_issued;
@@ -201,6 +204,8 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	return 0;
 +}
 +
++static uint64_t houji_amfi5a_sapd_logged;
++
 +static int
 +houji_amfi_dyld_policy_syscall(proc_t p, user_addr_t arg)
 +{
@@ -211,26 +216,52 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	uint64_t permissions = 1; /* AMFI_DYLD_OUTPUT_ALLOW_AT_PATH */
 +	char path[MAXPATHLEN];
 +	int32_t ignored = 0;
++	int sapd_match = 0;
 +	int error;
 +
 +	if ((error = copyin(arg, &request, sizeof(request))) != 0) {
 +		return error;
 +	}
-+	if (request.input != 0 || !request.output ||
-+	    proc_issetugid(p) || !csproc_get_platform_binary(p)) {
++	if (!request.output || proc_issetugid(p) || !csproc_get_platform_binary(p)) {
++		return ENOPOLICY;
++	}
++	if (request.input != 0 && !(houji_sapd_ready != 0 && request.input == 2)) {
 +		return ENOPOLICY;
 +	}
 +	bzero(path, sizeof(path));
 +	if (proc_pidpathinfo_internal(p, 0, path, (uint32_t)sizeof(path), &ignored) != 0 ||
-+	    memchr(path, '\0', sizeof(path)) == NULL ||
-+	    !houji_system_app_path(path)) {
++	    memchr(path, '\0', sizeof(path)) == NULL) {
++		return ENOPOLICY;
++	}
++	if (houji_sapd_ready != 0) {
++		const char *base = path;
++		for (const char *q = path; *q != '\0'; ++q) {
++			if (*q == '/') {
++				base = q + 1;
++			}
++		}
++		sapd_match = houji_sapd_target_name(base);
++	}
++	if (sapd_match) {
++		/* ALLOW_AT_PATH (0x1) | ALLOW_PATH_VARS (0x2) | ALLOW_FAILED_LIBRARY_INSERTION (0x20) */
++		permissions = 0x23ULL;
++	} else if (request.input != 0 || !houji_system_app_path(path)) {
 +		return ENOPOLICY;
 +	}
 +	error = copyout(&permissions, request.output, sizeof(permissions));
-+	if (error == 0 && __atomic_fetch_add(&houji_amfi5a_logged, 1ULL, __ATOMIC_RELAXED) < 16ULL) {
-+		char name[32];
-+		proc_name(proc_pid(p), name, sizeof(name));
-+		printf("HOUJI-AMFI-5A: %s permissions=1\n", name);
++	if (error == 0) {
++		if (sapd_match) {
++			if (__atomic_fetch_add(&houji_amfi5a_sapd_logged, 1ULL, __ATOMIC_RELAXED) < 32ULL) {
++				char name[32];
++				proc_name(proc_pid(p), name, sizeof(name));
++				printf("HOUJI-AMFI-5A-SAPD: %s permissions=0x23 in=%llu\n",
++				    name, (unsigned long long)request.input);
++			}
++		} else if (__atomic_fetch_add(&houji_amfi5a_logged, 1ULL, __ATOMIC_RELAXED) < 16ULL) {
++			char name[32];
++			proc_name(proc_pid(p), name, sizeof(name));
++			printf("HOUJI-AMFI-5A: %s permissions=1\n", name);
++		}
 +	}
 +	return error;
 +}
@@ -260,7 +291,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  int
  __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  {
-@@ -1581,6 +1812,13 @@
+@@ -1581,6 +1842,13 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  		return error;
  	}
  
