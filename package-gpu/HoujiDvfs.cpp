@@ -20,6 +20,7 @@ uint64_t houji_gpu_submit_activity(void);
 uint32_t houji_gpu_outstanding(void);
 void houji_thermal_probe_start(void);
 unsigned houji_thermal_pressure_level(void);
+extern volatile uint32_t native_adreno_wptr_fence[4];
 }
 
 #include "GpuBridge.h"
@@ -375,7 +376,9 @@ worker(void *, wait_result_t)
 		if (touch != 0 && now >= touch) {
 			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
 		}
-		const bool boosted = touchAgeNs < 350000000ULL;
+		const bool blank = (houji_panel_is_blank() != 0);
+		const bool boosted = !blank && (touchAgeNs < 200000000ULL);
+		const unsigned pressure = houji_thermal_pressure_level();
 
 		for (unsigned id = 0; id < kDomains; ++id) {
 			Domain &w = gDom[id];
@@ -392,15 +395,32 @@ worker(void *, wait_result_t)
 			if (stateKhz > stMax[id]) {
 				stMax[id] = stateKhz;
 			}
-			const unsigned floor = houjiDvfsInteractiveFloor(w.khz, w.n, w.load, id != 0u, boosted, framing, &quiet[id]);
+			unsigned floor = 0u;
+			if (blank) {
+				quiet[id] = 8u;
+			} else {
+				floor = houjiDvfsInteractiveFloorEx(w.khz, w.n, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
+			}
 			unsigned at = houjiDvfsChoose(w.khz, w.n, w.cur, w.load, floor, &w.low);
 			unsigned thermal = Thermal::cpuCap(id);
 			if (!thermal) {
 				thermal = 1u;
 			}
-			const unsigned pressure = houji_thermal_pressure_level();
-			if (pressure >= 2u && w.n > 2u) {
-				const unsigned pCap = (pressure >= 3u) ? ((w.n * 9u + 19u) / 20u) : ((w.n * 7u + 9u) / 10u);
+			if (blank && w.n > 2u) {
+				const unsigned bCap = (w.n * 9u + 19u) / 20u;   // ~45% cap while display is off
+				if (bCap >= 1u && bCap < thermal) {
+					thermal = bCap;
+				}
+			}
+			if (pressure >= 1u && w.n > 2u) {
+				unsigned pCap = thermal;
+				if (pressure >= 3u) {
+					pCap = (w.n * 9u + 19u) / 20u;    // critical: ~45%
+				} else if (pressure == 2u) {
+					pCap = (w.n * 7u + 9u) / 10u;     // serious: ~70%
+				} else if (id != 0u) {
+					pCap = (w.n * 17u + 19u) / 20u;   // fair (>= 37 C): ~85% on big/prime
+				}
 				if (pCap >= 1u && pCap < thermal) {
 					thermal = pCap;
 				}
@@ -442,12 +462,35 @@ worker(void *, wait_result_t)
 	}
 }
 
+uint32_t
+psciCall(uint32_t fn, uint32_t a1)
+{
+	register uint64_t x0 asm("x0") = fn;
+	register uint64_t x1 asm("x1") = a1;
+	register uint64_t x2 asm("x2") = 0;
+	register uint64_t x3 asm("x3") = 0;
+	asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+	             :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return (uint32_t)x0;
+}
+
+void
+psciProbeOnce()
+{
+	const uint32_t ver = psciCall(0x84000000u, 0u);
+	const uint32_t susp = psciCall(0x8400000au, 0xc4000001u);
+	const uint32_t off = psciCall(0x8400000au, 0x84000002u);
+	const uint32_t mode = psciCall(0x8400000au, 0x8400000fu);
+	IOLog("HOUJI-PSCI: ver=0x%x susp=0x%x off=0x%x mode=0x%x\n", ver, susp, off, mode);
+}
+
 bool
 start()
 {
 	if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) {
 		return __atomic_load_n(&gCpuDvfsActive, __ATOMIC_ACQUIRE) != 0;
 	}
+	psciProbeOnce();
 	PE_parse_boot_argn("houji_cpu_turbo", &gCpuTurbo, sizeof(gCpuTurbo));
 	for (unsigned id = 0; id < kDomains; ++id) {
 		if (!initDomain(id)) {
@@ -476,19 +519,31 @@ uint32_t gStarted = 0;
 unsigned gBootLevel = HOUJI_GPU_BOOT_LEVEL;
 
 bool
-readBusyXo(uint64_t *out)
+readXoPair(uint32_t loReg, uint32_t hiReg, uint64_t *out)
 {
 	uint32_t h1 = 0, lo = 0, h2 = 0;
-	if (nx769j_gpu::gmuReadCore(0x5045u, &h1) ||
-	    nx769j_gpu::gmuReadCore(0x5044u, &lo) ||
-	    nx769j_gpu::gmuReadCore(0x5045u, &h2)) {
+	if (nx769j_gpu::gmuReadCore(hiReg, &h1) ||
+	    nx769j_gpu::gmuReadCore(loReg, &lo) ||
+	    nx769j_gpu::gmuReadCore(hiReg, &h2)) {
 		return false;
 	}
-	if (h2 != h1 && nx769j_gpu::gmuReadCore(0x5044u, &lo)) {
+	if (h2 != h1 && nx769j_gpu::gmuReadCore(loReg, &lo)) {
 		return false;
 	}
 	*out = ((uint64_t)h2 << 32) | lo;
 	return true;
+}
+
+bool
+readBusyXo(uint64_t *out)
+{
+	return readXoPair(0x5044u, 0x5045u, out);
+}
+
+bool
+readIfpcXo(uint64_t *out)
+{
+	return readXoPair(0x504cu, 0x504du, out);
 }
 
 void
@@ -507,11 +562,12 @@ worker(void *, wait_result_t)
 		IOLog("HOUJI GPU DVFS: XO busy counter invalid (en=%u sel=%x); runtime votes disabled\n", enable, select);
 		return;
 	}
-	uint64_t lastBusy = 0;
+	uint64_t lastBusy = 0, lastIfpc = 0;
 	if (!readBusyXo(&lastBusy)) {
 		IOLog("HOUJI GPU DVFS: initial XO read failed; runtime votes disabled\n");
 		return;
 	}
+	const bool haveIfpcCtr = readIfpcXo(&lastIfpc);
 	unsigned level = gBootLevel;
 	if (!houjiGpuOppFreqKhz(level)) {
 		level = HOUJI_GPU_BOOT_LEVEL;
@@ -520,9 +576,9 @@ worker(void *, wait_result_t)
 	PE_parse_boot_argn("houji_gpu_bw0", &bw0Arg, sizeof(bw0Arg));
 	bool bwZeroAllowed = (bw0Arg != 0u);
 	bool bwZeroed = false;
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u; GMU HFI + XO + TSENS p3w\n",
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u ifpc=%u; GMU HFI + XO + TSENS p3x\n",
 	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u,
-	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u);
+	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u, nx769j_gpu::gpuIfpcArmed() ? 1u : 0u);
 
 	HoujiGpuGovernorPolicy policy = {};
 	uint64_t lastUs = nowUs();
@@ -530,7 +586,7 @@ worker(void *, wait_result_t)
 	uint64_t idleAt = lastUs;
 	uint64_t wakeUntil = 0, touchWakeUntil = 0, lastTouchBurst = 0;
 	uint64_t lastSubmits = houji_gpu_submit_activity();
-	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0;
+	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0, ifpcTotalNs = 0;
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
@@ -559,6 +615,18 @@ worker(void *, wait_result_t)
 			busyNs = ns;
 		}
 		busyPermille = (unsigned)(busyNs * 1000ULL / ns);
+		uint64_t curIfpc = 0;
+		if (haveIfpcCtr && readIfpcXo(&curIfpc)) {
+			const uint64_t dIfpc = curIfpc - lastIfpc;
+			lastIfpc = curIfpc;
+			if (dIfpc <= us * 192ULL / 10ULL + 19200ULL) {
+				uint64_t ifpcNs = dIfpc * 625ULL / 12ULL;
+				if (ifpcNs > ns) {
+					ifpcNs = ns;
+				}
+				ifpcTotalNs += ifpcNs;
+			}
+		}
 		winNs += ns;
 		busyTotalNs += busyNs;
 		if (level == 1u) {
@@ -570,6 +638,7 @@ worker(void *, wait_result_t)
 			atMaxNs += ns;
 		}
 
+		const bool blank = (houji_panel_is_blank() != 0);
 		const uint64_t touchAbs = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
 		uint64_t touchNs = kU64Max;
 		if (touchAbs) {
@@ -578,7 +647,7 @@ worker(void *, wait_result_t)
 				absolutetime_to_nanoseconds(curAbs - touchAbs, &touchNs);
 			}
 		}
-		const bool touchActive = touchNs < 350000000ULL;
+		const bool touchActive = !blank && (touchNs < 200000000ULL);
 
 		const uint64_t submits = houji_gpu_submit_activity();
 		const unsigned queued = houji_gpu_outstanding();
@@ -622,7 +691,7 @@ worker(void *, wait_result_t)
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (policy.quiet >= 10u);
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (blank || policy.quiet >= 10u);
 		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
 			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
@@ -646,11 +715,12 @@ worker(void *, wait_result_t)
 		if (now - reportUs >= 10000000ULL) {
 			reportUs = now;
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu atMax-ms=%llu rsn=%u\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-ms=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
 			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
-			    (unsigned long long)(atMaxNs / 1000000ULL), policy.reason);
+			    (unsigned long long)(ifpcTotalNs / 1000000ULL), (unsigned long long)(atMaxNs / 1000000ULL),
+			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3]);
 		}
 	}
 }

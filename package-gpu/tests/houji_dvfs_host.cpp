@@ -89,13 +89,14 @@ test_gpu_no_903_trap_and_120hz_burst()
 	lvl = houjiGpuChoose(&p, 5u, 12u, 740u, 1u, 1u, 0u, 1u);
 	assert(lvl >= 9u);
 
-	/* 6) Idle drops to 231 MHz quickly (quiet=6 ticks + downshift) */
+	/* 6) Idle drops to 231 MHz quickly (quiet=6 ticks + downshift) AND quiet advances past 10 for bw=0! */
 	p = {};
 	lvl = 8u;
 	for (int t = 0; t < 16; ++t) {
 		lvl = houjiGpuChoose(&p, lvl, 12u, 0u, 0u, 0u, 0u, 0u);
 	}
 	assert(lvl == 1u);
+	assert(p.quiet >= 10u);
 }
 
 static void
@@ -132,6 +133,11 @@ test_cpu_dvfs_policy()
 	low = 0u;
 	assert(houjiDvfsChoose(khz, 10u, 8u, 100u, 0u, &low) == 8u); /* low=1 */
 	assert(houjiDvfsChoose(khz, 10u, 8u, 100u, 0u, &low) < 8u);  /* low=2 -> drops! */
+
+	/* Prime X4 core (p3x): light load (< 150) skips forced 50% floor; real load (>= 150) engages it immediately */
+	unsigned pq = 0u;
+	assert(houjiDvfsInteractiveFloorEx(khz, 10u, 100u, true, true, false, true, &pq) == 0u);
+	assert(houjiDvfsInteractiveFloorEx(khz, 10u, 180u, true, true, false, true, &pq) == 4u);
 }
 
 int

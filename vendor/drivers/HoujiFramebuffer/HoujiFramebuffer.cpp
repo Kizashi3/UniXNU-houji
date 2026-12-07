@@ -24,6 +24,7 @@ extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
 extern "C" int houji_native_touch_start(IOService *provider);
 extern "C" int houji_thermal_hid_start(IOService *provider);
 extern "C" void houji_battery_board_start(void);
+extern "C" int houji_panel_is_blank(void);
 extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size);
 extern "C" void houji_native_touch_release();
 static unsigned useNativeTouch;
@@ -1329,8 +1330,16 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 	}
 
-	IOLog("HOUJI-AKS: sel %u in %u/%u out %u/%u -> 0x%x\n", selector,
-	    args->scalarInputCount, inStruct, outScalars, outStruct, ret);
+	static int aksLog = -1;
+	if (aksLog < 0) {
+		uint32_t v = 0;
+		PE_parse_boot_argn("houji-aks-log", &v, sizeof(v));
+		aksLog = (v != 0) ? 1 : 0;
+	}
+	if (ret != kIOReturnSuccess || aksLog) {
+		IOLog("HOUJI-AKS: sel %u in %u/%u out %u/%u -> 0x%x\n", selector,
+		    args->scalarInputCount, inStruct, outScalars, outStruct, ret);
+	}
 	return ret;
 }
 
@@ -2500,13 +2509,27 @@ houjiTouchBitBang(void)
 	unsigned lastFinger = 0, lastX = 0, lastY = 0;
 	bool lastDown = false, nativeDown = false;
 	for (unsigned n = 0; ; n++) {
+		if (houji_panel_is_blank()) {
+			if (nativeDown && useNativeTouch) {
+				houji_native_touch_release();
+				nativeDown = false;
+			}
+			if (lastDown) {
+				sweet_hid_touch((int)lastFinger, 0, (int)lastX, (int)lastY);
+				lastDown = false;
+			}
+			quietPolls = 250u;
+			idleTick = 0;
+			IOSleep(100);
+			continue;
+		}
 		const bool isIdleMode = (quietPolls >= 250u) && !lastDown && !nativeDown;
 		bool doRead = true;
 		if (isIdleMode) {
 			/* Idle after 500 ms untouched: monitor active-low ATTN (GPIO 162) at 125 Hz,
-			 * running full SPI bit-bang immediately on ATTN LOW or every 32 ms failsafe. */
+			 * running full SPI bit-bang immediately on ATTN LOW or every 256 ms failsafe. */
 			if ((*irq_io & 1u) != 0u) {
-				if ((++idleTick & 3u) != 0u) {
+				if ((++idleTick & 31u) != 0u) {
 					doRead = false;
 				}
 			} else {

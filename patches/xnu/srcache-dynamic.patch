@@ -44,7 +44,7 @@ index 0bb45c5..85a67b9 100644
  	} else {
  		/* drop our reference since we're not using it */
  		vm_shared_region_deallocate(shared_region);
-@@ -4040,3 +4068,262 @@ vm_shared_region_root_dir(
+@@ -4040,3 +4068,273 @@ vm_shared_region_root_dir(
  	vm_shared_region_unlock();
  	return vnode;
  }
@@ -282,8 +282,19 @@ index 0bb45c5..85a67b9 100644
 +	vmk_flags.vmkf_no_copy_on_read = 1;
 +	kr = vm_map_enter(map, &target, map_size, 0, vmk_flags, object, 0, TRUE,
 +	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_DEFAULT);
-+	printf("HOUJI-SRCACHE: dynamic page task %#llx+%#llx kr=%d map %p cur %p\n",
-+	    (unsigned long long)target, (unsigned long long)size, kr, (void *)map, (void *)current_task()->map);
++	{
++		extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++		static int sr_log_checked = -1;
++		if (sr_log_checked < 0) {
++			uint32_t on = 0;
++			PE_parse_boot_argn("houji-srcache-log", &on, sizeof(on));
++			sr_log_checked = (on != 0);
++		}
++		if (kr != KERN_SUCCESS || sr_log_checked) {
++			printf("HOUJI-SRCACHE: dynamic page task %#llx+%#llx kr=%d map %p cur %p\n",
++			    (unsigned long long)target, (unsigned long long)size, kr, (void *)map, (void *)current_task()->map);
++		}
++	}
 +	if (kr != KERN_SUCCESS) {
 +		vm_object_deallocate(object);
 +	}

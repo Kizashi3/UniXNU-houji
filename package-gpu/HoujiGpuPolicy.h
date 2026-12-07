@@ -165,7 +165,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		want = floor;
 	}
 	if (!active && !queued && !wake) {
-		if (p->quiet < 6u) {
+		if (p->quiet < 64u) {
 			++p->quiet;
 		}
 		if (p->quiet >= 6u) {

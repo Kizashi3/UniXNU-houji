@@ -155,6 +155,8 @@ bool hwInit()
 		if (gmuReadCore(0x5041u, &pwrSel) == 0) {
 			gmuWriteCore(0x5041u, (pwrSel & ~0xffu) | (1u << 5));
 		}
+		/* Turn on A7xx IFPC counter (countable 4 on XOCLK4, Linux a6xx_gpu.c). */
+		gmuWriteCore(0x5042u, 0x4u);
 		gmuWriteCore(0x5040u, 1u);
 	}
 	gpuWrite(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
@@ -451,7 +453,7 @@ commandStart(bool zap)
 	hwInit();
 	// 4. Ring 0 (32 KiB), memptrs, BV rptr shadow, SQE start.
 	progress(0xb4);
-	const NativeAdrenoRingIo rio{nullptr, gpuWrite32, gpuRead32, ringBarrier, nullptr, nullptr};
+	const NativeAdrenoRingIo rio{nullptr, gpuWrite32, gpuRead32, ringBarrier, nullptr, gmuFenceStatus};
 	const NativeAdrenoRingCache cache{nullptr, ringPublish, ringAcquire};
 	const IOReturn attached = gRing.attach(&rio, &cache, const_cast<uint8_t *>(gCpu[1]), gBuffers[1].bytes, gBuffers[1].iova,
 	    const_cast<uint8_t *>(gCpu[2]), gBuffers[2].bytes, gBuffers[2].iova);
@@ -461,15 +463,62 @@ commandStart(bool zap)
 	}
 	wr64(A740_CP_BV_RB_RPTR_ADDR, gBuffers[2].iova + 8);
 	gpuWrite(A740_CP_SQE_CNTL, 1);
-	// 5. Power-up list (preemption registers; IFPC off) and CP_INIT.
+	// 5. Power-up list (mainline Linux A750 ifpc + pwrup + dyn_pwrup reglists when IFPC is enabled) and CP_INIT.
 	progress(0xb5);
 	size_t written = 0;
-	const IOReturn list = NativeAdrenoPwrupList::buildA740(gpuRead32, nullptr, const_cast<uint8_t *>(gCpu[3]),
-	    gBuffers[3].bytes, &written);
+	IOReturn list = kIOReturnError;
+	if (gpuIfpcWanted()) {
+		static constexpr uint32_t kIfpcBaseRegs[10] = {
+		    0x0b608u, 0x0b609u, 0x0b60au, 0x0b60bu, 0x0b60cu,   // TPL1_BICUBIC_WEIGHTS_TABLE(0..4)
+		    A740_RBBM_PERFCTR_CNTL,
+		    A740_TPL1_NC_MODE_CNTL,
+		    A740_SP_NC_MODE_CNTL,
+		    0x00843u,                                           // CP_DBG_ECO_CNTL
+		    A740_CP_PROTECT_CNTL,
+		};
+		static constexpr uint32_t kPwrupRegs[16] = {
+		    0x00e09u, 0x00e0au, 0x00e07u, 0x00e08u,
+		    0x00e0bu, 0x00e0cu, 0x00e0du, 0x00e0eu,
+		    0x00e17u, 0x00e01u, 0x08e08u, 0x08e28u,
+		    0x08e50u, 0x00e3au, 0x00e19u, 0x0b602u,
+		};
+		uint32_t ifpcRegs[58], ifpcVals[58], pwrupVals[16], dynTriplets[6];
+		bool rdOk = true;
+		for (unsigned i = 0; i < 10u; ++i) {
+			ifpcRegs[i] = kIfpcBaseRegs[i];
+			if (gpuRead32(nullptr, ifpcRegs[i], &ifpcVals[i])) rdOk = false;
+		}
+		for (unsigned i = 0; i < 48u; ++i) {
+			ifpcRegs[10u + i] = A740_CP_PROTECT + i;
+			if (gpuRead32(nullptr, ifpcRegs[10u + i], &ifpcVals[10u + i])) rdOk = false;
+		}
+		for (unsigned i = 0; i < 16u; ++i) {
+			if (gpuRead32(nullptr, kPwrupRegs[i], &pwrupVals[i])) rdOk = false;
+		}
+		for (uint32_t pipe = 1u; pipe <= 2u; ++pipe) {
+			gpuWrite(A740_CP_APERTURE_CNTL_HOST, pipe << 12);
+			uint32_t v = 0;
+			if (gpuRead32(nullptr, A740_GRAS_NC_MODE_CNTL, &v)) rdOk = false;
+			const unsigned idx = (pipe - 1u) * 3u;
+			dynTriplets[idx + 0u] = pipe << 12;
+			dynTriplets[idx + 1u] = A740_GRAS_NC_MODE_CNTL;
+			dynTriplets[idx + 2u] = v;
+		}
+		gpuWrite(A740_CP_APERTURE_CNTL_HOST, 0);
+		if (rdOk) {
+			const NativeAdrenoPwrupCounts counts{58u, 16u, 2u};
+			list = NativeAdrenoPwrupList::pack(counts, ifpcRegs, ifpcVals, kPwrupRegs, pwrupVals, dynTriplets,
+			    const_cast<uint8_t *>(gCpu[3]), gBuffers[3].bytes, &written);
+		}
+	} else {
+		list = NativeAdrenoPwrupList::buildA740(gpuRead32, nullptr, const_cast<uint8_t *>(gCpu[3]),
+		    gBuffers[3].bytes, &written);
+	}
 	if (list) {
 		say("pwrup list: %x", unsigned(list));
 		return false;
 	}
+	say("pwrup list: %zu B (ifpc=%u)", written, gpuIfpcWanted() ? 1u : 0u);
 	__builtin_arm_dsb(0xf);
 	const NativeAdrenoCpInitConfig config{gBuffers[0].iova, gBuffers[3].iova, 1};
 	uint32_t fence = 0, seen = 0;
@@ -508,6 +557,7 @@ commandStart(bool zap)
 	cpLine(ok ? "GPU WROTE MEMORY" : writeWait ? "mem write fence timeout" : "mem write missing", 7);
 	say("mem write: scratch %08x (want 05e9a750) fence %u seen %u", word, fence, seen);
 	if (ok) {
+		gpuRegisterRptrShadow(reinterpret_cast<const volatile uint32_t *>(gCpu[2]));
 		markVerified();
 	}
 	if (!ok || !zap) {

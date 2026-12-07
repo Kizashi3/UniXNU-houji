@@ -193,8 +193,9 @@ NativeAdrenoRingClock gClock;
 NativeAdrenoAbiDeviceInfo gInfo = {0x43051401u, 3u << 20, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart, 0, 16, 6, 1, 4,
                                    NativeAdrenoDeviceClientIova, 0};
 
-int timerRead(void *, uint32_t reg, uint32_t *value) { return gpuRead32(nullptr, reg, value); }
-const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+// Read GMU_ALWAYS_ON_COUNTER (GMU AO domain, byte offsets 0x14220/0x14224) so timestamp queries stay safe during GX IFPC.
+int timerReadGmu(void *, uint32_t byteOff, uint32_t *value) { return gmuReadCoreByte(byteOff, value); }
+const NativeAdrenoTimeIo gTimerIo{nullptr, timerReadGmu};
 } // namespace
 
 bool
@@ -208,7 +209,7 @@ publish()
 		return false;
 	}
 	const IOReturn attached = gSubmit.attach(vm, ring);
-	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeGmu);
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
 	gClock = commandClock();

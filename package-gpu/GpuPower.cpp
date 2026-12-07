@@ -199,6 +199,7 @@ AdrenoHfiStartupConfig gStartup;
 OSSharedPtr<IOMemoryMap> gCmdDbMap;
 gpb_gmu_clocks gClocks;
 gpb_gmu_clock_on gClockOn;
+bool gIfpcWanted = true;
 
 volatile uint32_t *mapWords(uint64_t phys, uint64_t len, OSSharedPtr<IOMemoryMap> &keep, bool readOnly)
 {
@@ -253,14 +254,19 @@ bool gmuPrerequisites(unsigned &parse, unsigned &build)
 		}
 		memcpy(&version, gCmdDb, 4);
 		memcpy(&magic, gCmdDb + 4, 4);
+		unsigned ifpcArg = 1u;
+		PE_parse_boot_argn("houji_gpu_ifpc", &ifpcArg, sizeof(ifpcArg));
+		gIfpcWanted = (ifpcArg != 0u);
 		gVoteInputs = {};
 		gVoteInputs.chip_id = 0x43051401;
 		parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
 		if (parse == ShengGmuDbSuccess) {
+			gVoteInputs.enable_ifpc = gIfpcWanted ? 1u : 0u;
 			build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
 		}
 	}
-	line("cmd-db: version %x magic %08x parse %u build %u gmxc %u", version, magic, parse, build, gVoteInputs.gmxc_present);
+	line("cmd-db: version %x magic %08x parse %u build %u gmxc %u ifpc %u", version, magic, parse, build,
+	    gVoteInputs.gmxc_present, gVoteInputs.enable_ifpc);
 	return gClockOn.step == 7 && !gClockOn.failed && parse == ShengGmuDbSuccess && build == AdrenoHfiStartupSuccess;
 }
 
@@ -279,6 +285,9 @@ ShengGmuConfig gColdConfig;
 ShengGmuStartupResult gColdResult;
 IOLock *gHfiLock;
 unsigned gGpuBootPerf = 11;
+uint32_t gIfpcArmed = 0u;
+uint32_t gOobRef = 0u;
+const volatile uint32_t *gRptrShadow = nullptr;
 
 int coldSha256(void *, const void *data, size_t bytes, uint8_t digest[32])
 {
@@ -402,6 +411,56 @@ int hfiWait(void *)
 	return 0;
 }
 
+// Refcounted GMU OOB GPU_SET guard for non-fenced GX MMIO accesses after IFPC is armed.
+bool gpuOobAcquire()
+{
+	if (!__atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	if (!gHfiLock || !gColdDevice.io.write32 || !gColdDevice.io.read32) {
+		return false;
+	}
+	IOLockLock(gHfiLock);
+	if (gOobRef++ == 0u) {
+		ShengGmuIo &io = gColdDevice.io;
+		io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 30);   // GMU_OOB_GPU_SET set_new=30
+		io.barrier(io.cookie);
+		bool acked = false;
+		for (unsigned p = 0; p < 100u; ++p) {
+			uint32_t info = 0;
+			io.read32(io.cookie, ShengGmuCore, kG2hInfo, &info);
+			if (info & (1u << 31)) {   // ack_new=31
+				acked = true;
+				break;
+			}
+			IODelay(100);
+		}
+		io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
+		io.barrier(io.cookie);
+		if (!acked) {
+			--gOobRef;
+			IOLockUnlock(gHfiLock);
+			return false;
+		}
+	}
+	IOLockUnlock(gHfiLock);
+	return true;
+}
+
+void gpuOobRelease()
+{
+	if (!__atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE) || !gHfiLock || !gColdDevice.io.write32) {
+		return;
+	}
+	IOLockLock(gHfiLock);
+	if (gOobRef > 0u && --gOobRef == 0u) {
+		ShengGmuIo &io = gColdDevice.io;
+		io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 31);   // GMU_OOB_GPU_SET clear_new=31
+		io.barrier(io.cookie);
+	}
+	IOLockUnlock(gHfiLock);
+}
+
 bool gpuOn()
 {
 	ShengGmuIo &io = gColdDevice.io;
@@ -496,8 +555,11 @@ void worker(void *, wait_result_t)
 	}
 	const bool published = nx769j_gpu::publish();
 	stage(published ? 0xfc : 0xfb);
-	if (published && (houji_dvfs_flags() & 2u)) {
-		houji_gpu_dvfs_start(gGpuBootPerf);
+	if (published) {
+		(void)nx769j_gpu::gpuArmIfpc();
+		if (houji_dvfs_flags() & 2u) {
+			houji_gpu_dvfs_start(gGpuBootPerf);
+		}
 	}
 }
 } // namespace
@@ -509,10 +571,35 @@ void markVerified() { gVerified = gCount ? gCount : 1; }
 void progress(unsigned s) { stage(s); }
 int gpuRead32(void *, uint32_t dword, uint32_t *value)
 {
+	if (!value || !gColdDevice.io.read32) return 1;
+	if (__atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE)) {
+		if (dword == 0x0806u) {   // CP_RB_RPTR: read CP-updated DRAM shadow without waking GX
+			const volatile uint32_t *rp = __atomic_load_n(&gRptrShadow, __ATOMIC_ACQUIRE);
+			if (rp) {
+				__builtin_arm_dsb(0xf);
+				*value = rp[0];
+				return 0;
+			}
+		}
+		if (!gpuOobAcquire()) return 1;
+		const int r = gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
+		gpuOobRelease();
+		return r;
+	}
 	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
 }
 int gpuWrite32(void *, uint32_t dword, uint32_t value)
 {
+	if (!gColdDevice.io.write32) return 1;
+	if (__atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE)) {
+		if (dword == 0x0807u) {   // CP_RB_WPTR: GMU-fenced (FENCE_RANGE_0) direct wake path
+			return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
+		}
+		if (!gpuOobAcquire()) return 1;
+		const int r = gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
+		gpuOobRelease();
+		return r;
+	}
 	return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
 }
 uint32_t gpuRead(uint32_t dword)
@@ -531,12 +618,69 @@ int gmuReadCore(uint32_t gmuDword, uint32_t *value)
 	if (!value || !gColdDevice.io.read32) return 1;
 	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, size_t(gmuDword) * 4, value);
 }
+int gmuReadCoreByte(uint32_t byteOff, uint32_t *value)
+{
+	if (!value || !gColdDevice.io.read32 || (byteOff & 3u) || byteOff >= kColdLen[0]) return 1;
+	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, byteOff, value);
+}
 int gmuWriteCore(uint32_t gmuDword, uint32_t value)
 {
 	if (!gColdDevice.io.write32) return 1;
 	const int r = gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, size_t(gmuDword) * 4, value);
 	if (!r && gColdDevice.io.barrier) gColdDevice.io.barrier(gColdDevice.io.cookie);
 	return r;
+}
+// GMU_AHB_FENCE_STATUS (0x9313) & GMU_AHB_FENCE_STATUS_CLR (0x9314) in GMU core window.
+// On clear=1 (only hit when a fenced CP_RB_WPTR write was dropped during GX IFPC wake),
+// wait 10 us to match mainline Linux a6xx_gpu.c fenced_write (200 retries * 10 us = 2 ms).
+int gmuFenceStatus(void *, int clear, uint32_t *status)
+{
+	if (!status || !gColdDevice.io.read32 || !gColdDevice.io.write32) return 1;
+	if (clear) {
+		const int r = gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, 0x9314u * 4u, 0x7u);
+		if (!r && gColdDevice.io.barrier) gColdDevice.io.barrier(gColdDevice.io.cookie);
+		IODelay(10);
+		return r;
+	}
+	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, 0x9313u * 4u, status);
+}
+bool gpuIfpcWanted() { return gIfpcWanted; }
+bool gpuIfpcArmed() { return __atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE) != 0u; }
+void gpuRegisterRptrShadow(const volatile uint32_t *shadow)
+{
+	__atomic_store_n(&gRptrShadow, shadow, __ATOMIC_RELEASE);
+}
+bool gpuArmIfpc()
+{
+	if (!gIfpcWanted || !gHfiLock || !gColdDevice.io.write32 || !gColdDevice.io.read32) {
+		line("IFPC: disabled (want=%u)", gIfpcWanted ? 1u : 0u);
+		return false;
+	}
+	const volatile uint32_t *rp = __atomic_load_n(&gRptrShadow, __ATOMIC_ACQUIRE);
+	if (!rp) {
+		line("IFPC: refused (no rptr shadow); boot OOB kept");
+		return false;
+	}
+	uint32_t hwRptr = 0;
+	if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, 0x0806u * 4u, &hwRptr)) {
+		line("IFPC: refused (hw rptr read error); boot OOB kept");
+		return false;
+	}
+	__builtin_arm_dsb(0xf);
+	const uint32_t shRptr = rp[0];
+	if (shRptr != hwRptr) {
+		line("IFPC: refused (rptr %x != shadow %x); boot OOB kept", hwRptr, shRptr);
+		return false;
+	}
+	IOLockLock(gHfiLock);
+	__atomic_store_n(&gIfpcArmed, 1u, __ATOMIC_RELEASE);
+	__builtin_arm_dsb(0xf);
+	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, 1u << 31);   // clear boot OOB GPU_SET
+	gColdDevice.io.barrier(gColdDevice.io.cookie);
+	IOLockUnlock(gHfiLock);
+	line("IFPC: armed (hyst=0x1680 rptr=%x shadow=%x oob-cleared=1)", hwRptr, shRptr);
+	IOLog("HOUJI GPU IFPC: armed (hyst=0x1680 rptr=%x shadow=%x)\n", hwRptr, shRptr);
+	return true;
 }
 int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError)
 {

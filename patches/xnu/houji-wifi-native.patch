@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1204 @@
+@@ -0,0 +1,1208 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1003,6 +1003,7 @@ index 0000000..aa7b16b
 +    /* ifnet_detach is asynchronous. gn_detached owns the matching release. */
 +    if(r->interface)(void)ifnet_detach(r->interface);
 +}
++extern "C" int houji_panel_is_blank(void);
 +static void gw_worker(void *v,wait_result_t) {
 +    houji_wifi_runtime *r=(houji_wifi_runtime *)v;r->error=(unsigned)gw_bringup(r);
 +    if(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)){
@@ -1030,8 +1031,11 @@ index 0000000..aa7b16b
 +        IOLockUnlock(r->lock);
 +        gn_deliver(r);
 +        if(busy)idle_ticks=0;
-+        else if(idle_ticks<40)idle_ticks++;
-+        IOSleep(idle_ticks>=40?(r->station.phase==GWT_IDLE?100:25):5);
++        else if(idle_ticks<120)idle_ticks++;
++        unsigned sleep_ms=5;
++        if(idle_ticks>=120)sleep_ms=(r->station.phase==GWT_IDLE)?150u:(houji_panel_is_blank()?100u:60u);
++        else if(idle_ticks>=40)sleep_ms=(r->station.phase==GWT_IDLE)?100u:25u;
++        IOSleep(sleep_ms);
 +    }
 +    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
 +        r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
