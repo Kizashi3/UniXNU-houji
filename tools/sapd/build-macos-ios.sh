@@ -123,7 +123,7 @@ def extract_cdhash(path: Path) -> str:
         btype, boff = struct.unpack_from(">II", sb, 12 + i * 8)
         bmagic, blen = struct.unpack_from(">II", sb, boff)
         if bmagic == 0xFADE0C02:  # CodeDirectory
-            hash_type = sb[boff + 36]
+            hash_type = sb[boff + 37]
             blob = sb[boff:boff + blen]
             if hash_type == 2:  # SHA-256
                 cd_candidates.append((btype, hashlib.sha256(blob).digest()[:20].hex()))
