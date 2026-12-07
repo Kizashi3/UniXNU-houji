@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   sapd:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       XCODE_INPUT: ${{ inputs.xcode }}
