@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1433 @@
+@@ -0,0 +1,1446 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -316,10 +316,10 @@ index 0000000..aa7b16b
 +    unsigned mhi_last_offset,mhi_last_value,mhi_seen;
 +    uint64_t last_full_scan_ms,last_sweep_start_ms,auth_since_ms;
 +    unsigned ps_boot_enabled,scan_pace_ms,scan_paced_count;
-+    unsigned msi_boot_enabled,m2_boot_enabled,dwc_msi_attached,mhi_pm_enabled,mhi_wake_held,aspm_enabled;
++    unsigned msi_boot_enabled,m2_boot_enabled,l1ss_boot_enabled,dwc_msi_attached,mhi_pm_enabled,mhi_wake_held,aspm_enabled,l11_enabled;
 +    volatile uint32_t msi_irqs,msi_seen_mask,msi_pending,msi_spurious;
 +    uint64_t last_pm_log_ms;
-+    unsigned pm_first_m2_logged;
++    unsigned pm_first_m1_logged,pm_first_m2_logged,bar_idle_mmio,bar_idle_last_off;
 +};
 +/* Wi-Fi's APSS QMP session. Platform-enabled profiles also hold the common
 + * mailbox lease from open through close; another AOP client cannot enter a
@@ -441,10 +441,18 @@ index 0000000..aa7b16b
 +static void gw32(vm_offset_t base,unsigned offset,uint32_t n) {
 +    *(volatile uint32_t *)(base+offset)=n;__asm__ volatile("dsb oshst" ::: "memory");
 +}
++static inline void gw_audit_bar_idle(houji_wifi_runtime *r,unsigned id,size_t offset) {
++    if(id==GWMAP_BAR && r && r->mhi_pm_enabled && !r->mhi_wake_held && r->mhi.allow_m2 &&
++       offset!=0x38u && offset!=r->mhi.erdb && offset!=r->mhi.erdb+4u) {
++        r->bar_idle_mmio++;r->bar_idle_last_off=(unsigned)offset;
++    }
++}
 +static uint32_t gw_read_region(houji_wifi_runtime *r,unsigned id,size_t offset) {
++    gw_audit_bar_idle(r,id,offset);
 +    vm_offset_t address=gw_register(r,id,offset);return address?gr32(address,0):0xffffffffu;
 +}
 +static void gw_write_region(houji_wifi_runtime *r,unsigned id,size_t offset,uint32_t value) {
++    gw_audit_bar_idle(r,id,offset);
 +    vm_offset_t address=gw_register(r,id,offset);if(address)gw32(address,0,value);
 +}
 +static void gw_delay(void *,unsigned us) {if(us>=1000)IOSleep((us+999)/1000);else if(us)IODelay(us);}
@@ -605,9 +613,8 @@ index 0000000..aa7b16b
 +    r->mhi_pm_enabled=0;
 +    r->mhi.allow_m2=0;
 +    if(r->aspm_enabled) {
-+        uint32_t b[3],a[3];
-+        gwp_aspm_l1(&r->pio,&r->pci,0,b,a);
-+        r->aspm_enabled=0;
++        gwp_aspm_l1(&r->pio,&r->pci,0,0,NULL);
++        r->aspm_enabled=0;r->l11_enabled=0;
 +    }
 +    uint32_t ctrl=gw_read_region(r,GWMAP_BAR,0x38u);
 +    if(ctrl!=0xffffffffu)gw_write_region(r,GWMAP_BAR,0x38u,(ctrl&~0xff00u)|0x200u);
@@ -995,9 +1002,10 @@ index 0000000..aa7b16b
 +        r->translation.check_offset,r->translation.check_value,r->translation.check_expected);
 +    if(e)return e;
 +    r->error_domain="WIFI_SETUP";r->operation="msi-sink";
-+    r->msi_boot_enabled=1u;r->m2_boot_enabled=1u;r->mhi_wake_held=1u;
++    r->msi_boot_enabled=1u;r->m2_boot_enabled=1u;r->l1ss_boot_enabled=1u;r->mhi_wake_held=1u;
 +    (void)PE_parse_boot_argn("houji-wifi-msi",&r->msi_boot_enabled,sizeof(r->msi_boot_enabled));
 +    (void)PE_parse_boot_argn("houji-wifi-m2",&r->m2_boot_enabled,sizeof(r->m2_boot_enabled));
++    (void)PE_parse_boot_argn("houji-wifi-l1ss",&r->l1ss_boot_enabled,sizeof(r->l1ss_boot_enabled));
 +    if(r->msi_boot_enabled) {
 +        /* SM8650 pcie0 DesignWare built-in MSI controller (bank 0 -> GIC_SPI 141 = INTID 173).
 +         * Linux pcie-qcom.c (commit ba4a2e23): PARF_INT_ALL_MASK[30:23] (MSI_DEV_0_7)
@@ -1130,15 +1138,19 @@ index 0000000..aa7b16b
 +            if(gd)gd->release();
 +        }
 +        if(r->m2_boot_enabled && r->dwc_msi_attached && r->msi.vectors>=16u && irqs>0u) {
-+            uint32_t b[3]={0,0,0},a[3]={0,0,0};
-+            if(gwp_aspm_l1(&r->pio,&r->pci,1,b,a)) {
++            struct gwp_aspm_diag ad;
++            if(gwp_aspm_l1(&r->pio,&r->pci,1,(int)r->l1ss_boot_enabled,&ad)) {
 +                r->aspm_enabled=1u;
++                r->l11_enabled=ad.l11_enabled;
 +                r->mhi_pm_enabled=1u;
-+                IOLog("HOUJI WIFI PM: enabled MHI M2 + PCIe ASPM L1 (parf=%08x->%08x root=%08x->%08x ep=%08x->%08x)\n",
-+                    b[0],a[0],b[1],a[1],b[2],a[2]);
++                IOLog("HOUJI WIFI PM: enabled MHI M2 + PCIe ASPM L1%s (parf=%08x->%08x sys=%08x->%08x root=%08x->%08x ep=%08x->%08x cap=%08x/%08x l1ss=r@%x:%08x/%08x->%08x e@%x:%08x/%08x->%08x)\n",
++                    ad.l11_enabled?"+L1.1":"",ad.parf_b,ad.parf_a,ad.sys_b,ad.sys_a,
++                    ad.rctl_b,ad.rctl_a,ad.ectl_b,ad.ectl_a,ad.rcap,ad.ecap,
++                    ad.r_l1ss_off,ad.r_l1ss_cap,ad.r_l1ss_b,ad.r_l1ss_a,
++                    ad.e_l1ss_off,ad.e_l1ss_cap,ad.e_l1ss_b,ad.e_l1ss_a);
 +            } else {
-+                IOLog("HOUJI WIFI PM: ASPM L1 unavailable (parf=%08x root=%08x ep=%08x); enabling MHI M2 only\n",
-+                    b[0],b[1],b[2]);
++                IOLog("HOUJI WIFI PM: ASPM L1 unavailable (parf=%08x sys=%08x root=%08x ep=%08x); enabling MHI M2 only\n",
++                    ad.parf_b,ad.sys_b,ad.rctl_b,ad.ectl_b);
 +                r->mhi_pm_enabled=1u;
 +            }
 +        } else {
@@ -1155,9 +1167,8 @@ index 0000000..aa7b16b
 +        r->mhi_pm_enabled=0;r->mhi.allow_m2=0;
 +    }
 +    if(r->aspm_enabled) {
-+        uint32_t b[3],a[3];
-+        gwp_aspm_l1(&r->pio,&r->pci,0,b,a);
-+        r->aspm_enabled=0;
++        gwp_aspm_l1(&r->pio,&r->pci,0,0,NULL);
++        r->aspm_enabled=0;r->l11_enabled=0;
 +    }
 +    if(r->dwc_msi_attached) {
 +        (void)armcpu_spi_mask(173u,true);
@@ -1229,32 +1240,34 @@ index 0000000..aa7b16b
 +        else if(idle_ticks<40)idle_ticks++;
 +        if(r->mhi_pm_enabled && r->mhi_wake_held && !busy && idle_ticks>=4u &&
 +           (r->station.phase==GWT_IDLE || r->station.phase==GWT_RUN)) {
-+            r->mhi_wake_held=0;
-+            r->mhi.allow_m2=1;
 +            uint32_t wdb=r->mhi.chdb+127u*8u;
 +            gw_write_region(r,GWMAP_BAR,wdb+4u,0u);
 +            gw_write_region(r,GWMAP_BAR,wdb,0u);
++            r->mhi_wake_held=0;
++            r->mhi.allow_m2=1;
 +        }
 +        if(r->mhi_pm_enabled) {
 +            uint64_t now_ms=gw_now(r);
-+            if((!r->pm_first_m2_logged && r->mhi.m2_entries>0u) ||
++            if((!r->pm_first_m1_logged && r->mhi.m1_seen>0u) ||
++               (!r->pm_first_m2_logged && r->mhi.m2_entries>0u) ||
 +               (now_ms>=r->last_pm_log_ms+60000u)) {
++                if(r->mhi.m1_seen>0u)r->pm_first_m1_logged=1u;
 +                if(r->mhi.m2_entries>0u)r->pm_first_m2_logged=1u;
 +                r->last_pm_log_ms=now_ms;
-+                uint32_t l1=r->parf?gw_read_region(r,GWMAP_PARF,0xc0cu):0u;
-+                uint32_t l11=r->parf?gw_read_region(r,GWMAP_PARF,0xc84u):0u;
-+                uint32_t l12=r->parf?gw_read_region(r,GWMAP_PARF,0xc88u):0u;
-+                IOLog("HOUJI WIFI PM: msi=%u mask=0x%x m1=%u m2=%u m0=%u to=%u in_m2=%u wake=%u aspm=%u l1=%u l11=%u l12=%u\n",
++                uint32_t ltssm=r->parf?gw_read_region(r,GWMAP_PARF,0x1b0u):0u;
++                uint32_t sys=r->parf?gw_read_region(r,GWMAP_PARF,0x00u):0u;
++                IOLog("HOUJI WIFI PM: msi=%u mask=0x%x m1=%u m2=%u m0=%u to=%u in_m2=%u wake=%u aspm=%u l11=%u ltssm=0x%x sys=0x%x idle_io=%u(0x%x)\n",
 +                    __atomic_load_n(&r->msi_irqs,__ATOMIC_RELAXED),
 +                    __atomic_load_n(&r->msi_seen_mask,__ATOMIC_RELAXED),
 +                    r->mhi.m1_seen,r->mhi.m2_entries,r->mhi.m0_entries,r->mhi.m2_wake_timeouts,
-+                    r->mhi.in_m2,r->mhi_wake_held,r->aspm_enabled,l1,l11,l12);
++                    r->mhi.in_m2,r->mhi_wake_held,r->aspm_enabled,r->l11_enabled,
++                    ltssm,sys,r->bar_idle_mmio,r->bar_idle_last_off);
 +            }
 +        }
 +        IOLockUnlock(r->lock);
 +        gn_deliver(r);
 +        unsigned sleep_ms=5;
-+        if(idle_ticks>=40)sleep_ms=(r->station.phase==GWT_IDLE)?200u:(houji_panel_is_blank()?(r->mhi_pm_enabled&&r->mhi.in_m2?500u:(r->mhi_pm_enabled?250u:120u)):80u);
++        if(idle_ticks>=40)sleep_ms=(houji_panel_is_blank()&&r->mhi_pm_enabled&&!r->mhi_wake_held)?500u:((r->station.phase==GWT_IDLE)?200u:(houji_panel_is_blank()?120u:80u));
 +        else if(idle_ticks>=8)sleep_ms=(r->station.phase==GWT_IDLE)?100u:25u;
 +        gw_wait_ms(r,sleep_ms);
 +    }
@@ -4326,7 +4339,7 @@ index 0000000..d148751
 +static inline int gwm_poll(const struct gwm_io *b,struct gwm_state *s,unsigned budget)
 +{
 +    if(!s->bus_master || !budget) return GWM_ARGUMENT;
-+    if(!s->in_m2) {
++    if(!s->in_m2 && !s->allow_m2) {
 +        uint32_t status=gwm_read(b,s,0x48);
 +        if(status==0xffffffffu || (status&4)) return gwm_fail(b,s,GWM_REGISTER);
 +    }
@@ -5263,7 +5276,7 @@ new file mode 100644
 index 0000000..1ca8688
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_pci.h
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,406 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 PCI configuration and BAR0 ownership. Enumeration leaves DMA off;
 + * gwp_master enables it only after the caller establishes DMA isolation.
@@ -5550,36 +5563,90 @@ index 0000000..1ca8688
 +{
 +    return gwp_msi_sink_multi(b,pci,s,arena,bytes,sink,1u);
 +}
-+static inline int gwp_aspm_l1(const struct gwp_io *b,const struct gwp_state *pci,int enable,
-+                              uint32_t before[3],uint32_t after[3])
++struct gwp_aspm_diag {
++    uint32_t parf_b,parf_a,sys_b,sys_a;
++    uint32_t rcap,ecap,rctl_b,rctl_a,ectl_b,ectl_a;
++    unsigned r_l1ss_off,e_l1ss_off;
++    uint32_t r_l1ss_cap,e_l1ss_cap,r_l1ss_b,r_l1ss_a,e_l1ss_b,e_l1ss_a;
++    unsigned l11_enabled;
++};
++static inline uint16_t gwp_find_ext_cap(const struct gwp_io *b,unsigned space,uint16_t cap_id)
 +{
++    uint16_t off=0x100u;
++    for(unsigned i=0;i<48u && off>=0x100u && off<=0xff0u && !(off&3u);i++) {
++        uint32_t hdr=gwp_read(b,space,off);
++        if(!hdr || hdr==0xffffffffu)return 0u;
++        if((hdr&0xffffu)==cap_id)return off;
++        uint16_t next=(uint16_t)((hdr>>20)&0xffcu);
++        if(!next || next==off)return 0u;
++        off=next;
++    }
++    return 0u;
++}
++static inline int gwp_aspm_l1(const struct gwp_io *b,const struct gwp_state *pci,int enable,
++                              int allow_l1ss,struct gwp_aspm_diag *d)
++{
++    if(d) { for(size_t i=0;i<sizeof(*d);i++) ((unsigned char *)d)[i]=0; }
 +    if(!pci || !pci->ready || !pci->pcie_cap)return 0;
 +    uint32_t parf=gwp_read(b,GWP_PARF,0x20u);
++    uint32_t sys=gwp_read(b,GWP_PARF,0x00u);
 +    uint32_t rcap=gwp_read(b,GWP_ROOT,0x7cu);
 +    uint32_t rctl=gwp_read(b,GWP_ROOT,0x80u);
 +    uint32_t ecap=gwp_read(b,GWP_ENDPOINT,pci->pcie_cap+0x0cu);
 +    uint32_t ectl=gwp_read(b,GWP_ENDPOINT,pci->pcie_cap+0x10u);
-+    if(before){before[0]=parf;before[1]=rctl;before[2]=ectl;}
-+    if(parf==0xffffffffu || rcap==0xffffffffu || rctl==0xffffffffu ||
++    uint16_t ro=gwp_find_ext_cap(b,GWP_ROOT,0x001eu);
++    uint16_t eo=gwp_find_ext_cap(b,GWP_ENDPOINT,0x001eu);
++    uint32_t r_lcap=ro?gwp_read(b,GWP_ROOT,ro+4u):0u;
++    uint32_t r_lctl=ro?gwp_read(b,GWP_ROOT,ro+8u):0u;
++    uint32_t e_lcap=eo?gwp_read(b,GWP_ENDPOINT,eo+4u):0u;
++    uint32_t e_lctl=eo?gwp_read(b,GWP_ENDPOINT,eo+8u):0u;
++    if(d) {
++        d->parf_b=parf;d->sys_b=sys;d->rcap=rcap;d->ecap=ecap;d->rctl_b=rctl;d->ectl_b=ectl;
++        d->r_l1ss_off=ro;d->e_l1ss_off=eo;d->r_l1ss_cap=r_lcap;d->e_l1ss_cap=e_lcap;
++        d->r_l1ss_b=r_lctl;d->e_l1ss_b=e_lctl;
++    }
++    if(parf==0xffffffffu || sys==0xffffffffu || rcap==0xffffffffu || rctl==0xffffffffu ||
 +       ecap==0xffffffffu || ectl==0xffffffffu)return 0;
 +    if(enable) {
 +        if(!(rcap&0x800u) || !(ecap&0x800u))return 0;
-+        /* SM8650 pcie-qcom.c: clear PARF_PM_CTRL.REQ_NOT_ENTR_L1 (bit 5); L1 only, never L0s. */
++        /* SM8650 pcie-qcom.c: clear PARF_PM_CTRL.REQ_NOT_ENTR_L1 (bit 5) and
++         * PARF_SYS_CTRL.L1_CLK_RMV_DIS (bit 1); L1 (+ L1.1) only, never L0s/L1.2. */
 +        gwp_write(b,GWP_PARF,0x20u,parf&~(1u<<5));
++        gwp_write(b,GWP_PARF,0x00u,sys&~(1u<<1));
++        /* PCIe spec: ASPM L1 must be cleared before programming L1SS_CTL1. */
++        gwp_write(b,GWP_ENDPOINT,pci->pcie_cap+0x10u,ectl&0xfffcu);
++        gwp_write(b,GWP_ROOT,0x80u,rctl&0xfffcu);
++        unsigned l11_en=0u;
++        if(allow_l1ss && ro && eo && r_lcap!=0xffffffffu && e_lcap!=0xffffffffu &&
++           r_lctl!=0xffffffffu && e_lctl!=0xffffffffu &&
++           (r_lcap&e_lcap&0x10u) && (r_lcap&e_lcap&0x0au)) {
++            uint32_t bits=r_lcap&e_lcap&0x0au; /* ASPM L1.1 (bit 3) | PCI-PM L1.1 (bit 1) */
++            gwp_write(b,GWP_ROOT,ro+8u,(r_lctl&~0x0fu)|bits);
++            gwp_write(b,GWP_ENDPOINT,eo+8u,(e_lctl&~0x0fu)|bits);
++            l11_en=1u;
++        }
 +        uint32_t nr=(rctl&0xfffcu)|2u;
 +        uint32_t ne=(ectl&0xfffcu)|2u;
 +        if(ecap&(1u<<18))ne|=(1u<<8); /* Enable Clock PM (CLKREQ) if endpoint supports it. */
 +        gwp_write(b,GWP_ROOT,0x80u,nr);
 +        gwp_write(b,GWP_ENDPOINT,pci->pcie_cap+0x10u,ne);
++        if(d)d->l11_enabled=l11_en;
 +    } else {
 +        gwp_write(b,GWP_ENDPOINT,pci->pcie_cap+0x10u,ectl&0xfefcu);
 +        gwp_write(b,GWP_ROOT,0x80u,rctl&0xfffcu);
++        if(ro && eo && r_lctl!=0xffffffffu && e_lctl!=0xffffffffu) {
++            gwp_write(b,GWP_ENDPOINT,eo+8u,e_lctl&~0x0fu);
++            gwp_write(b,GWP_ROOT,ro+8u,r_lctl&~0x0fu);
++        }
 +        gwp_write(b,GWP_PARF,0x20u,parf|(1u<<5));
 +    }
-+    if(after) {
-+        after[0]=gwp_read(b,GWP_PARF,0x20u);
-+        after[1]=gwp_read(b,GWP_ROOT,0x80u);
-+        after[2]=gwp_read(b,GWP_ENDPOINT,pci->pcie_cap+0x10u);
++    if(d) {
++        d->parf_a=gwp_read(b,GWP_PARF,0x20u);
++        d->sys_a=gwp_read(b,GWP_PARF,0x00u);
++        d->rctl_a=gwp_read(b,GWP_ROOT,0x80u);
++        d->ectl_a=gwp_read(b,GWP_ENDPOINT,pci->pcie_cap+0x10u);
++        d->r_l1ss_a=ro?gwp_read(b,GWP_ROOT,ro+8u):0u;
++        d->e_l1ss_a=eo?gwp_read(b,GWP_ENDPOINT,eo+8u):0u;
 +    }
 +    return 1;
 +}
