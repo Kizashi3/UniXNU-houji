@@ -76,7 +76,7 @@ permissions:
 
 jobs:
   kernel:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       DEVICE_DIR: ${{ github.workspace }}/device
