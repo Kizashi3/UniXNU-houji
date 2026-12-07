@@ -8,7 +8,7 @@ Performs zero root mounts and works identically on macOS and Linux:
      base DTB with Xiaomi 14 DTBO via `fdtoverlay` + `fdtput` -> `build/houji/houji.dtb`.
   3. Extracts WCN7850 Wi-Fi firmware (`amss20.bin`, `regdb_xiaomi.bin`, `bd_n3.elf`,
      `phy_ucode20.elf`) from `modem.img` FAT filesystem via `mtools` (`mdir`/`mcopy`).
-  4. Parses Android sparse + LP dynamic partition metadata directly from `super.img` (neve
+  4. Parses Android sparse + LP dynamic partition metadata directly from `super.img` (never
      expanding the full `super.img`), extracts `vendor`/`odm` slices, and reads Adreno 750 GPU
      firmware (`gmu_gen70900.bin`, `gen70900_aqe.fw`, `gen70900_zap.mbn`) via `fsck.erofs`
      (EROFS) or `debugfs` (EXT4).
@@ -157,7 +157,7 @@ class SparseImage:
                 idx += 1
                 continue
             if e_start > cur:
-                gap = min(e_start, end) - cu
+                gap = min(e_start, end) - cur
                 out.extend(b"\x00" * gap)
                 cur += gap
                 continue
@@ -278,7 +278,7 @@ def extract_fs_files(img_path: Path, wanted: list[tuple[str, Path]]) -> None:
                     extracted_ok = False
                     break
             if not extracted_ok:
-                # Fallback for older fsck.erofs without --path: extract whole partition to temp di
+                # Fallback for older fsck.erofs without --path: extract whole partition to temp dir
                 out_dir = td_path / "full"
                 subprocess.run([fsck, f"--extract={out_dir}", "--no-preserve", str(img_path)], check=True)
                 for inner_rel, out_path in wanted:
