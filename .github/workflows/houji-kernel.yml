@@ -975,12 +975,26 @@ jobs:
       - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
         env:
           HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
+          HOUJI_FIRMWARE_URL: ${{ secrets.HOUJI_FIRMWARE_URL }}
         run: |
           set -euo pipefail
           FW_DIR="$DEVICE_DIR/.cache/firmware/gpu"
           mkdir -p "$FW_DIR"
           if [ -n "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
             printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          fi
+          need_extract=0
+          for f in gmu_gen70900.bin gen70900_sqe.fw gen70900_aqe.fw gen70900_zap.mbn; do
+            if [ ! -f "$FW_DIR/$f" ]; then
+              need_extract=1
+            fi
+          done
+          if [ "$need_extract" = 1 ]; then
+            echo "GPU firmware not pre-staged; auto-extracting pinned official Xiaomi 14 firmware..."
+            brew install erofs-utils e2fsprogs
+            export PATH="/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:/opt/homebrew/bin:$PATH"
+            python3 "$DEVICE_DIR/scripts/download-houji-firmware.py" --device "$DEVICE_DIR" --connections 32
+            python3 "$DEVICE_DIR/scripts/extract-houji-firmware.py" --device "$DEVICE_DIR" --delete-archive
           fi
           python3 - "$DEVICE_DIR/scripts/data/houji-adreno-inputs.json" "$FW_DIR" <<'PY'
           import hashlib, json, sys
