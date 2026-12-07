@@ -203,10 +203,15 @@ jobs:
           path: device
           persist-credentials: false
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Install packaging tools
         run: |
           brew install dtc llvm mtools
-          python3 -m pip install --break-system-packages capstone pyfatfs
+          python3 -m pip install --break-system-packages "setuptools<81" capstone pyfatfs
+          python3 -c "import capstone; from pyfatfs.PyFatFS import PyFatFS; print('python packaging deps OK')"
           ok=1
           for t in dtc fdtget fdtput mformat mmd mcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
