@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1473 @@
+@@ -0,0 +1,1467 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1127,12 +1127,6 @@ index 0000000..aa7b16b
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
 +    r->error_domain="WMI";r->operation="radio-enable";
 +    e=gww_radio(&r->wmi,&r->wio);if(e)return e;
-+    if(r->ps_boot_enabled) {
-+        /* Linux ath12k (wcn7850 hw2.0 .idle_ps=true) & SM8650 wma_enable_disable_imps:
-+         * WMI_PDEV_PARAM_IDLE_PS_CONFIG (0x2c) = 1 allows WCN7850 IMPS when idle. */
-+        e=gww_pdev_param(&r->wmi,&r->wio,0x2cu,1u);if(e)return e;
-+        IOLog("HOUJI WIFI: IMPS enabled (WMI_PDEV_PARAM_IDLE_PS_CONFIG=1)\n");
-+    }
 +    /* Let the firmware consume the GPIO and RF enable commands before
 +     * publishing an interface that may immediately request a scan. */
 +    for(unsigned settle=0;settle<50;settle++) {
