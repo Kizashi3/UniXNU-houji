@@ -560,10 +560,25 @@ commandStart(bool zap)
 		gpuRegisterRptrShadow(reinterpret_cast<const volatile uint32_t *>(gCpu[2]));
 		markVerified();
 	}
-	if (!ok || !zap) {
-		return ok;
+	if (!ok) {
+		return false;
 	}
-	progress(0xa0);
-	return zapAndSecure();
+	if (zap) {
+		progress(0xa0);
+		if (!zapAndSecure()) {
+			return false;
+		}
+	}
+	if (gpuIfpcWanted()) {
+		uint32_t ifpcWords[2] = {}, ifpcFence = 0, ifpcSeen = 0;
+		if (AdrenoPM4Type7(0x65, 1, &ifpcWords[0]) == AdrenoPM4Success) {
+			ifpcWords[1] = 0x100u;   // CP_SET_MARKER: IFPC enable (Linux a6xx_gpu.c)
+			if (!gRing.submit(ifpcWords, 2, &ifpcFence)) {
+				const uint32_t w = gRing.wait(ifpcFence, &clock, 200000, &ifpcSeen);
+				say("ifpc marker: %s fence %u seen %u", w ? "timeout" : "enabled", ifpcFence, ifpcSeen);
+			}
+		}
+	}
+	return true;
 }
 } // namespace nx769j_gpu

@@ -423,23 +423,28 @@ bool gpuOobAcquire()
 	IOLockLock(gHfiLock);
 	if (gOobRef++ == 0u) {
 		ShengGmuIo &io = gColdDevice.io;
+		io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
 		io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 30);   // GMU_OOB_GPU_SET set_new=30
 		io.barrier(io.cookie);
 		bool acked = false;
-		for (unsigned p = 0; p < 100u; ++p) {
-			uint32_t info = 0;
-			io.read32(io.cookie, ShengGmuCore, kG2hInfo, &info);
-			if (info & (1u << 31)) {   // ack_new=31
+		uint32_t lastInfo = 0;
+		for (unsigned p = 0; p < 1000u; ++p) {
+			io.read32(io.cookie, ShengGmuCore, kG2hInfo, &lastInfo);
+			if (lastInfo & (1u << 31)) {   // ack_new=31
 				acked = true;
 				break;
 			}
-			IODelay(100);
+			IODelay(10);
 		}
 		io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
 		io.barrier(io.cookie);
 		if (!acked) {
 			--gOobRef;
 			IOLockUnlock(gHfiLock);
+			static uint32_t sOobFails = 0;
+			if (++sOobFails <= 8u) {
+				IOLog("HOUJI GPU OOB FAIL: set_oob timeout #%u info=%x\n", sOobFails, lastInfo);
+			}
 			return false;
 		}
 	}
@@ -618,11 +623,6 @@ int gmuReadCore(uint32_t gmuDword, uint32_t *value)
 	if (!value || !gColdDevice.io.read32) return 1;
 	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, size_t(gmuDword) * 4, value);
 }
-int gmuReadCoreByte(uint32_t byteOff, uint32_t *value)
-{
-	if (!value || !gColdDevice.io.read32 || (byteOff & 3u) || byteOff >= kColdLen[0]) return 1;
-	return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, byteOff, value);
-}
 int gmuWriteCore(uint32_t gmuDword, uint32_t value)
 {
 	if (!gColdDevice.io.write32) return 1;
@@ -678,8 +678,17 @@ bool gpuArmIfpc()
 	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, 1u << 31);   // clear boot OOB GPU_SET
 	gColdDevice.io.barrier(gColdDevice.io.cookie);
 	IOLockUnlock(gHfiLock);
-	line("IFPC: armed (hyst=0x1680 rptr=%x shadow=%x oob-cleared=1)", hwRptr, shRptr);
-	IOLog("HOUJI GPU IFPC: armed (hyst=0x1680 rptr=%x shadow=%x)\n", hwRptr, shRptr);
+	IODelay(500);   // > 300 us IFPC hysteresis (0x1680 ticks @ 19.2 MHz)
+	uint32_t gxSt = 0, pwrSt = 0, ts1 = 0, ts2 = 0;
+	(void)gmuReadCore(0x50d0u, &gxSt);
+	(void)gmuReadCore(0x50ecu, &pwrSt);
+	const int rc1 = gpuRead32(nullptr, 0x0980u, &ts1);
+	IODelay(50);
+	const int rc2 = gpuRead32(nullptr, 0x0980u, &ts2);
+	line("IFPC: armed (hyst=0x1680 rptr=%x shadow=%x gx=%x pwr=%x ts=%x->%x rc=%d/%d)",
+	    hwRptr, shRptr, gxSt, pwrSt, ts1, ts2, rc1, rc2);
+	IOLog("HOUJI GPU IFPC: armed (hyst=0x1680 rptr=%x shadow=%x gx=%x pwr=%x ts=%x->%x rc=%d/%d)\n",
+	    hwRptr, shRptr, gxSt, pwrSt, ts1, ts2, rc1, rc2);
 	return true;
 }
 int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError)

@@ -14,7 +14,6 @@ uint32_t gpuRead(uint32_t dword);
 void gpuWrite(uint32_t dword, uint32_t value);
 void gmuWrite(uint32_t gpuDword, uint32_t value);    // a GMU register numbered from the GPU base (0x23b09 style)
 int gmuReadCore(uint32_t gmuDword, uint32_t *value); // GMU core window dword (a6xx_gmu.xml offset, e.g. 0x5040)
-int gmuReadCoreByte(uint32_t byteOff, uint32_t *value); // GMU core window byte offset (NativeAdrenoTimeGmu)
 int gmuWriteCore(uint32_t gmuDword, uint32_t value);
 int gmuFenceStatus(void *, int clear, uint32_t *status); // GMU AHB fence status/clear for fenced WPTR writes
 bool gpuIfpcWanted();

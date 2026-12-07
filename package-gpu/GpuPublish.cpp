@@ -193,9 +193,9 @@ NativeAdrenoRingClock gClock;
 NativeAdrenoAbiDeviceInfo gInfo = {0x43051401u, 3u << 20, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart, 0, 16, 6, 1, 4,
                                    NativeAdrenoDeviceClientIova, 0};
 
-// Read GMU_ALWAYS_ON_COUNTER (GMU AO domain, byte offsets 0x14220/0x14224) so timestamp queries stay safe during GX IFPC.
-int timerReadGmu(void *, uint32_t byteOff, uint32_t *value) { return gmuReadCoreByte(byteOff, value); }
-const NativeAdrenoTimeIo gTimerIo{nullptr, timerReadGmu};
+// Read CP_ALWAYS_ON_COUNTER (0x0980/0x0981) via OOB-guarded gpuRead32, matching Linux a6xx_gmu_get_timestamp().
+int timerRead(void *, uint32_t reg, uint32_t *value) { return gpuRead32(nullptr, reg, value); }
+const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
 } // namespace
 
 bool
@@ -209,15 +209,21 @@ publish()
 		return false;
 	}
 	const IOReturn attached = gSubmit.attach(vm, ring);
-	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeGmu);
+	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+	uint64_t ticks = 0;
+	if (!timer) {
+		(void)gTimer.read(&ticks);
+	}
+	uint32_t gmuAo = 0;
+	(void)gmuReadCore(0x5088u, &gmuAo);
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
 	gClock = commandClock();
 	progress(0xc1);
 	const IOReturn published = attached ? attached :
 	    native_adreno_publish(vm, &gSubmit, ring, &gClock, timer ? nullptr : &gTimer, &gInfo, ias, 40);
-	say("publish: submit %x timer %x ias %u va %llx -> %x", unsigned(attached), unsigned(timer), ias,
-	    (unsigned long long)gInfo.va_size, unsigned(published));
+	say("publish: submit %x timer %x ticks %llx gmu-ao %x ias %u va %llx -> %x", unsigned(attached), unsigned(timer),
+	    (unsigned long long)ticks, gmuAo, ias, (unsigned long long)gInfo.va_size, unsigned(published));
 	if (published) {
 		return false;
 	}

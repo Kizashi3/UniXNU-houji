@@ -651,7 +651,10 @@ worker(void *, wait_result_t)
 
 		const uint64_t submits = houji_gpu_submit_activity();
 		const unsigned queued = houji_gpu_outstanding();
-		const bool active = (busyNs != 0) || (submits != lastSubmits) || (queued != 0);
+		const bool hadSubmit = (submits != lastSubmits);
+		const bool active = (busyNs != 0) || hadSubmit || (queued != 0);
+		/* A750 XOCLK0 has ~0.12% idle background noise even with 0 submits; gate bw=0 on <1% busy + 0 submits. */
+		const bool gpuIdleForBw = !hadSubmit && (queued == 0u) && (busyPermille < 10u);
 		/* Only arm 578 MHz idle->active wake boost on real work or touch; ignore trivial 10 FPS idle swaps. */
 		const bool realWork = (busyPermille >= 80u) || (queued != 0u) || (active && touchActive);
 		lastSubmits = submits;
@@ -691,7 +694,7 @@ worker(void *, wait_result_t)
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		bool wantZeroBw = bwZeroAllowed && (want == 1u) && !active && !queued && !wake && (blank || policy.quiet >= 10u);
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && gpuIdleForBw && !wake && (blank || policy.quiet >= 10u);
 		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
 			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
@@ -714,13 +717,17 @@ worker(void *, wait_result_t)
 
 		if (now - reportUs >= 10000000ULL) {
 			reportUs = now;
+			uint32_t gxSt = 0, pwrSt = 0;
+			(void)nx769j_gpu::gmuReadCore(0x50d0u, &gxSt);
+			(void)nx769j_gpu::gmuReadCore(0x50ecu, &pwrSt);
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-ms=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-ms=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u gx=%x pwr=%x\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
 			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
 			    (unsigned long long)(ifpcTotalNs / 1000000ULL), (unsigned long long)(atMaxNs / 1000000ULL),
-			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3]);
+			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
+			    gxSt, pwrSt);
 		}
 	}
 }
