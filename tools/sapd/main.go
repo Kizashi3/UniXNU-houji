@@ -23,6 +23,7 @@ const (
 	defaultIOSHome    = "/private/var/ngpu/sapd-home"
 	maxSignBodyBytes  = 1 << 20
 	setupTimeout      = 3 * time.Minute
+	signWaitWarmup    = 2 * time.Second
 )
 
 var config = sap.Config{
@@ -33,74 +34,182 @@ var config = sap.Config{
 }
 
 var (
-	mu        sync.Mutex
+	// stateMu protects only in-memory state fields; NEVER held across network/Unicorn I/O.
+	stateMu   sync.Mutex
 	signer    sap.ActionSigner
+	warming   bool
+	readyCh   chan struct{}
 	signCount uint64
 	lastErr   string
 	sapdHome  string
+
+	// initMu serializes sap.NewSigner; signMu serializes Unicorn Sign() calls.
+	initMu sync.Mutex
+	signMu sync.Mutex
 )
 
-func get() (sap.ActionSigner, error) {
-	mu.Lock()
-	defer mu.Unlock()
-	if signer != nil {
-		return signer, nil
+func cacheStats(home string) (files int, totalBytes int64) {
+	if home == "" {
+		return 0, 0
 	}
+	dir := filepath.Join(home, "Library", "Caches", "ipatool", "sap")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files++
+			totalBytes += info.Size()
+		}
+	}
+	return files, totalBytes
+}
+
+func initSignerOnce() (sap.ActionSigner, error) {
+	initMu.Lock()
+	defer initMu.Unlock()
+
+	stateMu.Lock()
+	if signer != nil {
+		s := signer
+		stateMu.Unlock()
+		return s, nil
+	}
+	stateMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), setupTimeout)
 	defer cancel()
 	s, err := sap.NewSigner(ctx, config)
 	if err != nil {
+		stateMu.Lock()
 		lastErr = err.Error()
+		stateMu.Unlock()
 		return nil, err
 	}
-	signer = s
+
+	stateMu.Lock()
+	if signer != nil {
+		_ = s.Close()
+		s = signer
+	} else {
+		signer = s
+	}
 	lastErr = ""
-	return signer, nil
+	warming = false
+	if readyCh != nil {
+		close(readyCh)
+		readyCh = nil
+	}
+	stateMu.Unlock()
+	return s, nil
 }
 
-func drop() {
-	mu.Lock()
+func startWarmupLoop(maxAttempts int) chan struct{} {
+	stateMu.Lock()
 	if signer != nil {
+		stateMu.Unlock()
+		return nil
+	}
+	if readyCh == nil {
+		readyCh = make(chan struct{})
+	}
+	ch := readyCh
+	if warming {
+		stateMu.Unlock()
+		return ch
+	}
+	warming = true
+	stateMu.Unlock()
+
+	go func() {
+		defer func() {
+			stateMu.Lock()
+			warming = false
+			if signer == nil && readyCh != nil {
+				close(readyCh)
+				readyCh = nil
+			}
+			stateMu.Unlock()
+		}()
+
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			t0 := time.Now()
+			if _, err := initSignerOnce(); err == nil {
+				cf, cb := cacheStats(sapdHome)
+				log.Printf("signer ready (attempt %d, init=%s, home=%s, cache=%d files/%d B)",
+					attempt, time.Since(t0).Round(time.Millisecond), sapdHome, cf, cb)
+				return
+			} else if attempt <= 3 || (attempt%6) == 0 {
+				log.Printf("warmup attempt %d failed (will retry): %v", attempt, err)
+			}
+			if attempt <= 30 {
+				time.Sleep(2 * time.Second)
+			} else {
+				time.Sleep(5 * time.Second)
+			}
+		}
+		log.Printf("warmup stopped after %d attempts (next /sign will trigger retry)", maxAttempts)
+	}()
+
+	return ch
+}
+
+func invalidateSigner(bad sap.ActionSigner, cause error) {
+	stateMu.Lock()
+	if signer == bad && signer != nil {
 		_ = signer.Close()
 		signer = nil
 	}
-	mu.Unlock()
+	if cause != nil {
+		lastErr = cause.Error()
+	}
+	stateMu.Unlock()
+	_ = startWarmupLoop(30)
 }
 
-func sign(body []byte) ([]byte, error) {
-	s, err := get()
-	if err != nil {
-		return nil, err
+func currentSigner(ctx context.Context) (sap.ActionSigner, error) {
+	stateMu.Lock()
+	s := signer
+	stateMu.Unlock()
+	if s != nil {
+		return s, nil
 	}
-	sig, err := s.Sign(body)
-	if err != nil {
-		drop()
-		s, err2 := get()
-		if err2 != nil {
-			return nil, err2
+
+	ch := startWarmupLoop(60)
+	if ch != nil {
+		timer := time.NewTimer(signWaitWarmup)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
-		sig, err = s.Sign(body)
-		if err != nil {
-			mu.Lock()
-			lastErr = err.Error()
-			mu.Unlock()
-			return nil, err
-		}
 	}
-	mu.Lock()
-	signCount++
-	n := signCount
-	lastErr = ""
-	mu.Unlock()
-	if n <= 32 || (n%20) == 0 {
-		log.Printf("sign #%d (%d bytes) -> signature %d bytes", n, len(body), len(sig))
+
+	stateMu.Lock()
+	s = signer
+	errStr := lastErr
+	stateMu.Unlock()
+	if s != nil {
+		return s, nil
 	}
-	return sig, nil
+	if errStr == "" {
+		errStr = "initializing FairPlay SAP session"
+	}
+	return nil, fmt.Errorf("warming up: %s", errStr)
 }
 
 func handleSign(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.Context().Err(); err != nil {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxSignBodyBytes+1))
@@ -112,28 +221,65 @@ func handleSign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	sig, err := sign(body)
+
+	s, err := currentSigner(r.Context())
 	if err != nil {
-		log.Printf("sign(%d bytes) failed: %v", len(body), err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
+	}
+
+	signMu.Lock()
+	if r.Context().Err() != nil {
+		signMu.Unlock()
+		return
+	}
+	t0 := time.Now()
+	sig, err := s.Sign(body)
+	elapsed := time.Since(t0).Round(time.Millisecond)
+	signMu.Unlock()
+
+	if err != nil {
+		log.Printf("sign(%d bytes) failed (%s): %v", len(body), elapsed, err)
+		invalidateSigner(s, err)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	stateMu.Lock()
+	signCount++
+	n := signCount
+	lastErr = ""
+	stateMu.Unlock()
+
+	if n <= 40 || (n%20) == 0 {
+		log.Printf("sign #%d (%d bytes) -> signature %d bytes (%s)", n, len(body), len(sig), elapsed)
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = w.Write(sig)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
+	stateMu.Lock()
 	ready := signer != nil
+	isWarming := warming
 	count := signCount
 	errStr := lastErr
-	mu.Unlock()
+	home := sapdHome
+	stateMu.Unlock()
+
+	cf, cb := cacheStats(home)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ready":      ready,
-		"signs":      count,
-		"home":       sapdHome,
-		"last_error": errStr,
+		"ready":       ready,
+		"warming":     isWarming,
+		"signs":       count,
+		"home":        home,
+		"cache_files": cf,
+		"cache_bytes": cb,
+		"last_error":  errStr,
 	})
 }
 
@@ -179,25 +325,13 @@ func main() {
 		addr = defaultListenAddr
 	}
 
-	// Listen immediately, then warm up the SAP signer in the background. On boot Wi-Fi joins
-	// after launchd starts daemons, so retry quietly until Wi-Fi is up and the OS X 10.9 assets
-	// + fpinit handshake succeed.
-	go func() {
-		for attempt := 1; attempt <= 120; attempt++ {
-			if _, err := get(); err == nil {
-				log.Printf("signer ready (attempt %d, home=%s)", attempt, sapdHome)
-				return
-			} else if attempt <= 3 || (attempt%6) == 0 {
-				log.Printf("warmup attempt %d failed (will retry): %v", attempt, err)
-			}
-			time.Sleep(5 * time.Second)
-		}
-		log.Printf("warmup stopped after retries (on-demand /sign will still retry)")
-	}()
+	_ = startWarmupLoop(180)
 
 	http.HandleFunc("/sign", handleSign)
 	http.HandleFunc("/health", handleHealth)
-	log.Printf("listening on %s (goos=%s goarch=%s home=%s)", addr, runtime.GOOS, runtime.GOARCH, sapdHome)
+	cf, cb := cacheStats(sapdHome)
+	log.Printf("listening on %s (goos=%s goarch=%s home=%s cache=%d files/%d B)",
+		addr, runtime.GOOS, runtime.GOARCH, sapdHome, cf, cb)
 	if err := http.ListenAndServe(addr, nil); err != nil {
 		fmt.Fprintf(os.Stderr, "HOUJI-SAPD: fatal: %v\n", err)
 		os.Exit(1)

@@ -89,6 +89,30 @@ codesign --force --sign - --identifier com.houji.mescal "$OUT_DIR/libhouji-mesca
 
 nm -gU "$OUT_DIR/sapd-ios" | grep -q '_uc_version$'
 nm -gU "$OUT_DIR/sapd-ios" | grep -q '_uc_open$'
+# Verify ARC ownership in _new_fp_initType: must return +1 directly (no objc_autoreleaseReturnValue)
+python3 - "$OUT_DIR/libhouji-mescal.dylib" <<'ARC_PY'
+import subprocess, sys
+out = subprocess.check_output(["otool", "-tV", sys.argv[1]], text=True)
+lines = out.splitlines()
+in_fn = False
+body = []
+for l in lines:
+    if l.startswith("_new_fp_initType:"):
+        in_fn = True
+        continue
+    if in_fn:
+        if l and not l[0].isspace() and l.endswith(":"):
+            break
+        body.append(l)
+if not body:
+    raise SystemExit("FAIL: _new_fp_initType not found in otool -tV")
+joined = "
+".join(body)
+if "objc_autoreleaseReturnValue" in joined or "objc_retainAutoreleasedReturnValue" in joined:
+    print(joined)
+    raise SystemExit("FAIL: _new_fp_initType has ARC ownership mismatch (autorelease/retainAutoreleased)")
+print(f"  [OK] _new_fp_initType ARC audit passed ({len(body)} insns, zero autoreleaseReturnValue)")
+ARC_PY
 otool -l "$OUT_DIR/sapd-ios" | grep -A 6 LC_BUILD_VERSION | head -n 10
 otool -l "$OUT_DIR/libhouji-mescal.dylib" | grep -A 6 LC_BUILD_VERSION | head -n 10
 

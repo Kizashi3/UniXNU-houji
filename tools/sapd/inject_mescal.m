@@ -30,12 +30,13 @@
 
 static _Atomic unsigned gLogCount = 0;
 static _Thread_local int gInSapdSign = 0;
+static const void *const kBareStandInKey = &kBareStandInKey;
 
 static void
 say(const char *format, ...)
 {
 	unsigned nlog = atomic_fetch_add_explicit(&gLogCount, 1u, memory_order_relaxed);
-	if (nlog >= 48u) {
+	if (nlog >= 96u) {
 		return;
 	}
 	char line[320];
@@ -57,6 +58,16 @@ say(const char *format, ...)
 	(void)write(STDERR_FILENO, line, (size_t)n);
 }
 
+static NSError *
+sapd_unavailable_error(long httpStatus, NSInteger errCode)
+{
+	NSString *desc = [NSString stringWithFormat:@"houji sapd unavailable (http=%ld err=%ld)",
+	    httpStatus, (long)errCode];
+	return [NSError errorWithDomain:@"AMSErrorDomain" code:304 userInfo:@{
+		NSLocalizedDescriptionKey: desc
+	}];
+}
+
 static NSURLSession *
 sapd_session(void)
 {
@@ -65,8 +76,8 @@ sapd_session(void)
 	dispatch_once(&once, ^{
 		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-		cfg.timeoutIntervalForRequest = 25.0;
-		cfg.timeoutIntervalForResource = 30.0;
+		cfg.timeoutIntervalForRequest = 8.0;
+		cfg.timeoutIntervalForResource = 10.0;
 		cfg.connectionProxyDictionary = @{};
 		session = [NSURLSession sessionWithConfiguration:cfg];
 	});
@@ -74,14 +85,21 @@ sapd_session(void)
 }
 
 static NSData *
-sapd_sign(NSData *data)
+sapd_sign(NSData *data, long *outStatus, NSInteger *outErrCode)
 {
+	if (outStatus != NULL) {
+		*outStatus = 0;
+	}
+	if (outErrCode != NULL) {
+		*outErrCode = 0;
+	}
 	if (![data isKindOfClass:[NSData class]] || gInSapdSign > 0) {
 		return nil;
 	}
 	gInSapdSign++;
 	__block NSData *signature = nil;
 	__block long httpStatus = 0;
+	__block NSInteger errCode = 0;
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
 	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];
@@ -91,9 +109,11 @@ sapd_sign(NSData *data)
 
 	NSURLSessionDataTask *task = [sapd_session() dataTaskWithRequest:request
 	    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {
-		    (void)error;
 		    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
 			    httpStatus = ((NSHTTPURLResponse *)response).statusCode;
+		    }
+		    if (error != nil) {
+			    errCode = error.code;
 		    }
 		    if (httpStatus == 200 && body.length > 0) {
 			    signature = [body copy];
@@ -101,8 +121,18 @@ sapd_sign(NSData *data)
 		    dispatch_semaphore_signal(done);
 	    }];
 	[task resume];
-	(void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+	long waitRes = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+	if (waitRes != 0) {
+		[task cancel];
+		errCode = NSURLErrorTimedOut;
+	}
 	gInSapdSign--;
+	if (outStatus != NULL) {
+		*outStatus = httpStatus;
+	}
+	if (outErrCode != NULL) {
+		*outErrCode = errCode;
+	}
 	return signature;
 }
 
@@ -112,7 +142,9 @@ static id (*old_session_signData_err)(id, SEL, id, id, NSError **);
 static id
 new_session_signData_err(id self, SEL _cmd, id data, id bag, NSError **error)
 {
-	NSData *signature = sapd_sign(data);
+	long st = 0;
+	NSInteger ec = 0;
+	NSData *signature = sapd_sign(data, &st, &ec);
 	if (signature.length > 0) {
 		say("HOUJI-MESCAL: [%s] session signData:bag:error: %lu B -> sapd %lu B\n",
 		    getprogname(), (unsigned long)[data length], (unsigned long)signature.length);
@@ -121,8 +153,16 @@ new_session_signData_err(id self, SEL _cmd, id data, id bag, NSError **error)
 		}
 		return signature;
 	}
-	say("HOUJI-MESCAL: [%s] session signData:bag:error: %lu B -> sapd unavailable, fallback\n",
-	    getprogname(), (unsigned long)([data isKindOfClass:[NSData class]] ? [data length] : 0));
+	say("HOUJI-MESCAL: [%s] session signData:bag:error: %lu B -> sapd fail (http=%ld err=%ld)\n",
+	    getprogname(), (unsigned long)([data isKindOfClass:[NSData class]] ? [data length] : 0),
+	    st, (long)ec);
+	if (st == 503) {
+		/* sapd is alive and warming up; fail fast cleanly instead of hitting disabled fairplayd */
+		if (error != NULL) {
+			*error = sapd_unavailable_error(st, ec);
+		}
+		return nil;
+	}
 	return old_session_signData_err(self, _cmd, data, bag, error);
 }
 
@@ -132,7 +172,9 @@ static id (*old_mescal_sigFromData)(id, SEL, id, NSInteger, id, NSError **);
 static id
 new_mescal_sigFromData(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **error)
 {
-	NSData *signature = sapd_sign(data);
+	long st = 0;
+	NSInteger ec = 0;
+	NSData *signature = sapd_sign(data, &st, &ec);
 	if (signature.length > 0) {
 		say("HOUJI-MESCAL: [%s] +signatureFromData:type:%ld %lu B -> sapd %lu B\n",
 		    getprogname(), (long)type, (unsigned long)[data length], (unsigned long)signature.length);
@@ -141,8 +183,16 @@ new_mescal_sigFromData(id self, SEL _cmd, id data, NSInteger type, id bag, NSErr
 		}
 		return signature;
 	}
-	say("HOUJI-MESCAL: [%s] +signatureFromData:type:%ld -> sapd unavailable, fallback\n",
-	    getprogname(), (long)type);
+	say("HOUJI-MESCAL: [%s] +signatureFromData:type:%ld %lu B -> sapd fail (http=%ld err=%ld)\n",
+	    getprogname(), (long)type,
+	    (unsigned long)([data isKindOfClass:[NSData class]] ? [data length] : 0),
+	    st, (long)ec);
+	if (st == 503) {
+		if (error != NULL) {
+			*error = sapd_unavailable_error(st, ec);
+		}
+		return nil;
+	}
 	return old_mescal_sigFromData(self, _cmd, data, type, bag, error);
 }
 
@@ -152,7 +202,9 @@ static id (*old_mescal_sigFromDataContract)(id, SEL, id, NSInteger, id, NSError 
 static id
 new_mescal_sigFromDataContract(id self, SEL _cmd, id data, NSInteger type, id contract, NSError **error)
 {
-	NSData *signature = sapd_sign(data);
+	long st = 0;
+	NSInteger ec = 0;
+	NSData *signature = sapd_sign(data, &st, &ec);
 	if (signature.length > 0) {
 		say("HOUJI-MESCAL: [%s] +signatureFromData:bagContract:type:%ld %lu B -> sapd %lu B\n",
 		    getprogname(), (long)type, (unsigned long)[data length], (unsigned long)signature.length);
@@ -160,6 +212,12 @@ new_mescal_sigFromDataContract(id self, SEL _cmd, id data, NSInteger type, id co
 			*error = nil;
 		}
 		return signature;
+	}
+	if (st == 503) {
+		if (error != NULL) {
+			*error = sapd_unavailable_error(st, ec);
+		}
+		return nil;
 	}
 	return old_mescal_sigFromDataContract(self, _cmd, data, type, contract, error);
 }
@@ -170,7 +228,9 @@ static id (*old_fp_signData)(id, SEL, id, NSError **);
 static id
 new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 {
-	NSData *signature = sapd_sign(data);
+	long st = 0;
+	NSInteger ec = 0;
+	NSData *signature = sapd_sign(data, &st, &ec);
 	if (signature.length > 0) {
 		say("HOUJI-MESCAL: [%s] FairPlay signData:error: %lu B -> sapd %lu B\n",
 		    getprogname(), (unsigned long)[data length], (unsigned long)signature.length);
@@ -179,14 +239,34 @@ new_fp_signData(id self, SEL _cmd, id data, NSError **error)
 		}
 		return signature;
 	}
+	if (st == 503 || objc_getAssociatedObject(self, kBareStandInKey) != nil) {
+		if (error != NULL) {
+			*error = sapd_unavailable_error(st, ec);
+		}
+		return nil;
+	}
 	return old_fp_signData(self, _cmd, data, error);
 }
 
-/* 5. -[AMSMescalFairPlay initWithMescalType:error:] (iOS 16 exact selector: NSInteger type) */
-static id (*old_fp_initType)(id, SEL, NSInteger, NSError **);
+/*
+ * 5. -[AMSMescalFairPlay initWithMescalType:error:] (iOS 16 exact selector: NSInteger type)
+ *
+ * CRITICAL under -fobjc-arc: Objective-C init-family methods consume self (+1) and return
+ * an owned (+1) object. Both the original IMP pointer and replacement MUST carry
+ * ns_consumed + ns_returns_retained so ARC does NOT autorelease the returned instance
+ * (which otherwise causes double-release SIGSEGV in AutoreleasePoolPage::pop).
+ */
+typedef id (*fp_init_imp_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, NSError **)
+    __attribute__((ns_returns_retained));
+
+static fp_init_imp_t old_fp_initType;
 
 static id
-new_fp_initType(id self, SEL _cmd, NSInteger type, NSError **error)
+new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, NSError **error)
+    __attribute__((ns_returns_retained));
+
+static id
+new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, NSError **error)
 {
 	NSError *e = nil;
 	id result = old_fp_initType(self, _cmd, type, &e);
@@ -201,7 +281,11 @@ new_fp_initType(id self, SEL _cmd, NSInteger type, NSError **error)
 	}
 	say("HOUJI-MESCAL: [%s] AMSMescalFairPlay initWithMescalType:%ld failed -> bare stand-in for sapd\n",
 	    getprogname(), (long)type);
-	return class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	id bare = class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+	if (bare != nil) {
+		objc_setAssociatedObject(bare, kBareStandInKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	return bare;
 }
 
 /* 6. -[AMSMescalFairPlay isComplete] */
@@ -355,7 +439,7 @@ houji_mescal_init(void)
 		}
 		Method mInit = class_getInstanceMethod(clsFP, sel_registerName("initWithMescalType:error:"));
 		if (mInit != NULL) {
-			old_fp_initType = (id (*)(id, SEL, NSInteger, NSError **))method_getImplementation(mInit);
+			old_fp_initType = (fp_init_imp_t)method_getImplementation(mInit);
 			method_setImplementation(mInit, (IMP)new_fp_initType);
 			hooked++;
 		}
