@@ -953,7 +953,12 @@ jobs:
           m_arr = re.search(r"^(static const unsigned char gw_firmware_pack_sha256\[32\].*;)$", pin_h, re.M)
           m_len = re.search(r"^(#define GW_FIRMWARE_PACK_BYTES .*)$", pin_h, re.M)
           assert m_arr and m_len
-          for rel in ("patches/xnu/zz-houji-wifi-native.patch", "out/houji/tree/patches/xnu/zz-houji-wifi-native.patch"):
+          for rel in (
+              "patches/xnu/houji-wifi-native.patch",
+              "out/houji/tree/patches/xnu/houji-wifi-native.patch",
+              "patches/xnu/zz-houji-wifi-native.patch",
+              "out/houji/tree/patches/xnu/zz-houji-wifi-native.patch",
+          ):
               p = Path(rel)
               if not p.is_file():
                   continue
