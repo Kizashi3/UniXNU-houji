@@ -170,6 +170,9 @@ void panelProbeThread(void *, wait_result_t)
     HoujiDsiCommand command = {{regs, dsiRead, dsiWrite}, false, false, 0, 0, 0, 0, 0};
     unsigned handled = 0;
     bool panelOn = true;
+    bool blDcsOff = false;
+    unsigned dcs28Enabled = 1u;
+    PE_parse_boot_argn("houji-bl-dcs28", &dcs28Enabled, sizeof(dcs28Enabled));
 
     IOLockLock(gPanelLock);
     gPanelEnabled = 1;
@@ -304,14 +307,43 @@ void panelProbeThread(void *, wait_result_t)
                 }
             }
 
+            if (level > 0u && blDcsOff) {
+                int rc29 = -2;
+                for (unsigned retry = 0; retry < 4 && rc29 == -2; ++retry) {
+                    rc29 = sendDisplayPower(command, true);
+                    if (rc29 == -2) IOSleep(8);
+                }
+                IOLog("HOUJI-BL: wake DCS=29 result=%d\n", rc29);
+                if (rc29 == 1) {
+                    blDcsOff = false;
+                }
+                if (command.failed) break;
+            }
             const int rc = sendBacklightLevel(command, level);
+            bool stillZero = false;
             if (rc == 1) {
                 IOLockLock(gPanelLock);
                 gBlCur = level;
+                stillZero = (level == 0u && gBlReq == 0u && !gBlWakeHold);
                 IOLockUnlock(gPanelLock);
             }
             if (rc != 1 || level == 0u || blCurSnap == 0xffffffffu || blVerboseLog()) {
                 IOLog("HOUJI-BL: applied DCS=51 level=%u result=%d\n", level, rc);
+            }
+            if (stillZero) {
+                __atomic_store_n(&gPanelBlankAtomic, 1u, __ATOMIC_RELEASE);
+                houji_battery_set_display_blank(1);
+                if (panelOn && !blDcsOff && dcs28Enabled) {
+                    int rc28 = -2;
+                    for (unsigned retry = 0; retry < 4 && rc28 == -2; ++retry) {
+                        rc28 = sendDisplayPower(command, false);
+                        if (rc28 == -2) IOSleep(8);
+                    }
+                    IOLog("HOUJI-BL: blank DCS=28 result=%d\n", rc28);
+                    if (rc28 == 1) {
+                        blDcsOff = true;
+                    }
+                }
             }
             if (command.failed) break;
             continue;
@@ -338,6 +370,7 @@ void panelProbeThread(void *, wait_result_t)
                   nextOn ? 1u : 0u, nextOn ? 0x29u : 0x28u, result);
             if (result == 1) {
                 panelOn = nextOn;
+                blDcsOff = !nextOn;
                 __atomic_store_n(&gPanelBlankAtomic, nextOn ? 0u : 1u, __ATOMIC_RELEASE);
                 houji_battery_set_display_blank(nextOn ? 0 : 1);
                 /* Restore last user OLED brightness immediately after DCS 0x29 wake. */
@@ -570,9 +603,11 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         }
         return 1;
     }
+    const bool unblanked = (__atomic_exchange_n(&gPanelBlankAtomic, 0u, __ATOMIC_ACQ_REL) != 0u);
     if (gBlWakeHold) {
         gBlWakeTarget = level;
         IOLockUnlock(gPanelLock);
+        if (unblanked) houji_battery_set_display_blank(0);
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
@@ -588,16 +623,19 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         __atomic_store_n(&gBlWakePendingAtomic, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
+        if (unblanked) houji_battery_set_display_blank(0);
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
     if (level == gBlCur && !(gBlReq & 0x80000000u)) {
         IOLockUnlock(gPanelLock);
+        if (unblanked) houji_battery_set_display_blank(0);
         return 1;
     }
     gBlReq = 0x80000000u | level;
     IOLockWakeup(gPanelLock, &gPanelRequested, false);
     IOLockUnlock(gPanelLock);
+    if (unblanked) houji_battery_set_display_blank(0);
     if (blVerboseLog()) {
         if (isNits) {
             IOLog("HOUJI-BL: set nits=%u.%02u -> level=%u\n", nitsWhole, nitsFrac, level);

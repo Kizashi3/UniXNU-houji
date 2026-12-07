@@ -1254,6 +1254,18 @@ static bool hostBringUp (const char **why)
     uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
+      unsigned ah8On = 1u;
+      PE_parse_boot_argn ("houji-ufs-ah8", &ah8On, sizeof (ah8On));
+      const uint32_t ufsCap = read32 (gHost.hc, 0x00);
+      const uint32_t oldAhit = read32 (gHost.hc, 0x18);
+      if (ah8On && (ufsCap & (1U << 23))) {
+        /* JEDEC UFSHCI Auto-Hibern8: TS=3 (1 ms), AH8ITV=15 -> 15 ms idle Hibern8 (Linux ufs-qcom). */
+        hostWrite (0x18, (3U << 10) | 15U);
+        const uint32_t newAhit = read32 (gHost.hc, 0x18);
+        IOLog ("NativeUfs: Auto-Hibern8 enabled cap=%08x ahit=%08x->%08x\n", ufsCap, oldAhit, newAhit);
+      } else {
+        IOLog ("NativeUfs: Auto-Hibern8 skipped on=%u cap=%08x ahit=%08x\n", ah8On, ufsCap, oldAhit);
+      }
       gHost.ready = true;
       return true;
     }

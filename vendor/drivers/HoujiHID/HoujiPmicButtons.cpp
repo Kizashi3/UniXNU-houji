@@ -11,6 +11,7 @@ kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void 
 void thread_deallocate(thread_t thread);
 IOReturn houji_native_touch_consumer_report(uint8_t mask);
 void houji_pmic_buttons_start(void);
+int houji_panel_is_blank(void);
 }
 
 namespace {
@@ -188,7 +189,7 @@ void sampleKeys(void *, wait_result_t)
                     reported = state;
                 }
             }
-            IOSleep(kPeriodMs);
+            IOSleep((houji_panel_is_blank() && state == 0u && reported == 0u) ? (kPeriodMs * 2u) : kPeriodMs);
         }
         if (reported && houji_native_touch_consumer_report(0) != kIOReturnSuccess) {
             IOLog("HOUJI-PMICBTN: final key release failed\n");

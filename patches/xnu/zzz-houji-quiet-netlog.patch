@@ -41,15 +41,18 @@ index 8479ccc..56d815f 100644
  uint32_t udp_log_enable_flags = UDP_LOG_ENABLE_DEFAULT;
  SYSCTL_UINT(_net_inet_udp_log, OID_AUTO, enable,
 diff --git a/bsd/net/necp.c b/bsd/net/necp.c
-index f09b8ef..1a11f16 100644
+index f09b8ef..c6877ff 100644
 --- a/bsd/net/necp.c
 +++ b/bsd/net/necp.c
-@@ -7240,7 +7240,7 @@ extern char *proc_name_address(void *p);
+@@ -7240,8 +7240,10 @@ extern char *proc_name_address(void *p);
  	        has_checked_delegation_entitlement = TRUE; \
  	} \
  	if (!has_delegation_entitlement) { \
 -	        NECPLOG(LOG_ERR, "%s(%d) does not hold the necessary entitlement to delegate network traffic for other processes by %s", \
-+	        NECPLOG(LOG_DEBUG, "%s(%d) does not hold the necessary entitlement to delegate network traffic for other processes by %s", \
++	        if (necp_debug > 1) { \
++	                NECPLOG(LOG_DEBUG, "%s(%d) does not hold the necessary entitlement to delegate network traffic for other processes by %s", \
  	                                          proc_name_address(_p), proc_pid(_p), _d); \
++	        } \
  	        break; \
  	}
+ 

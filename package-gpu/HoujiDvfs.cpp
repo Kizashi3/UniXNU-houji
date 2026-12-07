@@ -166,7 +166,11 @@ worker(void *, wait_result_t)
 			    gGroups[3].temperature, gGroups[3].cap, gGroups[3].levels,
 			    gGroups[4].temperature, gGroups[4].cap, gGroups[4].levels);
 		}
-		IOSleep(100);
+		bool allCool = true;
+		for (unsigned i = 0; i < kGroups; ++i) {
+			if (gGroups[i].temperature >= 550) { allCool = false; break; }
+		}
+		IOSleep((houji_panel_is_blank() && allCool) ? 500u : 100u);
 	}
 }
 
@@ -333,8 +337,9 @@ worker(void *, wait_result_t)
 	uint32_t stMax[kDomains] = {};
 	unsigned prevChanges[kDomains] = {};
 
+	unsigned cpuSleepMs = 20u;
 	for (;;) {
-		IOSleep(20);
+		IOSleep(cpuSleepMs);
 		const uint64_t now = mach_absolute_time();
 		const uint64_t dt = now - last;
 		last = now;
@@ -459,6 +464,11 @@ worker(void *, wait_result_t)
 				prevChanges[id] = gDom[id].changes;
 			}
 		}
+		bool allFloor = blank && !boosted && !framing;
+		for (unsigned id = 0; allFloor && id < kDomains; ++id) {
+			if (gDom[id].cur != 0u || gDom[id].load >= 150u) allFloor = false;
+		}
+		cpuSleepMs = allFloor ? 100u : 20u;
 	}
 }
 
@@ -484,6 +494,38 @@ psciProbeOnce()
 	IOLog("HOUJI-PSCI: ver=0x%x susp=0x%x off=0x%x mode=0x%x\n", ver, susp, off, mode);
 }
 
+uint32_t
+readGccOnce(uint32_t gccOffset)
+{
+	const uint64_t page = 0x00100000ULL + (uint64_t)(gccOffset & ~0xfffu);
+	IODeviceMemory *m = IODeviceMemory::withRange(page, 0x1000ULL);
+	IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+	if (m) m->release();
+	if (!map) return 0xdeadbeefu;
+	const uint32_t val = *reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress() + (gccOffset & 0xfffu));
+	map->release();
+	return val;
+}
+
+void
+socPowerAuditOnce()
+{
+	/* Mainline Linux v6.12 drivers/clk/qcom/gcc-sm8650.c read-only power-state audit. */
+	const uint32_t usbGdsc = readGccOnce(0x39004u);
+	const uint32_t usbMst  = readGccOnce(0x39018u);
+	const uint32_t usbPipe = readGccOnce(0x39068u);
+	const uint32_t pcie0   = readGccOnce(0x6b004u);
+	const uint32_t pcie1   = readGccOnce(0x8d004u);
+	const uint32_t pcie1P  = readGccOnce(0x8e000u);
+	const uint32_t ufsG    = readGccOnce(0x77004u);
+	const uint32_t ufsMem  = readGccOnce(0x9e000u);
+	const uint32_t camAxi  = readGccOnce(0x26010u);
+	const uint32_t vidAxi  = readGccOnce(0x32018u);
+	const uint32_t dispAxi = readGccOnce(0x2700cu);
+	IOLog("HOUJI SOC PWR: usb3=%08x/%08x/%08x pcie0=%08x pcie1=%08x/%08x ufs=%08x/%08x cam=%08x vid=%08x disp=%08x\n",
+	    usbGdsc, usbMst, usbPipe, pcie0, pcie1, pcie1P, ufsG, ufsMem, camAxi, vidAxi, dispAxi);
+}
+
 bool
 start()
 {
@@ -491,6 +533,7 @@ start()
 		return __atomic_load_n(&gCpuDvfsActive, __ATOMIC_ACQUIRE) != 0;
 	}
 	psciProbeOnce();
+	socPowerAuditOnce();
 	PE_parse_boot_argn("houji_cpu_turbo", &gCpuTurbo, sizeof(gCpuTurbo));
 	for (unsigned id = 0; id < kDomains; ++id) {
 		if (!initDomain(id)) {
@@ -590,8 +633,9 @@ worker(void *, wait_result_t)
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
+	unsigned gpuSleepMs = 20u;
 	for (;;) {
-		IOSleep(20);
+		IOSleep(gpuSleepMs);
 		const uint64_t now = nowUs();
 		const uint64_t us = now - lastUs;
 		if (us < 16000ULL) {
@@ -737,6 +781,7 @@ worker(void *, wait_result_t)
 			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
 			    gxSt, pwrSt, rintSt);
 		}
+		gpuSleepMs = (blank && level == 1u && bwZeroed && gpuIdleForBw) ? 100u : 20u;
 	}
 }
 

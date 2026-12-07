@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1216 @@
+@@ -0,0 +1,1219 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1356,7 +1356,9 @@ index 0000000..aa7b16b
 +    }
 +    size_t n=a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize;
 +    size_t out=a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity;
-+    unsigned trace=(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls);
++    static int gw_uc_dbg=-1;
++    if(gw_uc_dbg<0){int on=0;PE_parse_boot_argn("houji_wifi_uc_debug",&on,sizeof(on));gw_uc_dbg=on?1:0;}
++    unsigned trace=gw_uc_dbg?(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls):999u;
 +    if(trace<=256)printf("HOUJI UC: enter selector=%u in=%zu out=%zu\n",selector,n,out);
 +    if(selector!=0 && selector!=6)return kIOReturnUnsupported;
 +    size_t max_out=(n==GWI_GET_BYTES)?GWI_GET_CAPACITY:GWI_SET_CAPACITY;
@@ -1376,7 +1378,8 @@ index 0000000..aa7b16b
 +        input=owned_input;
 +    }
 +    struct gwi_request q;if(!gwi_decode(input,n,&q)){
-+        if(trace<=256)printf("HOUJI UC: decode fail sel=%u in=%zu cmd=%#x len=%u\n",
++        static unsigned gw_uc_fail;
++        if(++gw_uc_fail<=32)printf("HOUJI UC: decode fail sel=%u in=%zu cmd=%#x len=%u\n",
 +            selector,n,gwq_u32(input),gwq_u32(input+4));
 +        if(owned_input)gw_free_request(owned_input,n);return kIOReturnBadArgument;}
 +    if(trace<=256)printf("HOUJI UC: set=%u type=%#x value=%#x bytes=%zu\n",q.set,q.type,q.value,q.bytes);
