@@ -13,7 +13,7 @@ Combines locally supplied / CI-built artifacts into a pure-RAM `fastboot boot` i
      rewrites `unixnu.toml` enforcing `< 1024 B` boot-args, solves GF(2) FAT volume
      serial CRC32, and runs `verify-boot-image.py` host gate.
 
-Requires: capstone, keystone-engine, pyfatfs.
+Requires: capstone, pyfatfs.
 All external binary inputs (base UEFI boot image, ADT, WCN7850 firmware pack,
 kernel.macho, gpuaddon) are supplied by the user outside Git per UniXNU policy.
 """
@@ -33,7 +33,6 @@ import zlib
 from pathlib import Path
 
 from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
-import keystone
 from pyfatfs.PyFatFS import PyFatFS
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -150,6 +149,24 @@ def encode_b(pc: int, target: int) -> int:
     return 0x14000000 | ((delta // 4) & 0x03FFFFFF)
 
 
+def encode_adrp(pc: int, target: int, rd: int = 0) -> int:
+    page_delta = (target >> 12) - (pc >> 12)
+    if not -(1 << 20) <= page_delta < (1 << 20):
+        raise RuntimeError(f"ARM64 ADRP out of range: {pc:#x} -> {target:#x}")
+    imm21 = page_delta & 0x1FFFFF
+    immlo = imm21 & 0x3
+    immhi = (imm21 >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def encode_cbz64(pc: int, target: int, rt: int) -> int:
+    delta = target - pc
+    if delta % 4 != 0 or not -(1 << 20) <= delta < (1 << 20):
+        raise RuntimeError(f"ARM64 CBZ out of range: {pc:#x} -> {target:#x}")
+    imm19 = (delta // 4) & 0x7FFFF
+    return 0xB4000000 | (imm19 << 5) | (rt & 0x1F)
+
+
 def verify_raw_kernel(kernel_path: Path) -> None:
     data = kernel_path.read_bytes()
     print(f"[1/7] Inspecting {kernel_path} ({len(data)} bytes)")
@@ -208,33 +225,45 @@ def apply_smp_reset_bypass(src: Path, dst: Path) -> None:
     site1_va = foff_to_va(segments, site1_foff)
     site2_va = foff_to_va(segments, site2_foff)
 
-    ks = keystone.Ks(keystone.KS_ARCH_ARM64, keystone.KS_MODE_LITTLE_ENDIAN)
     md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
 
-    def assemble(va: int, lines: list[str]) -> bytes:
-        raw = bytes(ks.asm(";".join(lines), va)[0])
-        if len(raw) != len(lines) * 4:
-            raise RuntimeError(f"Unexpected assembly length at {va:#x}")
-        return raw
+    # Pure-Python ARM64 encoding for the 14 fixed SMP reset bypass instructions
+    # (avoids native keystone-engine build issues on macOS/Python 3.15), verified
+    # instruction-by-instruction below via Capstone disassembly.
+    stub1 = struct.pack(
+        "<6I",
+        0xD5182020,                                  # msr ttbr1_el1, x0
+        encode_adrp(stub1_va + 4, evb, rd=0),        # adrp x0, evb
+        0x8B160000,                                  # add x0, x0, x22
+        0xCB170000,                                  # sub x0, x0, x23
+        0xD518C000,                                  # msr vbar_el1, x0
+        encode_b(stub1_va + 20, site1_va + 0x18),    # b site1_va + 0x18
+    )
+    stub2 = struct.pack(
+        "<8I",
+        encode_cbz64(stub2_va + 0, stub2_va + 0x18, rt=21),  # cbz x21, stub2_va + 0x18
+        0xF28B27A0,                                          # movk x0, #0x593d
+        0xD5181000,                                          # msr sctlr_el1, x0
+        0xD5033FDF,                                          # isb
+        0xF2E00001,                                          # movk x1, #0, lsl #48
+        encode_b(stub2_va + 20, site2_va + 0x10),            # b site2_va + 0x10
+        0xF28B27A0,                                          # movk x0, #0x593d
+        encode_b(stub2_va + 28, site2_va + 0x4),             # b site2_va + 0x4
+    )
 
-    stub1 = assemble(stub1_va, [
-        "msr ttbr1_el1, x0",
-        f"adrp x0, {evb:#x}",
-        "add x0, x0, x22",
-        "sub x0, x0, x23",
-        "msr vbar_el1, x0",
-        f"b {site1_va + 0x18:#x}",
-    ])
-    stub2 = assemble(stub2_va, [
-        f"cbz x21, {stub2_va + 0x18:#x}",
-        "movk x0, #0x593d",
-        "msr sctlr_el1, x0",
-        "isb",
-        "movk x1, #0, lsl #48",
-        f"b {site2_va + 0x10:#x}",
-        "movk x0, #0x593d",
-        f"b {site2_va + 0x4:#x}",
-    ])
+    s1_insns = list(md.disasm(stub1, stub1_va))
+    s2_insns = list(md.disasm(stub2, stub2_va))
+    assert [i.mnemonic for i in s1_insns] == ["msr", "adrp", "add", "sub", "msr", "b"], [
+        (i.mnemonic, i.op_str) for i in s1_insns
+    ]
+    assert [i.mnemonic for i in s2_insns] == ["cbz", "movk", "msr", "isb", "movk", "b", "movk", "b"], [
+        (i.mnemonic, i.op_str) for i in s2_insns
+    ]
+    assert int(s1_insns[1].op_str.split(",")[-1].strip().lstrip("#"), 16) == (evb & ~0xFFF)
+    assert int(s1_insns[5].op_str.lstrip("#"), 16) == site1_va + 0x18
+    assert int(s2_insns[0].op_str.split(",")[-1].strip().lstrip("#"), 16) == stub2_va + 0x18
+    assert int(s2_insns[5].op_str.lstrip("#"), 16) == site2_va + 0x10
+    assert int(s2_insns[7].op_str.lstrip("#"), 16) == site2_va + 0x4
     for va, raw, label in ((stub1_va, stub1, "SMP stub1"), (stub2_va, stub2, "SMP stub2")):
         fo = va_to_foff(segments, va)
         expected_nops = struct.pack("<I", EXPECTED_NOP_WORD) * (len(raw) // 4)
