@@ -241,9 +241,9 @@ def parse_lp_partitions(super_img: SparseImage) -> dict[str, list[tuple[int, int
         runs: list[tuple[int, int]] = []
         for j in range(first_ext, first_ext + num_exts):
             num_sectors, target_type, target_data = extents[j]
-            if target_type == 1:  # LP_TARGET_TYPE_LINEAR
+            if target_type == 0:  # LP_TARGET_TYPE_LINEAR
                 runs.append((target_data * LP_SECTOR_SIZE, num_sectors * LP_SECTOR_SIZE))
-            elif target_type == 0:  # LP_TARGET_TYPE_ZERO
+            elif target_type == 1:  # LP_TARGET_TYPE_ZERO
                 runs.append((-1, num_sectors * LP_SECTOR_SIZE))
         if name and runs:
             parts[name] = runs
@@ -261,25 +261,30 @@ def extract_fs_files(img_path: Path, wanted: list[tuple[str, Path]]) -> None:
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         if is_erofs:
-            fsck = find_tool("fsck.erofs")
-            # Try selective extraction if supported, else extract firmware subdir or full
-            extracted_ok = True
-            for inner_rel, out_path in wanted:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                r = subprocess.run(
-                    [fsck, f"--extract={td_path}", f"--path=/{inner_rel.lstrip('/')}", str(img_path)],
-                    capture_output=True,
-                    text=True,
-                )
-                cand = td_path / inner_rel.lstrip("/")
-                if r.returncode == 0 and cand.is_file():
-                    shutil.copy2(cand, out_path)
-                else:
-                    extracted_ok = False
-                    break
+            dump_tool = shutil.which("dump.erofs")
+            if not dump_tool:
+                for d in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/bin", "/usr/sbin"):
+                    if (Path(d) / "dump.erofs").is_file():
+                        dump_tool = str(Path(d) / "dump.erofs")
+                        break
+            extracted_ok = False
+            if dump_tool:
+                extracted_ok = True
+                for inner_rel, out_path in wanted:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    r = subprocess.run(
+                        [dump_tool, "--cat", "--path", f"/{inner_rel.lstrip('/')}", str(img_path)],
+                        capture_output=True,
+                    )
+                    if r.returncode == 0 and len(r.stdout) > 0:
+                        out_path.write_bytes(r.stdout)
+                    else:
+                        extracted_ok = False
+                        break
             if not extracted_ok:
-                # Fallback for older fsck.erofs without --path: extract whole partition to temp dir
+                fsck = find_tool("fsck.erofs")
                 out_dir = td_path / "full"
+                out_dir.mkdir(parents=True, exist_ok=True)
                 subprocess.run([fsck, f"--extract={out_dir}", "--no-preserve", str(img_path)], check=True)
                 for inner_rel, out_path in wanted:
                     cand = out_dir / inner_rel.lstrip("/")
@@ -359,9 +364,10 @@ def extract_wifi_from_modem(modem_path: Path, wifi_out_dir: Path) -> list[dict]:
     wifi_out_dir.mkdir(parents=True, exist_ok=True)
     mdir = find_tool("mdir")
     mcopy = find_tool("mcopy")
+    m_env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
 
     def mlist(subpath: str) -> list[str]:
-        r = subprocess.run([mdir, "-b", "-i", str(modem_path), f"::{subpath}"], capture_output=True, text=True)
+        r = subprocess.run([mdir, "-b", "-i", str(modem_path), f"::{subpath}"], env=m_env, capture_output=True, text=True)
         if r.returncode != 0:
             return []
         return [line.strip().lstrip(":/") for line in r.stdout.splitlines() if line.strip()]
@@ -373,7 +379,7 @@ def extract_wifi_from_modem(modem_path: Path, wifi_out_dir: Path) -> list[dict]:
 
     def copy_member(remote_path: str, dest: Path) -> None:
         dest.unlink(missing_ok=True)
-        subprocess.run([mcopy, "-n", "-i", str(modem_path), f"::/{remote_path.lstrip('/')}", str(dest)], check=True)
+        subprocess.run([mcopy, "-n", "-i", str(modem_path), f"::/{remote_path.lstrip('/')}", str(dest)], env=m_env, check=True)
 
     results: list[dict] = []
     for remote_key, out_name in (
@@ -432,6 +438,10 @@ def split_concatenated_dtbs(blob: bytes) -> list[bytes]:
     out: list[bytes] = []
     pos = 0
     while pos + 8 <= len(blob):
+        while pos + 4 <= len(blob) and blob[pos : pos + 4] == b"\x00\x00\x00\x00":
+            pos += 4
+        if pos + 8 > len(blob):
+            break
         magic, size = struct.unpack_from(">II", blob, pos)
         if magic != FDT_MAGIC or size < 40 or pos + size > len(blob):
             break
@@ -448,15 +458,20 @@ def extract_vendor_boot_dtbs(vendor_boot_path: Path) -> list[bytes]:
     if header_version not in (3, 4):
         raise ValueError(f"Unsupported vendor_boot header version {header_version}")
     ramdisk_sz = struct.unpack_from("<I", data, 24)[0]
-    header_sz = struct.unpack_from("<I", data, 2108)[0]
-    dtb_sz = struct.unpack_from("<I", data, 2112)[0]
+    # AOSP vendor_boot_img_hdr_v3/v4: cmdline[2048] @28, tags_addr @2076, name[16] @2080,
+    # header_size @2096, dtb_size @2100, dtb_addr @2104.
+    header_sz = struct.unpack_from("<I", data, 2096)[0]
+    dtb_sz = struct.unpack_from("<I", data, 2100)[0]
     def align(v: int) -> int:
         return ((v + page_size - 1) // page_size) * page_size
     dtb_off = align(header_sz) + align(ramdisk_sz)
     dtb_blob = data[dtb_off : dtb_off + dtb_sz]
     dtbs = split_concatenated_dtbs(dtb_blob)
     if not dtbs:
-        raise ValueError("No FDT entries decoded from vendor_boot.img")
+        raise ValueError(
+            f"No FDT entries decoded from vendor_boot.img (v={header_version} pg={page_size} "
+            f"hdr={header_sz} rd={ramdisk_sz} dtb_off={dtb_off} dtb_sz={dtb_sz})"
+        )
     return dtbs
 
 
@@ -660,9 +675,9 @@ def run_selftest() -> int:
         # Geometry at 4096
         struct.pack_into("<II", buf, 4096, LP_GEOM_MAGIC, 52)
         struct.pack_into("<III", buf, 4096 + 40, 65536, 2, 4096)
-        # Partition table entry (52B) + Extent entry (24B)
+        # Partition table entry (52B) + Extent entry (24B, target_type=0 LINEAR)
         ptab = b"vendor_a".ljust(36, b"\x00") + struct.pack("<IIII", 0, 0, 1, 0)
-        etab = struct.pack("<QIQI", 4, 1, 64, 0)  # 4 sectors @ sector 64 (offset 32768, len 2048)
+        etab = struct.pack("<QIQI", 4, 0, 64, 0)  # 4 sectors @ sector 64 (offset 32768, len 2048)
         tables = ptab + etab
         hdr_sz = 128
         struct.pack_into("<IHHI", buf, 12288, LP_META_MAGIC, 10, 0, hdr_sz)
@@ -674,6 +689,19 @@ def run_selftest() -> int:
         with SparseImage(sp) as simg:
             parts = parse_lp_partitions(simg)
             assert parts == {"vendor_a": [(32768, 2048)]}, f"unexpected parts: {parts}"
+        # Build synthetic vendor_boot v4 image with 1 minimal FDT
+        vb = Path(td) / "vendor_boot.img"
+        vb_buf = bytearray(3 * 4096)
+        vb_buf[:8] = b"VNDRBOOT"
+        struct.pack_into("<II", vb_buf, 8, 4, 4096)
+        struct.pack_into("<I", vb_buf, 24, 100)    # vendor_ramdisk_size
+        struct.pack_into("<I", vb_buf, 2096, 2128) # header_size
+        fake_fdt = struct.pack(">II", FDT_MAGIC, 64) + b"\x00" * 56
+        struct.pack_into("<I", vb_buf, 2100, len(fake_fdt)) # dtb_size
+        vb_buf[2 * 4096 : 2 * 4096 + len(fake_fdt)] = fake_fdt
+        vb.write_bytes(vb_buf)
+        dtbs = extract_vendor_boot_dtbs(vb)
+        assert len(dtbs) == 1 and dtbs[0] == fake_fdt
     print("[OK] extract-houji-firmware.py selftest PASSED")
     return 0
 
