@@ -935,6 +935,37 @@ jobs:
           name: ${{ inputs.firmware_artifact }}
           path: device
 
+      - name: Sync WCN7850 firmware pack digest pin (package workflow)
+        if: inputs.firmware_artifact != ''
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          if [ -f "$DEVICE_DIR/.cache/firmware/wifi/amss20.bin" ]; then
+            rm -rf /tmp/houji-wifi-pin
+            python3 "$DEVICE_DIR/scripts/make-houji-wifi-runtime-pack.py" "$DEVICE_DIR/.cache/firmware/wifi" /tmp/houji-wifi-pin
+            python3 - <<'PY'
+            import hashlib, re
+            from pathlib import Path
+            pack = Path("/tmp/houji-wifi-pin/houji-wcn7850.gwfw").read_bytes()
+            sha = hashlib.sha256(pack).hexdigest()
+            Path("/tmp/houji-wifi-pin/pack.sha256").write_text(sha + "\n")
+            pin_h = Path("/tmp/houji-wifi-pin/houji_wifi_firmware_pin.h").read_text()
+            m_arr = re.search(r"^(static const unsigned char gw_firmware_pack_sha256\[32\].*;)$", pin_h, re.M)
+            m_len = re.search(r"^(#define GW_FIRMWARE_PACK_BYTES .*)$", pin_h, re.M)
+            assert m_arr and m_len
+            for rel in ("patches/xnu/zz-houji-wifi-native.patch", "out/houji/tree/patches/xnu/zz-houji-wifi-native.patch"):
+                p = Path(rel)
+                if not p.is_file():
+                    continue
+                txt = p.read_text()
+                txt, n1 = re.subn(r"^\+static const unsigned char gw_firmware_pack_sha256\[32\].*;$", "+" + m_arr.group(1), txt, count=1, flags=re.M)
+                txt, n2 = re.subn(r"^\+#define GW_FIRMWARE_PACK_BYTES .*$", "+" + m_len.group(1), txt, count=1, flags=re.M)
+                assert n1 == 1 and n2 == 1, f"Failed to update Wi-Fi digest pin in {p} ({n1}, {n2})"
+                p.write_text(txt)
+            print(f"[OK] Synced WCN7850 pack pin into staged XNU patch: {sha} ({len(pack)} B)")
+            PY
+          fi
+
       - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
         env:
           HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
@@ -1048,7 +1079,7 @@ jobs:
               b"'IOClass'         = IO80211Controller;",
               b"houji-wifi-pcie",
               b"HOUJI WIFI: PCIe/MHI/QMI/WMI ready;",
-              bytes.fromhex("9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
+              bytes.fromhex(Path("/tmp/houji-wifi-pin/pack.sha256").read_text().strip() if Path("/tmp/houji-wifi-pin/pack.sha256").is_file() else "9af2f9e1d6e12f1bddc0a6fd56b8cb0e26181e353a71e81986e08031cf189a93"),
               b"HOUJI-PMICBTN: ready, kPower=1 kVolumeUp=2 kVolumeDown=4",
               b"HOUJI-RTC: apid=%u rtc=%u unix=%llu",
               b"HOUJI-PANEL: backboardd requested on=%u",
