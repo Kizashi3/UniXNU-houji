@@ -106,8 +106,7 @@ for l in lines:
         body.append(l)
 if not body:
     raise SystemExit("FAIL: _new_fp_initType not found in otool -tV")
-joined = "
-".join(body)
+joined = "\n".join(body)
 if "objc_autoreleaseReturnValue" in joined or "objc_retainAutoreleasedReturnValue" in joined:
     print(joined)
     raise SystemExit("FAIL: _new_fp_initType has ARC ownership mismatch (autorelease/retainAutoreleased)")
