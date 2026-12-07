@@ -24,7 +24,10 @@ import argparse
 import hashlib
 import os
 import secrets
+import shutil
 import struct
+import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -123,8 +126,48 @@ def unwrap_im4p_payload(data: bytes) -> bytes:
     return data
 
 
+def decompress_lzfse_if_needed(data: bytes) -> bytes:
+    """Decompress Apple LZFSE (bvx2/bvx1/bvx-/bvxn) IM4P payloads when present."""
+    if len(data) < 4 or data[:4] not in (b"bvx2", b"bvx1", b"bvx-", b"bvxn"):
+        return data
+
+    # 1. macOS built-in /usr/bin/compression_tool (always available on macOS / CI runners)
+    comp_tool = shutil.which("compression_tool") or (
+        "/usr/bin/compression_tool" if Path("/usr/bin/compression_tool").is_file() else None
+    )
+    if comp_tool:
+        with tempfile.TemporaryDirectory(prefix="houji-lzfse-") as td:
+            src = Path(td) / "in.lzfse"
+            dst = Path(td) / "out.bin"
+            src.write_bytes(data)
+            subprocess.run([comp_tool, "-decode", "-a", "lzfse", "-i", str(src), "-o", str(dst)], check=True)
+            return dst.read_bytes()
+
+    # 2. Standalone lzfse CLI (Linux/Homebrew lzfse package)
+    lzfse_bin = shutil.which("lzfse")
+    if lzfse_bin:
+        with tempfile.TemporaryDirectory(prefix="houji-lzfse-") as td:
+            src = Path(td) / "in.lzfse"
+            dst = Path(td) / "out.bin"
+            src.write_bytes(data)
+            subprocess.run([lzfse_bin, "-decode", "-i", str(src), "-o", str(dst)], check=True)
+            return dst.read_bytes()
+
+    # 3. Python pylzfse / lzfse module
+    try:
+        import lzfse as _lzfse  # type: ignore
+        return bytes(_lzfse.decompress(data))
+    except ImportError:
+        pass
+
+    raise RuntimeError(
+        "Apple DeviceTree IM4P payload is LZFSE-compressed (bvx2), but neither "
+        "`compression_tool` (macOS), `lzfse` CLI, nor Python `pylzfse` is available."
+    )
+
+
 def load_apple_product_props(path: Path) -> list[tuple[str, bytes]]:
-    raw = unwrap_im4p_payload(path.read_bytes())
+    raw = decompress_lzfse_if_needed(unwrap_im4p_payload(path.read_bytes()))
     nodes = parse_adt_tree(raw)
     for cand in ("/device-tree/product", "/product"):
         if cand in nodes:

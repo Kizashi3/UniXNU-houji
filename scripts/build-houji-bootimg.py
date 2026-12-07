@@ -16,6 +16,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -85,7 +86,8 @@ def create_fat_payload(
     size_bytes = size_mib << 20
     with out_fat.open("wb") as f:
         f.truncate(size_bytes)
-    subprocess.run(["mformat", "-i", str(out_fat), "-F", "-v", label[:11], "::"], check=True)
+    mtools_env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    subprocess.run(["mformat", "-i", str(out_fat), "-F", "-v", label[:11], "::"], env=mtools_env, check=True)
     dirs_created: set[str] = set()
     for dst_rel, src_path in files_map:
         parts = [p for p in dst_rel.strip("/").split("/")[:-1] if p]
@@ -93,9 +95,9 @@ def create_fat_payload(
         for p in parts:
             cur = f"{cur}/{p}"
             if cur not in dirs_created:
-                subprocess.run(["mmd", "-i", str(out_fat), f"::{cur}"], check=True)
+                subprocess.run(["mmd", "-i", str(out_fat), f"::{cur}"], env=mtools_env, check=True)
                 dirs_created.add(cur)
-        subprocess.run(["mcopy", "-i", str(out_fat), "-o", str(src_path), f"::{dst_rel}"], check=True)
+        subprocess.run(["mcopy", "-i", str(out_fat), "-o", str(src_path), f"::{dst_rel}"], env=mtools_env, check=True)
 
 
 def build_android_v0(

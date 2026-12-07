@@ -114,13 +114,13 @@ def read_kernel_and_cmdline_from_payload(payload_img: Path, kernel_out: Path) ->
     """Extract staged kernel.macho and exact kernel_args string from FAT32 payload."""
     from pyfatfs.PyFatFS import PyFatFS
 
-    with PyFatFS(str(payload_img), read_only=True) as fat:
-        kbytes = fat.readbytes("/EFI/UniXNU/kernel.macho")
+    with PyFatFS(str(payload_img), read_only=True, preserve_case=True) as fat:
+        kbytes = fat.readbytes("/EFI/UniXNU/Payloads/kernel.macho")
         cfg_text = fat.readbytes("/EFI/UniXNU/unixnu.toml").decode("utf-8")
     kernel_out.parent.mkdir(parents=True, exist_ok=True)
     kernel_out.write_bytes(kbytes)
     cfg = tomllib.loads(cfg_text)
-    entries = cfg.get("entries", [])
+    entries = cfg.get("entry") or cfg.get("entries") or []
     if entries and isinstance(entries[0], dict) and "args" in entries[0]:
         return str(entries[0]["args"])
     if "boot" in cfg and "args" in cfg["boot"]:
