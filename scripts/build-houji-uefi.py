@@ -74,7 +74,7 @@ def resolve_clang_bin(work_dir: Path, explicit: str | None = None) -> Path:
             f"Missing LLVM/LLD tools for EDK II CLANGPDB build: {', '.join(missing)}. "
             "On macOS run: brew install llvm lld"
         )
-    return tc_di
+    return tc_dir
 
 
 def compile_bootshim(uefi: Path, base: int, size: int, requires_header: bool, clang_dir: Path, out_bin: Path) -> bytes:
