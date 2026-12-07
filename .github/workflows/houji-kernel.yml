@@ -944,26 +944,26 @@ jobs:
             rm -rf /tmp/houji-wifi-pin
             python3 "$DEVICE_DIR/scripts/make-houji-wifi-runtime-pack.py" "$DEVICE_DIR/.cache/firmware/wifi" /tmp/houji-wifi-pin
             python3 - <<'PY'
-            import hashlib, re
-            from pathlib import Path
-            pack = Path("/tmp/houji-wifi-pin/houji-wcn7850.gwfw").read_bytes()
-            sha = hashlib.sha256(pack).hexdigest()
-            Path("/tmp/houji-wifi-pin/pack.sha256").write_text(sha + "\n")
-            pin_h = Path("/tmp/houji-wifi-pin/houji_wifi_firmware_pin.h").read_text()
-            m_arr = re.search(r"^(static const unsigned char gw_firmware_pack_sha256\[32\].*;)$", pin_h, re.M)
-            m_len = re.search(r"^(#define GW_FIRMWARE_PACK_BYTES .*)$", pin_h, re.M)
-            assert m_arr and m_len
-            for rel in ("patches/xnu/zz-houji-wifi-native.patch", "out/houji/tree/patches/xnu/zz-houji-wifi-native.patch"):
-                p = Path(rel)
-                if not p.is_file():
-                    continue
-                txt = p.read_text()
-                txt, n1 = re.subn(r"^\+static const unsigned char gw_firmware_pack_sha256\[32\].*;$", "+" + m_arr.group(1), txt, count=1, flags=re.M)
-                txt, n2 = re.subn(r"^\+#define GW_FIRMWARE_PACK_BYTES .*$", "+" + m_len.group(1), txt, count=1, flags=re.M)
-                assert n1 == 1 and n2 == 1, f"Failed to update Wi-Fi digest pin in {p} ({n1}, {n2})"
-                p.write_text(txt)
-            print(f"[OK] Synced WCN7850 pack pin into staged XNU patch: {sha} ({len(pack)} B)")
-            PY
+          import hashlib, re
+          from pathlib import Path
+          pack = Path("/tmp/houji-wifi-pin/houji-wcn7850.gwfw").read_bytes()
+          sha = hashlib.sha256(pack).hexdigest()
+          Path("/tmp/houji-wifi-pin/pack.sha256").write_text(sha + "\n")
+          pin_h = Path("/tmp/houji-wifi-pin/houji_wifi_firmware_pin.h").read_text()
+          m_arr = re.search(r"^(static const unsigned char gw_firmware_pack_sha256\[32\].*;)$", pin_h, re.M)
+          m_len = re.search(r"^(#define GW_FIRMWARE_PACK_BYTES .*)$", pin_h, re.M)
+          assert m_arr and m_len
+          for rel in ("patches/xnu/zz-houji-wifi-native.patch", "out/houji/tree/patches/xnu/zz-houji-wifi-native.patch"):
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              txt = p.read_text()
+              txt, n1 = re.subn(r"^\+static const unsigned char gw_firmware_pack_sha256\[32\].*;$", "+" + m_arr.group(1), txt, count=1, flags=re.M)
+              txt, n2 = re.subn(r"^\+#define GW_FIRMWARE_PACK_BYTES .*$", "+" + m_len.group(1), txt, count=1, flags=re.M)
+              assert n1 == 1 and n2 == 1, f"Failed to update Wi-Fi digest pin in {p} ({n1}, {n2})"
+              p.write_text(txt)
+          print(f"[OK] Synced WCN7850 pack pin into staged XNU patch: {sha} ({len(pack)} B)")
+          PY
           fi
 
       - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
