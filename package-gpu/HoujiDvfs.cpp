@@ -167,7 +167,7 @@ worker(void *, wait_result_t)
 			    gGroups[4].temperature, gGroups[4].cap, gGroups[4].levels);
 		}
 		bool allCool = true;
-		for (unsigned i = 0; i < kGroups; ++i) {
+		for (unsigned i = 0; i < 5u; ++i) {
 			if (gGroups[i].temperature >= 550) { allCool = false; break; }
 		}
 		IOSleep((houji_panel_is_blank() && allCool) ? 500u : 100u);
