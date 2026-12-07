@@ -518,10 +518,10 @@ def build_houji_dtb(vendor_boot_path: Path, dtbo_path: Path, out_dtb: Path) -> d
         subprocess.run([fdtoverlay, "-i", str(chosen_base), "-o", str(merged), str(chosen_ov)], check=True)
         # Ensure ABL matching properties & continuous splash reservation match stock Xiaomi 14
         subprocess.run([fdtput, "-t", "x", str(merged), "/", "qcom,board-id", "0x8", "0x0"], check=True)
-        subprocess.run([fdtput, "-c", str(merged), "/reserved-memory/splash_region"], check=True)
-        subprocess.run([fdtput, "-t", "s", str(merged), "/reserved-memory/splash_region", "label", "cont_splash_region"], check=True)
+        # Node may already exist after fdtoverlay; create only if absent (-p handles both)
+        subprocess.run([fdtput, "-p", "-t", "s", str(merged), "/reserved-memory/splash_region", "label", "cont_splash_region"], check=True)
         subprocess.run(
-            [fdtput, "-t", "x", str(merged), "/reserved-memory/splash_region", "reg", "0x0", "0xfc400000", "0x0", "0x2b00000"],
+            [fdtput, "-p", "-t", "x", str(merged), "/reserved-memory/splash_region", "reg", "0x0", "0xfc400000", "0x0", "0x2b00000"],
             check=True,
         )
         shutil.copy2(merged, out_dtb)
