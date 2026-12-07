@@ -944,7 +944,7 @@ jobs:
             rm -rf /tmp/houji-wifi-pin
             python3 "$DEVICE_DIR/scripts/make-houji-wifi-runtime-pack.py" "$DEVICE_DIR/.cache/firmware/wifi" /tmp/houji-wifi-pin
             python3 - <<'PY'
-          import hashlib, re
+          import hashlib, os, re
           from pathlib import Path
           pack = Path("/tmp/houji-wifi-pin/houji-wcn7850.gwfw").read_bytes()
           sha = hashlib.sha256(pack).hexdigest()
@@ -954,6 +954,7 @@ jobs:
           m_len = re.search(r"^(#define GW_FIRMWARE_PACK_BYTES .*)$", pin_h, re.M)
           assert m_arr and m_len
           for rel in (
+              os.environ["DEVICE_DIR"] + "/patches/xnu/houji-wifi-native.patch",
               "patches/xnu/houji-wifi-native.patch",
               "out/houji/tree/patches/xnu/houji-wifi-native.patch",
               "patches/xnu/zz-houji-wifi-native.patch",
