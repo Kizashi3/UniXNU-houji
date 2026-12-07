@@ -1,0 +1,55 @@
+diff --git a/bsd/netinet/tcp_log.c b/bsd/netinet/tcp_log.c
+index d319dda..b5bcaaa 100644
+--- a/bsd/netinet/tcp_log.c
++++ b/bsd/netinet/tcp_log.c
+@@ -47,14 +47,10 @@
+ SYSCTL_NODE(_net_inet_tcp, OID_AUTO, log, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+     "TCP logs");
+ 
+-#if (DEVELOPMENT || DEBUG)
+-#define TCP_LOG_ENABLE_DEFAULT \
+-    (TLEF_CONNECTION | TLEF_DST_LOCAL | TLEF_DST_GW | \
+-    TLEF_DROP_NECP | TLEF_DROP_PCB | TLEF_DROP_PKT | \
+-    TLEF_SYN_RXMT)
+-#else /* (DEVELOPMENT || DEBUG) */
++/* Houji: keep TCP connection summary logging off by default to avoid
++ * synchronous kernel-log storms during iOS Wi-Fi bursts. Still runtime
++ * togglable via sysctl net.inet.tcp.log.enable. */
+ #define TCP_LOG_ENABLE_DEFAULT 0
+-#endif /* (DEVELOPMENT || DEBUG) */
+ 
+ uint32_t tcp_log_enable_flags = TCP_LOG_ENABLE_DEFAULT;
+ SYSCTL_UINT(_net_inet_tcp_log, OID_AUTO, enable,
+diff --git a/bsd/netinet/udp_log.c b/bsd/netinet/udp_log.c
+index 8479ccc..56d815f 100644
+--- a/bsd/netinet/udp_log.c
++++ b/bsd/netinet/udp_log.c
+@@ -45,12 +45,10 @@
+ SYSCTL_NODE(_net_inet_udp, OID_AUTO, log, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+     "UDP");
+ 
+-#if (DEVELOPMENT || DEBUG)
+-#define UDP_LOG_ENABLE_DEFAULT \
+-    (ULEF_CONNECTION | ULEF_DST_LOCAL | ULEF_DST_GW)
+-#else /* (DEVELOPMENT || DEBUG) */
++/* Houji: keep UDP connection summary logging off by default to avoid
++ * synchronous kernel-log storms during iOS Wi-Fi bursts. Still runtime
++ * togglable via sysctl net.inet.udp.log.enable. */
+ #define UDP_LOG_ENABLE_DEFAULT 0
+-#endif /* (DEVELOPMENT || DEBUG) */
+ 
+ uint32_t udp_log_enable_flags = UDP_LOG_ENABLE_DEFAULT;
+ SYSCTL_UINT(_net_inet_udp_log, OID_AUTO, enable,
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+index f09b8ef..1a11f16 100644
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -7240,7 +7240,7 @@ extern char *proc_name_address(void *p);
+ 	        has_checked_delegation_entitlement = TRUE; \
+ 	} \
+ 	if (!has_delegation_entitlement) { \
+-	        NECPLOG(LOG_ERR, "%s(%d) does not hold the necessary entitlement to delegate network traffic for other processes by %s", \
++	        NECPLOG(LOG_DEBUG, "%s(%d) does not hold the necessary entitlement to delegate network traffic for other processes by %s", \
+ 	                                          proc_name_address(_p), proc_pid(_p), _d); \
+ 	        break; \
+ 	}

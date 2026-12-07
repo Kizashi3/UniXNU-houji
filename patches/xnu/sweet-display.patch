@@ -161,7 +161,7 @@ new file mode 100644
 index 0000000..ec139c2
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2415 @@
+@@ -0,0 +1,2422 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -2539,7 +2539,14 @@ index 0000000..ec139c2
 +	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
 +		bzero(args->structureOutput, args->structureOutputSize);
 +	}
-+	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
++	static int houji_fb_sel_dbg = -1;
++	if (houji_fb_sel_dbg < 0) {
++		int on = 0;
++		PE_parse_boot_argn("houji_fb_sel_debug", &on, sizeof(on));
++		houji_fb_sel_dbg = on ? 1 : 0;
++	}
++	if ((selector < 64 && !(sweet_fb_logged & (1ULL << selector))) ||
++	    (selector >= 64 && (ret != kIOReturnSuccess || houji_fb_sel_dbg))) {
 +		if (selector < 64) {
 +			sweet_fb_logged |= 1ULL << selector;
 +		}

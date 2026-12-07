@@ -1,23 +1,30 @@
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index ad633d5..94c695e 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -69,6 +69,8 @@
- #include <IOKit/assert.h>
- 
+@@ -71,6 +71,9 @@ extern "C" {
  #include "IOServicePrivate.h"
  #include "IOKitKernelInternal.h"
  
++#include <pexpert/pexpert.h>
 +extern "C" int proc_getpid(struct proc *);
 +
  #define SCALAR64(x) ((io_user_scalar_t)((unsigned int)x))
-@@ -1618,7 +1620,16 @@
- IOUserClient::initWithTask(task_t owningTask,
+ #define SCALAR32(x) ((uint32_t )x)
+ #define ARG32(x)    ((void *)(uintptr_t)SCALAR32(x))
+@@ -1619,6 +1622,21 @@ IOUserClient::initWithTask(task_t owningTask,
      void * securityID,
      UInt32 type )
  {
 +	{
++		static int houji_uc_dbg = -1;
++		if (houji_uc_dbg < 0) {
++			int on = 0;
++			PE_parse_boot_argn("houji_uc_debug", &on, sizeof(on));
++			houji_uc_dbg = on ? 1 : 0;
++		}
 +		static unsigned houji_uc_count;
-+		if (houji_uc_count < 240) {
++		if (houji_uc_dbg && houji_uc_count < 240) {
 +			houji_uc_count++;
 +			printf("HOUJI-UC: pid %d client %s type %u\n",
 +			    proc_getpid(current_proc()),

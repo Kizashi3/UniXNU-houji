@@ -183,7 +183,11 @@ bool hwInit()
 	gpuWrite(A740_CP_APERTURE_CNTL_HOST, 0);
 	gpuWrite(A740_UCHE_MODE_CNTL, 3u << 21);
 	gpuWrite(A740_RBBM_NC_MODE_CNTL, 1);
-	gpuWrite(A740_RBBM_INT_0_MASK, 0x33d283c2);   // A7XX_INT_MASK; polled, not attached
+	// A7XX_INT_MASK; polled, not attached. When IFPC is wanted, mask completion IRQs
+	// (CP_CACHE_FLUSH_TS bit 20 | CP_RB_DONE_TS bit 17) so latched fence completions
+	// do not pin the RBBM interrupt line high and block GMU IFPC power-collapse.
+	const uint32_t intMask = gpuIfpcWanted() ? (0x33d283c2u & ~((1u << 20) | (1u << 17))) : 0x33d283c2u;
+	gpuWrite(A740_RBBM_INT_0_MASK, intMask);
 	wr64(A740_CP_SQE_INSTR_BASE, gBuffers[0].iova);
 	say("hw init: cgc %s (%u polls) clock-cntl %08x eco %08x status %08x", cgc ? "txdone" : "TIMEOUT", polls,
 	    gpuRead(A740_RBBM_CLOCK_CNTL), gpuRead(A740_RB_CMP_DBG_ECO_CNTL), gpuRead(A740_RBBM_STATUS));
@@ -570,12 +574,16 @@ commandStart(bool zap)
 		}
 	}
 	if (gpuIfpcWanted()) {
-		uint32_t ifpcWords[2] = {}, ifpcFence = 0, ifpcSeen = 0;
-		if (AdrenoPM4Type7(0x65, 1, &ifpcWords[0]) == AdrenoPM4Success) {
-			ifpcWords[1] = 0x100u;   // CP_SET_MARKER: IFPC enable (Linux a6xx_gpu.c)
-			if (!gRing.submit(ifpcWords, 2, &ifpcFence)) {
+		uint32_t ifpcWords[4] = {}, ifpcFence = 0, ifpcSeen = 0;
+		if (AdrenoPM4Type7(0x17, 1, &ifpcWords[0]) == AdrenoPM4Success &&
+		    AdrenoPM4Type7(0x65, 1, &ifpcWords[2]) == AdrenoPM4Success) {
+			ifpcWords[1] = 3u;       // CP_THREAD_CONTROL: CP_SET_THREAD_BOTH
+			ifpcWords[3] = 0x100u;   // CP_SET_MARKER: IFPC enable (Linux a6xx_gpu.c)
+			if (!gRing.submit(ifpcWords, 4, &ifpcFence)) {
 				const uint32_t w = gRing.wait(ifpcFence, &clock, 200000, &ifpcSeen);
-				say("ifpc marker: %s fence %u seen %u", w ? "timeout" : "enabled", ifpcFence, ifpcSeen);
+				gpuWrite(A740_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+				say("ifpc marker: %s fence %u seen %u int %x", w ? "timeout" : "enabled", ifpcFence, ifpcSeen,
+				    gpuRead(A740_RBBM_INT_0_STATUS));
 			}
 		}
 	}

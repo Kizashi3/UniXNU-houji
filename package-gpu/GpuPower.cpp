@@ -678,17 +678,24 @@ bool gpuArmIfpc()
 	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, 1u << 31);   // clear boot OOB GPU_SET
 	gColdDevice.io.barrier(gColdDevice.io.cookie);
 	IOLockUnlock(gHfiLock);
-	IODelay(500);   // > 300 us IFPC hysteresis (0x1680 ticks @ 19.2 MHz)
-	uint32_t gxSt = 0, pwrSt = 0, ts1 = 0, ts2 = 0;
+	IODelay(1000);   // > 3x the 300 us IFPC hysteresis (0x1680 ticks @ 19.2 MHz)
+	uint32_t gxSt = 0, pwrSt = 0, ictrl = 0, ihyst = 0, keep = 0, cxb = 0, fctl = 0, rint = 0;
+	uint32_t ts1 = 0, ts2 = 0;
 	(void)gmuReadCore(0x50d0u, &gxSt);
 	(void)gmuReadCore(0x50ecu, &pwrSt);
+	(void)gmuReadCore(0x50c0u, &ictrl);
+	(void)gmuReadCore(0x50c1u, &ihyst);
+	(void)gmuReadCore(0x50c3u, &keep);
+	(void)gmuReadCore(0x930cu, &cxb);
+	(void)gmuReadCore(0x9310u, &fctl);
+	(void)gmuReadCore(0x9315u, &rint);
 	const int rc1 = gpuRead32(nullptr, 0x0980u, &ts1);
 	IODelay(50);
 	const int rc2 = gpuRead32(nullptr, 0x0980u, &ts2);
-	line("IFPC: armed (hyst=0x1680 rptr=%x shadow=%x gx=%x pwr=%x ts=%x->%x rc=%d/%d)",
-	    hwRptr, shRptr, gxSt, pwrSt, ts1, ts2, rc1, rc2);
-	IOLog("HOUJI GPU IFPC: armed (hyst=0x1680 rptr=%x shadow=%x gx=%x pwr=%x ts=%x->%x rc=%d/%d)\n",
-	    hwRptr, shRptr, gxSt, pwrSt, ts1, ts2, rc1, rc2);
+	line("IFPC: armed (rptr=%x/%x gx=%x pwr=%x ic=%x ih=%x kp=%x cb=%x fc=%x ri=%x ts=%x->%x rc=%d/%d)",
+	    hwRptr, shRptr, gxSt, pwrSt, ictrl, ihyst, keep, cxb, fctl, rint, ts1, ts2, rc1, rc2);
+	IOLog("HOUJI GPU IFPC: armed (rptr=%x/%x gx=%x pwr=%x ic=%x ih=%x kp=%x cb=%x fc=%x ri=%x ts=%x->%x rc=%d/%d)\n",
+	    hwRptr, shRptr, gxSt, pwrSt, ictrl, ihyst, keep, cxb, fctl, rint, ts1, ts2, rc1, rc2);
 	return true;
 }
 int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError)

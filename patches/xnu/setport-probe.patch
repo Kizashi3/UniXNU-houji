@@ -1,8 +1,28 @@
 diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
-index d31a590..e2b0af6 100644
+index d31a590..075063d 100644
 --- a/osfmk/kern/ipc_tt.c
 +++ b/osfmk/kern/ipc_tt.c
-@@ -2169,6 +2170,8 @@ task_set_special_port(
+@@ -2154,6 +2154,19 @@ task_set_special_port_from_user(
+ }
+ 
+ /* Kernel call only. MIG uses task_set_special_port_from_user() */
++static inline boolean_t
++houji_setport_debug_on(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++		int on = 0;
++		PE_parse_boot_argn("houji_setport_debug", &on, sizeof(on));
++		cached = on ? 1 : 0;
++	}
++	return cached != 0;
++}
++
+ kern_return_t
+ task_set_special_port(
+ 	task_t          task,
+@@ -2169,6 +2182,8 @@ task_set_special_port(
  	}
  
  	if (IP_VALID(port) && port->ip_immovable_send) {
@@ -11,20 +31,20 @@ index d31a590..e2b0af6 100644
  		return KERN_INVALID_RIGHT;
  	}
  
-@@ -2190,7 +2193,11 @@ task_set_special_port(
+@@ -2190,7 +2205,11 @@ task_set_special_port(
  		break;
  	}
  
 -	return task_set_special_port_internal(task, which, port);
 +	kern_return_t kr = task_set_special_port_internal(task, which, port);
-+	if (which == TASK_BOOTSTRAP_PORT) {
++	if (which == TASK_BOOTSTRAP_PORT && (kr != KERN_SUCCESS || houji_setport_debug_on())) {
 +		printf("HOUJI-SETPORT: which=%d port=%p kr=%d\n", which, port, kr);
 +	}
 +	return kr;
  }
  
  /*
-@@ -2307,6 +2314,83 @@ out:
+@@ -2307,6 +2326,85 @@ out:
   *		KERN_INVALID_ARGUMENT	Too many port rights supplied.
   */
  
@@ -65,7 +85,9 @@ index d31a590..e2b0af6 100644
 +	}
 +	itk_unlock(task);
 +
-+	printf("HOUJI-SETPORT: legacy register count=%u ok\n", init_port_setCnt);
++	if (houji_setport_debug_on()) {
++		printf("HOUJI-SETPORT: legacy register count=%u ok\n", init_port_setCnt);
++	}
 +
 +	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
 +		ipc_port_release_send(ports[i]);
@@ -108,12 +130,14 @@ index d31a590..e2b0af6 100644
  kern_return_t
  _kernelrpc_mach_ports_register3(
  	task_t                  task,
-@@ -2318,18 +2402,23 @@ _kernelrpc_mach_ports_register3(
+@@ -2318,18 +2416,25 @@ _kernelrpc_mach_ports_register3(
  		port1, port2, port3,
  	};
  
-+	printf("HOUJI-SETPORT: register entry task=%p ports=%p/%p/%p\n",
-+	    task, port1, port2, port3);
++	if (houji_setport_debug_on()) {
++		printf("HOUJI-SETPORT: register entry task=%p ports=%p/%p/%p\n",
++		    task, port1, port2, port3);
++	}
  	if (task == TASK_NULL) {
  		return KERN_INVALID_ARGUMENT;
  	}
@@ -132,11 +156,13 @@ index d31a590..e2b0af6 100644
  		itk_unlock(task);
  		return KERN_INVALID_ARGUMENT;
  	}
-@@ -2349,6 +2438,8 @@ _kernelrpc_mach_ports_register3(
+@@ -2349,6 +2454,10 @@ _kernelrpc_mach_ports_register3(
  
  	itk_unlock(task);
  
-+	printf("HOUJI-SETPORT: register ports %p/%p/%p ok\n", ports[0], ports[1], ports[2]);
++	if (houji_setport_debug_on()) {
++		printf("HOUJI-SETPORT: register ports %p/%p/%p ok\n", ports[0], ports[1], ports[2]);
++	}
 +
  	for (int i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
  		ipc_port_release_send(ports[i]);

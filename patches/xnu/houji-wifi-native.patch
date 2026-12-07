@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1216 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1015,8 +1015,16 @@ index 0000000..aa7b16b
 +    r->scan_pace_ms=60000u;
 +    (void)PE_parse_boot_argn("houji-wifi-scan-ms",&r->scan_pace_ms,sizeof(r->scan_pace_ms));
 +    if(r->scan_pace_ms>300000u)r->scan_pace_ms=300000u;
-+    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; ps=%u scan-pace=%ums\n",
-+        r->ps_boot_enabled,r->scan_pace_ms);
++    unsigned ps_inact=25u;
++    (void)PE_parse_boot_argn("houji-wifi-ps-inact",&ps_inact,sizeof(ps_inact));
++    if(ps_inact<10u)ps_inact=10u;
++    if(ps_inact>500u)ps_inact=500u;
++    unsigned max_pwr=18u;
++    (void)PE_parse_boot_argn("houji-wifi-max-pwr",&max_pwr,sizeof(max_pwr));
++    if(max_pwr>30u)max_pwr=30u;
++    IOLockLock(r->lock);r->station.ps_inact_ms=ps_inact;r->station.max_tx_power=max_pwr;IOLockUnlock(r->lock);
++    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; ps=%u inact=%ums max-pwr=%udBm scan-pace=%ums\n",
++        r->ps_boot_enabled,ps_inact,max_pwr,r->scan_pace_ms);
 +    unsigned idle_ticks=0,last_rx=0,last_tx=0;
 +    while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +        r->error_domain="TRANSPORT";r->operation="transport-poll";
@@ -1031,10 +1039,10 @@ index 0000000..aa7b16b
 +        IOLockUnlock(r->lock);
 +        gn_deliver(r);
 +        if(busy)idle_ticks=0;
-+        else if(idle_ticks<120)idle_ticks++;
++        else if(idle_ticks<40)idle_ticks++;
 +        unsigned sleep_ms=5;
-+        if(idle_ticks>=120)sleep_ms=(r->station.phase==GWT_IDLE)?150u:(houji_panel_is_blank()?100u:60u);
-+        else if(idle_ticks>=40)sleep_ms=(r->station.phase==GWT_IDLE)?100u:25u;
++        if(idle_ticks>=40)sleep_ms=(r->station.phase==GWT_IDLE)?150u:(houji_panel_is_blank()?120u:80u);
++        else if(idle_ticks>=8)sleep_ms=(r->station.phase==GWT_IDLE)?100u:25u;
 +        IOSleep(sleep_ms);
 +    }
 +    if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
@@ -7076,7 +7084,7 @@ index 0000000..656290c
 +        if(r->ps_boot_enabled && !r->station.ps_enabled && !r->wmi.scanning && !r->scan_pending &&
 +           !r->join_pending && !r->disconnect_pending && now>=r->auth_since_ms && (now-r->auth_since_ms)>=2000ULL) {
 +            if(!gwt_set_powersave(&r->station,1))
-+                IOLog("HOUJI WIFI: STA powersave=1 (inact=100ms)\n");
++                IOLog("HOUJI WIFI: STA powersave=1 (inact=%ums)\n",r->station.ps_inact_ms?r->station.ps_inact_ms:25u);
 +        }
 +    } else {
 +        r->auth_since_ms=0;
@@ -7268,7 +7276,7 @@ new file mode 100644
 index 0000000..868a451
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_station.h
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,546 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 station control: Linux v6.12 ath12k wmi.h/wmi.c/mac.c/hw.c.
 + * Legacy 20 MHz, open authentication, PSK or SAE with CCMP-128. The kernel
@@ -7342,7 +7350,7 @@ index 0000000..868a451
 +    unsigned stop_stage,stop_confirm,delete_confirm,reason,seq,authorized,installed;
 +    unsigned tx_pending,tx_failed,mgmt_retries,key_pending,key_confirm,key_index,key_pairwise;
 +    unsigned active_policy; /* ACTIVE WMI policy submitted, not a firmware readback. */
-+    unsigned ps_enabled;
++    unsigned ps_enabled,ps_inact_ms,max_tx_power;
 +    uint32_t cookie,tx_cookie;uint64_t deadline,tx_deadline,mgmt_retry_at,key_deadline,key_rsc;
 +    uint8_t rates[16],rate_count,key_hash[32],installed_hash[5][32];
 +};
@@ -7395,7 +7403,7 @@ index 0000000..868a451
 +    if(!s || !s->wmi || !s->io || !s->wmi->vdev || !s->wmi->fw_ready || s->wmi->error)return GWT_UNAVAILABLE;
 +    if(enable) {
 +        uint8_t pp[20];gwt_command(pp,sizeof(pp),0x9002,109);
-+        gwq_w32(pp+12,3u);gwq_w32(pp+16,100u); /* WMI_STA_PS_PARAM_INACTIVITY_TIME = 100 ms */
++        gwq_w32(pp+12,3u);gwq_w32(pp+16,s->ps_inact_ms?s->ps_inact_ms:25u); /* WMI_STA_PS_PARAM_INACTIVITY_TIME */
 +        if(gwt_send(s,pp,sizeof(pp)))return GWT_TRANSPORT;
 +    }
 +    uint8_t p[16];gwt_command(p,sizeof(p),0x9001,108);
@@ -7428,8 +7436,11 @@ index 0000000..868a451
 +    c=p+120;gww_tlv(c,80,24);gwq_w32(c+4,s->request.bss.frequency);
 +    unsigned cinfo=(s->request.bss.frequency<3000?1u:0u)|(gwreg_channel_dfs(&s->wmi->regulatory,s->request.bss.frequency)?(1u<<10):0u);
 +    gwq_w32(c+8,s->request.bss.frequency);gwq_w32(c+16,cinfo);
-+    gwq_w32(c+20,(s->channel.max_power<<8)|(s->channel.max_reg_power<<16));
-+    gwq_w32(c+24,s->channel.max_antenna_gain|(s->channel.max_power<<8));gww_tlv(p+148,18,0);
++    unsigned tx_pwr=s->channel.max_power,reg_pwr=s->channel.max_reg_power;
++    if(s->max_tx_power && tx_pwr>s->max_tx_power)tx_pwr=s->max_tx_power;
++    if(s->max_tx_power && reg_pwr>s->max_tx_power)reg_pwr=s->max_tx_power;
++    gwq_w32(c+20,(tx_pwr<<8)|(reg_pwr<<16));
++    gwq_w32(c+24,s->channel.max_antenna_gain|(tx_pwr<<8));gww_tlv(p+148,18,0);
 +    s->start_sent=1;return gwt_send(s,p,sizeof(p));
 +}
 +static inline int gwt_up(struct gwt_state *s) {
@@ -7660,7 +7671,8 @@ index 0000000..868a451
 +    if(s->ops.ready(s->ops.context,request->security!=GWT_OPEN) || s->ops.channel(s->ops.context,request->bss.frequency,&channel) ||
 +       channel.max_power>255 || channel.max_reg_power>255 || channel.max_antenna_gain>255)return GWT_UNAVAILABLE;
 +    struct gww_state *wmi=s->wmi;const struct gww_io *io=s->io;struct gwt_ops ops=s->ops;struct gwt_security_ops security_ops=s->security_ops;uint32_t cookie=s->cookie;
-+    gwt_zero(s,sizeof(*s));s->wmi=wmi;s->io=io;s->ops=ops;s->security_ops=security_ops;s->cookie=cookie;s->request=*request;s->channel=channel;
++    unsigned ps_inact_ms=s->ps_inact_ms,max_tx_power=s->max_tx_power;
++    gwt_zero(s,sizeof(*s));s->wmi=wmi;s->io=io;s->ops=ops;s->security_ops=security_ops;s->cookie=cookie;s->ps_inact_ms=ps_inact_ms;s->max_tx_power=max_tx_power;s->request=*request;s->channel=channel;
 +    gwq_copy(s->rates,rates,count);s->rate_count=count;gwt_phase(s,GWT_PEER_WAIT);
 +    if(request->pmf) {
 +        /* ath12k_mac_start: enable firmware PMF QoS processing on the
@@ -7805,9 +7817,10 @@ index 0000000..868a451
 +    if(!s || !s->wmi)return;
 +    if(s->tx_pending)s->ops.mgmt_done(s->ops.context,s->tx_cookie,GWT_UNAVAILABLE);
 +    struct gww_state *wmi=s->wmi;const struct gww_io *io=s->io;struct gwt_ops ops=s->ops;struct gwt_security_ops security_ops=s->security_ops;uint32_t cookie=s->cookie;
++    unsigned ps_inact_ms=s->ps_inact_ms,max_tx_power=s->max_tx_power;
 +    /* Preserve the cookie generation so a delayed old completion cannot
 +     * release a new management frame after the platform restarts. */
-+    gwt_zero(s,sizeof(*s));s->wmi=wmi;s->io=io;s->ops=ops;s->security_ops=security_ops;s->cookie=cookie;gwt_phase(s,GWT_IDLE);
++    gwt_zero(s,sizeof(*s));s->wmi=wmi;s->io=io;s->ops=ops;s->security_ops=security_ops;s->cookie=cookie;s->ps_inact_ms=ps_inact_ms;s->max_tx_power=max_tx_power;gwt_phase(s,GWT_IDLE);
 +}
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_wmi.h b/iokit/Kernel/arm/houji_wifi_wmi.h
