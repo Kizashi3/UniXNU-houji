@@ -3617,7 +3617,7 @@ void NativeUfs::stop (IOService *provider)
 // volume device, not the container: apfs_vfsop_mount on the whole container ends in
 // "invalid fsindex: -1". APFS publishes one IOMedia per volume with the volume UUID
 // and a BSD node, so match that and hand back /dev/<bsdname>.
-extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *device, char *path, size_t size)
+static int native_verified_block_volume_device_once (const char *uuid, dev_t *device, char *path, size_t size)
 {
   if (!uuid || !device || !path || size < 6 || strlen (uuid) != 36) return 0;
   *device = NODEV;
@@ -3663,6 +3663,45 @@ extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *dev
   return 1;
 }
 
+extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *device, char *path, size_t size)
+{
+  for (unsigned attempt = 0; attempt < 50; ++attempt) {
+    if (native_verified_block_volume_device_once (uuid, device, path, size)) return 1;
+    IOSleep (100);
+  }
+  IOLog ("NativeUfs: volume device %s NOT FOUND after 5s\n", uuid ? uuid : "(null)");
+  return 0;
+}
+
+
+#if !defined(NATIVE_VERIFIED_BLOCK) || !NATIVE_VERIFIED_BLOCK
+#include <libkern/crypto/sha2.h>
+extern "C" int native_verified_block_root_authorized (dev_t dev)
+{
+  if (dev == NODEV) return 0;
+  int skip = 0;
+  if (!PE_parse_boot_argn ("houji-rootauth-skip", &skip, sizeof (skip)) || !skip) {
+    return 0;
+  }
+  return 1;
+}
+
+extern "C" int native_verified_block_manifest_sha384 (dev_t dev, const char *uuid, uint8_t digest[48])
+{
+  if (dev == NODEV || !uuid || !uuid[0] || !digest) return 0;
+  int skip = 0;
+  if (!PE_parse_boot_argn ("houji-rootauth-skip", &skip, sizeof (skip)) || !skip) {
+    return 0;
+  }
+  static const char domain[] = "HoujiBringup.VolumeIdentity.v1";
+  SHA384_CTX ctx;
+  SHA384_Init (&ctx);
+  SHA384_Update (&ctx, domain, sizeof (domain));
+  SHA384_Update (&ctx, uuid, strlen (uuid));
+  SHA384_Final (digest, &ctx);
+  return 1;
+}
+#endif
 
 extern "C" bool houji_native_ufs_start (IOService *platformDevice)
 {

@@ -178,10 +178,10 @@ windows = [
 # Decrypted raw APFS disk images of iPhone15,2 18.6.2 (22G100):
 # OS: 043-18532-102.dmg (8,153,726,976 B, CrystalG22G100.D73OS)
 # SystemOS: 043-18771-102.dmg (4,292,870,144 B, CrystalG22G100.D73SystemCryptex)
-os_volume_uuid = "D1E50C31-CB07-3B49-9872-12749DCF1069"
+os_volume_uuid = "310CE5D1-07CB-493B-9872-12749DCF1069"
 os_image_sha256 = "e448f31027adde57d79ae9a1fc343270fb09e92da354452cf0d3790610e23e4d"
-systemos_volume_uuid = "14F0C4BD-BAF4-714C-A162-A287DA994C2A"
+systemos_volume_uuid = "BDC4F014-F4BA-4C71-A162-A287DA994C2A"
 systemos_image_sha256 = "7f15639366e5e20447952dc1a2bfa5b284c5c1336fe542926914d9b276f1a112"
 
 [payload.adt]
-root_match_volume_uuid = "D1E50C31-CB07-3B49-9872-12749DCF1069"
+root_match_volume_uuid = "310CE5D1-07CB-493B-9872-12749DCF1069"

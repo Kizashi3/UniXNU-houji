@@ -56,7 +56,7 @@ kernel_args = [
 [payload.adt]
 chip_id = "0x8120"
 owned_memory_size = "0x200000000"
-root_match_volume_uuid = "D1E50C31-CB07-3B49-9872-12749DCF1069"
+root_match_volume_uuid = "310CE5D1-07CB-493B-9872-12749DCF1069"
 
 [adt.chosen.u32]
 display-scale = 3
