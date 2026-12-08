@@ -1,0 +1,72 @@
+Houji userspace abort / PAC fail / shared-region slide diagnostics.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 77e126f..45c4e4a 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1964,6 +1964,25 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 		exc |= EXC_PTRAUTH_BIT;
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
++	{
++		static unsigned houji_uabort_count;
++		if (houji_uabort_count < 64) {
++			houji_uabort_count++;
++			extern int proc_selfpid(void);
++			extern void proc_selfname(char *, int);
++			char pname[32] = {0};
++			proc_selfname(pname, sizeof(pname));
++			printf("HOUJI-UABORT: pid=%d (%s) pc=%#llx lr=%#llx sp=%#llx far=%#llx esr=%#llx fcode=%#x ftype=%#x code0=%#llx exc=%#x\n",
++			    proc_selfpid(), pname,
++			    (unsigned long long)get_saved_state_pc(state),
++			    (unsigned long long)get_saved_state_lr(state),
++			    (unsigned long long)get_saved_state_sp(state),
++			    (unsigned long long)fault_addr,
++			    (unsigned long long)esr,
++			    (unsigned)fault_code, (unsigned)fault_type,
++			    (unsigned long long)codes[0], (unsigned)exc);
++		}
++	}
+ 
+ 	if (user_fault_in_self_restrict_mode(thread) &&
+ 	    task_is_jit_exception_fatal(get_threadtask(thread))) {
+@@ -2330,6 +2349,21 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 	codes[1] = instr;
++	{
++		static unsigned houji_pacfail_count;
++		if (houji_pacfail_count < 32) {
++			houji_pacfail_count++;
++			extern int proc_selfpid(void);
++			extern void proc_selfname(char *, int);
++			char pname[32] = {0};
++			proc_selfname(pname, sizeof(pname));
++			printf("HOUJI-PACFAIL: pid=%d (%s) pc=%#llx lr=%#llx instr=%#x esr=%#llx\n",
++			    proc_selfpid(), pname,
++			    (unsigned long long)get_saved_state_pc(state),
++			    (unsigned long long)get_saved_state_lr(state),
++			    (unsigned)instr, (unsigned long long)esr);
++		}
++	}
+ 
+ 	exception_triage(exception, codes, numcodes);
+ 	__builtin_unreachable();
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index fab16bc..c9718a8 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -934,6 +934,13 @@ retry_src_fault:
+ 					if (panic_on_dyld_issue) {
+ 						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
+ 					}
++					{
++						static unsigned houji_srslide_err_log;
++						if (houji_srslide_err_log < 32) {
++							houji_srslide_err_log++;
++							printf("HOUJI-SRSLIDE-ERR: kr=%d off=%#llx start=%#llx\n", kr, (unsigned long long)offset_in_backing_object, (unsigned long long)slide_start_address);
++						}
++					}
+ 					shared_region_pager_slid_error++;
+ 					retval = KERN_MEMORY_ERROR;
+ 				} else {

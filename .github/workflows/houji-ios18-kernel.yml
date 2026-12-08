@@ -35,8 +35,8 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
   DEFCONFIG: ${{ inputs.defconfig || 'houji_ios18_defconfig' }}
-  BUILD_RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release_reference || 'true' }}
-  RUN_PRELINK: ${{ github.event_name == 'workflow_dispatch' && inputs.run_prelink || 'true' }}
+  BUILD_RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release_reference || 'false' }}
+  RUN_PRELINK: ${{ github.event_name == 'workflow_dispatch' && inputs.run_prelink || 'false' }}
   PREFERRED_XCODE: ${{ inputs.xcode || '26.6' }}
 
 defaults:

@@ -80,3 +80,5 @@ houji-con-ring.patch
 houji-msgbuf-16m.patch
 houji-persistent-early-log.patch
 houji-source-storage-hook.patch
+houji-shared-region-slide-clamp.patch
+houji-user-abort-diag.patch
