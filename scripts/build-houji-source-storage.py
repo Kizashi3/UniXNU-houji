@@ -113,8 +113,9 @@ OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
 OSDefineOperatorMethods(IOBlockStorageDevice)
 """))
 
-    ramblock_dir = ROOT / "drivers/RamBlock"
-    keystore_dir = ROOT / "drivers/AppleKeyStoreState"
+    unixnu_root = Path(os.path.realpath(ROOT / "components.toml")).parent if (ROOT / "components.toml").exists() else ROOT
+    ramblock_dir = (ROOT / "drivers/RamBlock") if (ROOT / "drivers/RamBlock/NativeRamBlock.cpp").is_file() else (unixnu_root / "drivers/RamBlock")
+    keystore_dir = (ROOT / "drivers/AppleKeyStoreState") if (ROOT / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp").is_file() else (unixnu_root / "drivers/AppleKeyStoreState")
     for req in (ramblock_dir / "NativeRamBlock.cpp", keystore_dir / "NativeKeyStoreEvents.cpp"):
         if not req.is_file():
             raise SystemExit(f"Missing required UniXNU driver source: {req}")

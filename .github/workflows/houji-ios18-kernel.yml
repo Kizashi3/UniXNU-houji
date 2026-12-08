@@ -7,6 +7,7 @@ on:
     paths-ignore:
       - '.github/workflows/houji-ios18-data-seed.yml'
       - '.github/workflows/houji-ios18-nativemetal.yml'
+      - 'scripts/build-houji-nativemetal.py'
   workflow_dispatch:
     inputs:
       defconfig:
@@ -72,7 +73,7 @@ jobs:
       - name: Initialize required UniXNU submodules
         working-directory: UniXNU
         run: |
-          git submodule update --init --depth 1 drivers/ArmDTPlatform drivers/ArmCpu kits/XnuPrelink drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/Adreno740
+          git submodule update --init --depth 1 drivers/ArmDTPlatform drivers/ArmCpu kits/XnuPrelink drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/Adreno740 kits/AdrenoFirmware kits/AdrenoPM4 kits/ArmSmmu4K
 
       - name: Stage ios-18.6.2-22G100 OS profile and XnuPrelink fixtures
         run: |
