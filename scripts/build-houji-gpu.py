@@ -278,7 +278,8 @@ def firmware_source():
     text = '/* Generated at build time by build-houji-gpu.py from .cache/firmware/gpu. Never commit. */\n#include <stdint.h>\n'
     for symbol, name in images:
         data = (FIRMWARE / name).read_bytes()
-        text += f'__attribute__((aligned(64))) const uint8_t {symbol}[{len(data)}]={{'
+        sec = ', section("__DATA,__const")' if symbol == 'native_adreno_firmware_image' else ''
+        text += f'__attribute__((aligned(64){sec})) const uint8_t {symbol}[{len(data)}]={{'
         text += ','.join(str(b) for b in data) + f'}};\nconst uint64_t {symbol}_size={len(data)};\n'
     (GEN / 'HoujiGpuFirmware.c').write_text(text)
 

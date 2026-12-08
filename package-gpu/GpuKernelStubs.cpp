@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 extern "C" {
-__attribute__((weak)) unsigned int
+unsigned int
 native_pmap_user_mappings(unsigned int, void **, uint64_t *, char *)
 {
 	return 0;
@@ -24,7 +24,7 @@ native_gop_handoff_memory(void)
 	return nullptr;
 }
 
-__attribute__((weak)) int
+int
 boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t)
 {
 	return -1;
@@ -32,7 +32,7 @@ boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t)
 
 volatile uint32_t native_gpu_dcvs[15];
 
-__attribute__((weak)) kern_return_t
+kern_return_t
 iokit_physical_descriptor_close_notify(IOMemoryDescriptor *, void (*)(void *), void *)
 {
 	return kIOReturnUnsupported;
@@ -49,7 +49,7 @@ native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t)
 {
 }
 
-__attribute__((weak)) void
+void
 sheng_sched_note_gpu_client_thread(void)
 {
 }

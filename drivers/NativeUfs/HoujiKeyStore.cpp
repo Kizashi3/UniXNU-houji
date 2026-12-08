@@ -52,6 +52,6 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity)
 }
 
 #include <mach/vm_types.h>
-extern "C" __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) {
+extern "C" bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) {
     return false;
 }
