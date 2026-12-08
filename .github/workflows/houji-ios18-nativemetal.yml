@@ -1,6 +1,12 @@
 name: houji-ios18-nativemetal
 
 on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+    paths:
+      - '.github/workflows/houji-ios18-nativemetal.yml'
+      - 'scripts/build-houji-nativemetal.py'
   workflow_dispatch:
     inputs:
       runner:
