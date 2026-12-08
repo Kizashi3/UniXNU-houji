@@ -1,0 +1,29 @@
+A union directory reports its end only after the directory below it.
+
+getdirentries continues a union-mount directory in the covered directory on the call that returns no entries, but
+getdirentries64 passed the upper directory's end on as GETDIRENTRIES64_EOF and libc's readdir stopped there, so subdirectories
+listed the upper volume only (sheng macOS run33: QuartzCore.framework read as a flat bundle, WindowServer asserted
+metallib_url != nil). getdirentriesattr already clears the end flag the same way. The switch to the lower directory also
+reports its outcome for the first 48 switches (lookup error, failed step and error).
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 6176c7b..a25529b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10684,6 +10684,16 @@ unionread:
+ 			}
+ 		}
+ 	}
++	/*
++	 * A directory of a union mount is continued in the directory below it on
++	 * the call that finds no more entries (above). Clear EOF while entries
++	 * were returned so getdirentries64 / libc readdir does not stop before
++	 * descending into the covered lower directory.
++	 */
++	if (*eofflag && (vp->v_mount->mnt_flag & MNT_UNION) &&
++	    (user_ssize_t)bufsize != uio_resid(auio)) {
++		*eofflag = 0;
++	}
+ #endif /* CONFIG_UNION_MOUNTS */
+ 
+ 	vnode_put(vp);

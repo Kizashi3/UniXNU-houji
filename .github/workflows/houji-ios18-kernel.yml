@@ -1,0 +1,195 @@
+name: houji-ios18-kernel
+
+on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Device defconfig under configs/"
+        type: string
+        default: "houji_ios18_defconfig"
+      build_release_reference:
+        description: "Build 1:1 xnu-11417.140.69 RELEASE LTO reference for XnuPrelink"
+        type: boolean
+        default: true
+      run_prelink:
+        description: "Run XnuPrelink against iPhone15,2 22G100 kernelcache"
+        type: boolean
+        default: true
+      xcode:
+        description: "Preferred Xcode version on macos-26 (auto-falls back if absent)"
+        type: string
+        default: "26.6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-ios18-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEFCONFIG: ${{ inputs.defconfig || 'houji_ios18_defconfig' }}
+  BUILD_RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release_reference || 'true' }}
+  RUN_PRELINK: ${{ github.event_name == 'workflow_dispatch' && inputs.run_prelink || 'true' }}
+  PREFERRED_XCODE: ${{ inputs.xcode || '26.6' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-kernel:
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - name: Check out houji-ios18 device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (pinned) with required submodules
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Initialize required UniXNU submodules
+        working-directory: UniXNU
+        run: |
+          git submodule update --init --depth 1 drivers/ArmDTPlatform drivers/ArmCpu kits/XnuPrelink
+
+      - name: Stage ios-18.6.2-22G100 OS profile and XnuPrelink fixtures
+        run: |
+          rm -rf UniXNU/profiles/os/ios-18.6.2-22G100
+          cp -a device/profiles/os/ios-18.6.2-22G100 UniXNU/profiles/os/ios-18.6.2-22G100
+          shopt -s nullglob
+          for f in device/patches/xnuprelink/fileset-*-symbols.json; do
+            echo "Staging fixture: $f"
+            cp -f "$f" UniXNU/kits/XnuPrelink/fixtures/
+          done
+
+      - name: Select Xcode and install host tools
+        run: |
+          PREFERRED="/Applications/Xcode_${PREFERRED_XCODE}.app/Contents/Developer"
+          if [ -d "$PREFERRED" ]; then
+            DEV_DIR="$PREFERRED"
+          else
+            FOUND=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$FOUND" ]; then
+              DEV_DIR="$FOUND"
+            else
+              DEV_DIR="$(xcode-select -p)"
+            fi
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=$DEV_DIR"
+          ls -d /Applications/Xcode*.app || true
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --find mig
+          clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Configure and fetch Apple OSS sources
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu defconfig -D ../device "$DEFCONFIG"
+          ./unixnu fetch -D ../device xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily
+          ./unixnu status -D ../device --json > out/houji/ios-18.6.2-22G100/houji_ios18/status.json
+
+      - name: Build xnu-11417.140.69 arm64e kernel and archives
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build kernel -D ../device --skip-prelink
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu import devicetree
+          ctx = Context(parser().parse_args(['status', '-D', '../device']))
+          dtb = devicetree.compile_hardware(ctx)
+          adt = devicetree.generate(dtb, ctx.board, trust=True, root_policies=True)
+          (ctx.work / 'device-tree/houji-ios18.adt').write_bytes(adt)
+          print(f'Generated DTB ({dtb.stat().st_size} B) and ADT ({len(adt)} B)')
+          PY
+
+      - name: Build xnu-11417.140.69 RELEASE LTO reference for XnuPrelink
+        if: ${{ env.BUILD_RELEASE_REF == 'true' }}
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_IOS_VERSION: "18.6"
+          UNIXNU_XNU_DARWIN: "24.6.0"
+          UNIXNU_XNU_VERSION: "11417.140.69"
+          UNIXNU_XNU_ARCH: "arm64e"
+          UNIXNU_XNU_TARGET: "ios"
+        run: |
+          python3 scripts/build-fileset-release-reference.py --tree . --lto
+
+      - name: Prelink against iPhone15,2 22G100 kernelcache
+        if: ${{ env.RUN_PRELINK == 'true' }}
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build prelink -D ../device
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          rec = Path('out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.json')
+          if rec.is_file():
+              d = json.loads(rec.read_text())
+              missing = d.get('missing', {})
+              stubbed = d.get('stubbed', {})
+              print('=== XnuPrelink Summary ===')
+              print('candidate_sha256:', d.get('candidate_sha256'))
+              print('missing owners:', len(missing), 'total targets:', sum(len(v) for v in missing.values()))
+              print('stubbed owners:', len(stubbed), 'total targets:', sum(len(v) for v in stubbed.values()))
+          PY
+
+      - name: Upload ephemeral CI kernel artifacts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-ios18-kernel-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.macho
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.failed.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/kernel/kernel.map.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/hardware.dtb
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/houji-ios18.adt
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/status.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/logs/**
+            UniXNU/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+            UniXNU/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
+            UniXNU/build/xnu/fileset-reference/*.log
+            UniXNU/build/xnu/fileset-reference/*.json

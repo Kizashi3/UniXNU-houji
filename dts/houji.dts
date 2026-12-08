@@ -1,0 +1,12 @@
+/dts-v1/;
+/include/ "sm8650.dtsi"
+
+/ {
+    model = "Xiaomi 14 (houji)";
+    compatible = "xiaomi,houji", "qcom,sm8650", "qcom,pineapple";
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x2 0x0>;
+    };
+};

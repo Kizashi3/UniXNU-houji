@@ -1,0 +1,69 @@
+schema_version = 2
+
+[board]
+name = "houji"
+soc = "SM8650"
+soc_source = "sm8650"
+os_profile = "ios-18.6.2-22G100"
+description = "Xiaomi 14 (houji, SM8650) — iOS 18.6.2 (22G100, D73AP Dynamic Island, arm64e)"
+kit = "houji"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+
+[kernel]
+defconfig = "houji_ios18_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+patch_series = ["device:patches/xnu-11417/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+]
+
+[device_tree]
+source = "device:dts/houji.dts"
+include_dirs = ["soc:dts"]
+
+[payload]
+volume = "HOUJIXNU"
+size_mib = 176
+loader = "firmware"
+title = "Xiaomi 14 iOS 18.6.2 (22G100 arm64e)"
+dram_size = "0x200000000"
+timeout = 5
+panic_screen = true
+kernel_args = [
+  "-v",
+  "debug=0x14e",
+  "cpus=8",
+  "smp=1",
+  "smp-gic=1",
+  "armcpu-self-ipi=1",
+  "wdt=-1",
+  "amfi_get_out_of_my_way=1",
+  "cs_integrity_skip=1",
+  "cs_blob_lax=1",
+  "serial=3",
+]
+
+[payload.adt]
+chip_id = "0x8120"
+owned_memory_size = "0x200000000"
+root_match_volume_uuid = "D1E50C31-CB07-3B49-9872-12749DCF1069"
+
+[adt.chosen.u32]
+display-scale = 3
+embedded-panic-log-size = 0x400000
+
+[adt.chosen.bytes]
+# 168-byte HWF1 placeholder filled at UEFI boot by DarwinBoot HoujiWifiBindAdt()
+houji-wifi-pcie = "485746310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ios-18.6.2-22G100" = "houji_ios18_defconfig"

@@ -1,0 +1,95 @@
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <19200000>;
+
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x000>;
+            unixnu,cluster-type = "E";
+        };
+        cpu@100 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x100>;
+            unixnu,cluster-type = "E";
+        };
+        cpu@200 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x200>;
+            unixnu,cluster-type = "P";
+        };
+        cpu@300 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x300>;
+            unixnu,cluster-type = "P";
+        };
+        cpu@400 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x400>;
+            unixnu,cluster-type = "P";
+        };
+        cpu@500 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x500>;
+            unixnu,cluster-type = "P";
+        };
+        cpu@600 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x600>;
+            unixnu,cluster-type = "P";
+        };
+        cpu@700 {
+            device_type = "cpu";
+            compatible = "qcom,kryo";
+            reg = <0x700>;
+            unixnu,cluster-type = "P";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0", "arm,psci-0.2";
+        method = "smc";
+    };
+
+    soc@0 {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        intc: interrupt-controller@17100000 {
+            unixnu,adt-name = "intc";
+            compatible = "arm,gic-v3";
+            device_type = "interrupt-controller";
+            interrupt-controller;
+            #interrupt-cells = <3>;
+            phandle = <1>;
+            reg = <0x0 0x17100000 0x0 0x10000>,
+                  <0x0 0x17180000 0x0 0x200000>;
+            redistributor-stride = <0x0 0x40000>;
+        };
+
+        timer@17420000 {
+            unixnu,adt-name = "timer";
+            compatible = "arm,armv8-timer";
+            device_type = "timer";
+            reg = <0x0 0x17420000 0x0 0x1000>;
+            interrupt-parent = <&intc>;
+            interrupts = <1 13 0x4>,
+                         <1 14 0x4>,
+                         <1 11 0x4>,
+                         <1 10 0x4>;
+        };
+    };
+};

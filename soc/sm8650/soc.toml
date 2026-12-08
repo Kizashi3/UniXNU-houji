@@ -1,0 +1,6 @@
+[soc]
+name = "sm8650"
+description = "Qualcomm Snapdragon 8 Gen 3 (SM8650 / Pineapple)"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
