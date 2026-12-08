@@ -99,3 +99,23 @@ index 1111111..2222222 100644
  
  #if CONFIG_CSR
  #include <sys/csr.h>
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4282,6 +4282,7 @@ dtrace_get_thread_inprobe(thread_t thread)
+ 	}
+ }
+ 
++#endif /* CONFIG_DTRACE */
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+ {
+@@ -4291,6 +4292,7 @@ thread_get_kernel_stack(thread_t thread)
+ 		return 0;
+ 	}
+ }
++#if CONFIG_DTRACE
+ 
+ #if KASAN
+ struct kasan_thread_data *
