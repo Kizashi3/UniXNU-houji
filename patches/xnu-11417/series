@@ -82,3 +82,4 @@ houji-persistent-early-log.patch
 houji-source-storage-hook.patch
 houji-shared-region-slide-clamp.patch
 houji-user-abort-diag.patch
+houji-39bit-va-t0sz25.patch

@@ -1,0 +1,21 @@
+Use full 39-bit VA (T0SZ=T1SZ=25) on arm64e BCM2837 so PAC occupies [54:39] matching iPhone15,2.
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 5a5574e..dfed444 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -16,7 +16,14 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++/*
++ * Keep full 4 KiB L1 root table (512 entries, 39-bit VA, T0SZ=T1SZ=25) on arm64e
++ * so hardware PAC bits start at bit 39 ([54:39]) — matching Apple iPhone15,2 (T8120)
++ * 1:1 and preventing bit 38 (0x4000000000) PAC leaks under 39-bit userspace masks.
++ */
++#if !defined(__arm64e__)
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++#endif
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
