@@ -62,7 +62,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/ipsw.tgz" -C "$RUNNER_TEMP/bin"
           chmod +x "$RUNNER_TEMP/bin/ipsw"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/bin/ipsw" --version
+          "$RUNNER_TEMP/bin/ipsw" version
 
       - name: Extract and decrypt iOS 18.6.2 (22G100) OS DMG and build packed Data seed
         run: |

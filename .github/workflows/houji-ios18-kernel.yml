@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - ios18-arm64e-bringup
+    paths-ignore:
+      - '.github/workflows/houji-ios18-data-seed.yml'
+      - '.github/workflows/houji-ios18-nativemetal.yml'
   workflow_dispatch:
     inputs:
       defconfig:
