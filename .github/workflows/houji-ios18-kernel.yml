@@ -76,6 +76,10 @@ jobs:
             echo "Staging fixture: $f"
             cp -f "$f" UniXNU/kits/XnuPrelink/fixtures/
           done
+          for p in device/patches/xnuprelink/*.patch; do
+            echo "Applying XnuPrelink patch: $p"
+            git -C UniXNU/kits/XnuPrelink apply "$GITHUB_WORKSPACE/$p"
+          done
 
       - name: Select Xcode and install host tools
         run: |
@@ -149,6 +153,7 @@ jobs:
           UNIXNU_XNU_VERSION: "11417.140.69"
           UNIXNU_XNU_ARCH: "arm64e"
           UNIXNU_XNU_TARGET: "ios"
+          XNU_KERNEL_CHAINED_FIXUPS: "1"
         run: |
           python3 scripts/build-fileset-release-reference.py --tree out/houji/ios-18.6.2-22G100/houji_ios18/tree --lto
 
@@ -191,5 +196,5 @@ jobs:
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/logs/**
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
-            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/*.log
-            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/*.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/**/*.log
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/**/*.json

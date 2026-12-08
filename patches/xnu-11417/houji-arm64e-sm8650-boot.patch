@@ -1,7 +1,8 @@
-SM8650 (houji) arm64e early boot safety:
+SM8650 (houji) arm64e early boot safety & 22G100 fileset layout fit:
 - Expand 4 KiB BOOTSTRAP_TABLE_SIZE from 16 to 22 pages for 8 GiB DRAM window.
 - Include <arm/caches_internal.h> and flush cpu_ttep to PoC in arm_vm_init for secondary cores started with MMU off.
 - Define arm64_platform_sleep_hook (NULL) so ArmCpu's weak_import links cleanly on arm64e.
+- Place DEVELOPMENT __assert descriptors in __DATA,__assert (230 KiB headroom) so __DATA_CONST + __LASTDATA_CONST fits cleanly in 22G100's 0xff090 front slot before the first retained kext.
 
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 index 425791b..e831c66 100644
@@ -45,3 +46,16 @@ index 52feebb..8b7f221 100644
  	bzero(cpu_tte, ARM_PGBYTES);
  	avail_end = gPhysBase + mem_size;
  	assert(!(avail_end & PAGE_MASK));
+diff --git a/osfmk/kern/assert.h b/osfmk/kern/assert.h
+index fcbeeb9..b988946 100644
+--- a/osfmk/kern/assert.h
++++ b/osfmk/kern/assert.h
+@@ -132,7 +132,7 @@ STATIC_IF_KEY_DECLARE_TRUE(mach_assert);
+ #endif /* !MACH_ASSERT && !APPLE_KEXT_ASSERTIONS */
+ 
+ #define MACH_ASSERT_TRAP_CODE       0xbffc /*  XNU_HARD_TRAP_ASSERT_FAILURE  */
+-#define MACH_ASSERT_SEGSECT         "__DATA_CONST,__assert"
++#define MACH_ASSERT_SEGSECT         "__DATA,__assert"
+ 
+ /*!
+  * @abstract
