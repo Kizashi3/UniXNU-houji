@@ -155,6 +155,15 @@ jobs:
           UNIXNU_XNU_TARGET: "ios"
           XNU_KERNEL_CHAINED_FIXUPS: "1"
         run: |
+          python3 - <<'PATCHREF'
+          from pathlib import Path
+          f = Path('scripts/build-fileset-release-reference.py')
+          s = f.read_text()
+          o = "    for filename in ('Private.exports', 'Private.arm64.exports'):"
+          n = "    for filename in sorted(p.name for p in (output / 'source/config').glob('*.exports')):"
+          assert o in s, 'expected exports loop not found'
+          f.write_text(s.replace(o, n, 1))
+          PATCHREF
           python3 scripts/build-fileset-release-reference.py --tree out/houji/ios-18.6.2-22G100/houji_ios18/tree --lto
 
       - name: Prelink against iPhone15,2 22G100 kernelcache
