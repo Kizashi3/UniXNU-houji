@@ -297,7 +297,7 @@ def compile_command(record, source, destination, includes, cxx):
         elif not value.startswith('-W'):
             command.append(value)
         index += 1
-    quiet = ['-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare',
+    quiet = ['-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-sign-conversion',
              '-Wno-missing-field-initializers', '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-format',
              '-Wno-deprecated-enum-enum-conversion', '-Wno-unknown-warning-option', '-Wno-unused-but-set-variable',
              '-Wno-implicit-fallthrough', '-Wno-shadow', '-Wno-unused-private-field', '-Wno-vla-cxx-extension', '-Wno-overloaded-virtual']

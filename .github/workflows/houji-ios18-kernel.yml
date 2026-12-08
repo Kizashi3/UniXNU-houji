@@ -141,8 +141,9 @@ jobs:
           ./unixnu fetch -D ../device xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily
           ./unixnu status -D ../device --json > out/houji/ios-18.6.2-22G100/houji_ios18/status.json
 
-      - name: Cache Adreno 750 GPU firmware blobs (209 KB)
-        uses: actions/cache@v4
+      - name: Restore Adreno 750 GPU firmware cache (209 KB)
+        id: gpu-fw-cache
+        uses: actions/cache/restore@v4
         with:
           path: device/.cache/firmware/gpu
           key: houji-gpu-fw-v1-${{ hashFiles('device/scripts/data/houji-adreno-inputs.json') }}
@@ -174,6 +175,13 @@ jobs:
           fi
           ls -lh "$FW_DIR"
           echo "UNIXNU_GPU_FIRMWARE_DIR=$FW_DIR" >> "$GITHUB_ENV"
+
+      - name: Save Adreno 750 GPU firmware cache (209 KB)
+        if: steps.gpu-fw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: device/.cache/firmware/gpu
+          key: houji-gpu-fw-v1-${{ hashFiles('device/scripts/data/houji-adreno-inputs.json') }}
 
       - name: Build xnu-11417.140.69 arm64e kernel and archives
         working-directory: UniXNU

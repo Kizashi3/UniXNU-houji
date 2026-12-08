@@ -140,7 +140,7 @@ def compile_cpp(record, src, dst, extra=(), prepend=()):
     cmd += [
         '-Wall', '-Wextra', '-Werror',
         '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable',
-        '-Wno-sign-compare', '-Wno-missing-field-initializers',
+        '-Wno-sign-compare', '-Wno-sign-conversion', '-Wno-missing-field-initializers',
         '-Wno-c99-designator', '-Wno-reorder-init-list',
         '-Wno-deprecated-enum-enum-conversion', '-Wno-unknown-warning-option',
         '-Wno-overloaded-virtual', '-Wno-implicit-fallthrough',
@@ -233,6 +233,11 @@ public:
  const OriginalLegacySwapRequest *pendingSwapRequest() const {{
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
+ }}
+ static const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) {{
+  const OriginalLegacySwapRequest *next=nullptr;
+  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+{R['next']},sizeof(next));
+  return next;
  }}
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
