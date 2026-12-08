@@ -63,6 +63,41 @@ def pack_bootimg_v0(kernel: bytes, ramdisk: bytes) -> bytes:
     return pad(hdr) + pad(kernel) + pad(ramdisk)
 
 
+def ensure_adt_memory_map_props(adt_bytes: bytes, names: list[str]) -> bytes:
+    if not names:
+        return adt_bytes
+    def parse(buf, pos):
+        np, nc = struct.unpack_from("<II", buf, pos); pos += 8
+        props = []
+        for _ in range(np):
+            nm = buf[pos:pos+32].split(b"\0", 1)[0].decode("ascii")
+            pl = struct.unpack_from("<I", buf, pos+32)[0]
+            val = buf[pos+36:pos+36+pl]
+            props.append([nm, pl, val])
+            pos += 36 + ((pl + 3) & ~3)
+        children = []
+        for _ in range(nc):
+            c, pos = parse(buf, pos)
+            children.append(c)
+        return {"props": props, "children": children}, pos
+    def ser(node):
+        out = bytearray(struct.pack("<II", len(node["props"]), len(node["children"])))
+        for nm, pl, val in node["props"]:
+            out += nm.encode("ascii")[:32].ljust(32, b"\0") + struct.pack("<I", pl) + val + b"\0" * ((-len(val)) & 3)
+        for c in node["children"]:
+            out += ser(c)
+        return bytes(out)
+    root, _ = parse(adt_bytes, 0)
+    chosen = next(c for c in root["children"] if any(k == "name" and v.rstrip(b"\0") == b"chosen" for k, _, v in c["props"]))
+    mmap = next(c for c in chosen["children"] if any(k == "name" and v.rstrip(b"\0") == b"memory-map" for k, _, v in c["props"]))
+    existing = {k for k, _, _ in mmap["props"]}
+    for nm in names:
+        if nm not in existing:
+            mmap["props"].append([nm, 16, bytes(16)])
+            existing.add(nm)
+    return ser(root)
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bootshim", type=Path, required=True)
@@ -91,7 +126,14 @@ def main() -> int:
             subprocess.run(["mmd", "-i", str(fat), d], env=env, check=True)
 
         subprocess.run(["mcopy", "-i", str(fat), str(args.kernel), "::/EFI/UniXNU/Payloads/kernel.macho"], env=env, check=True)
-        subprocess.run(["mcopy", "-i", str(fat), str(args.adt), "::/EFI/UniXNU/Payloads/kernel.macho.adt"], env=env, check=True)
+        extra_mmap = []
+        if args.data_ramdisk:
+            extra_mmap.append("PackedRAMDisk")
+        if args.gpu_addon:
+            extra_mmap.append("GpuAddon")
+        adt_out = td_p / "kernel.macho.adt"
+        adt_out.write_bytes(ensure_adt_memory_map_props(args.adt.read_bytes(), extra_mmap))
+        subprocess.run(["mcopy", "-i", str(fat), str(adt_out), "::/EFI/UniXNU/Payloads/kernel.macho.adt"], env=env, check=True)
         if args.trust_cache:
             subprocess.run(["mcopy", "-i", str(fat), str(args.trust_cache), "::/EFI/UniXNU/Payloads/kernel.macho.trustcache"], env=env, check=True)
         if args.root_policies:

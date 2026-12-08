@@ -113,9 +113,16 @@ OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
 OSDefineOperatorMethods(IOBlockStorageDevice)
 """))
 
+    ramblock_dir = ROOT / "drivers/RamBlock"
+    keystore_dir = ROOT / "drivers/AppleKeyStoreState"
+    for req in (ramblock_dir / "NativeRamBlock.cpp", keystore_dir / "NativeKeyStoreEvents.cpp"):
+        if not req.is_file():
+            raise SystemExit(f"Missing required UniXNU driver source: {req}")
     includes = [
         "-I", str(storage_inc),
         "-I", str(driver_dir),
+        "-I", str(ramblock_dir),
+        "-I", str(keystore_dir),
         "-I", str(ROOT / ".cache/xnu-work/osfmk"),
     ]
     extra = ["-DNATIVE_UFS_ROOT_PUBLICATION=1"]
@@ -124,13 +131,16 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     sources = [
         ioblock_gen,
         driver_dir / "NativeUfs.cpp",
+        ramblock_dir / "NativeRamBlock.cpp",
+        keystore_dir / "NativeKeyStoreEvents.cpp",
+        driver_dir / "HoujiKeyStore.cpp",
         driver_dir / "HoujiSourceStorage.cpp",
     ]
     objects = []
     for src in sources:
         obj = out / (src.stem + ".o")
         compile_cpp(record, src, obj, includes, extra)
-        if src.name in ("IOBlockStorageDevice.cpp", "NativeUfs.cpp"):
+        if src.name in ("IOBlockStorageDevice.cpp", "NativeUfs.cpp", "NativeRamBlock.cpp"):
             late = obj.with_suffix(".late.o")
             sym = f"__GLOBAL__sub_I_{src.name}"
             subprocess.run(

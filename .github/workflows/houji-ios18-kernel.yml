@@ -72,7 +72,7 @@ jobs:
       - name: Initialize required UniXNU submodules
         working-directory: UniXNU
         run: |
-          git submodule update --init --depth 1 drivers/ArmDTPlatform drivers/ArmCpu kits/XnuPrelink
+          git submodule update --init --depth 1 drivers/ArmDTPlatform drivers/ArmCpu kits/XnuPrelink drivers/RamBlock drivers/AppleKeyStoreState drivers/GopFramebuffer drivers/Adreno740
 
       - name: Stage ios-18.6.2-22G100 OS profile and XnuPrelink fixtures
         run: |
