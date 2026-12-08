@@ -226,10 +226,12 @@ static constexpr MTLTextureSparseTier MTLTextureSparseTierNone = 0;
 
     txt = txt.replace("@interface NMV2FunctionReflection : MTLFunctionReflection {",
                       "@interface NMV2FunctionReflection : NSObject {", 1)
-    txt = txt.replace("[self synchronizeResource:texture];", "[(id)self synchronizeResource:texture];")
+    txt = txt.replace("[self synchronizeResource:texture];",
+                      "((void (*)(id, SEL, id))objc_msgSend)(self, @selector(synchronizeResource:), texture);")
     txt = txt.replace("[self synchronizeTexture:texture slice:slice level:level];",
-                      "[(id)self synchronizeTexture:texture slice:slice level:level];")
-    txt = txt.replace("[e textureBarrier];", "[(id)e textureBarrier];")
+                      "((void (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(self, @selector(synchronizeTexture:slice:level:), texture, slice, level);")
+    txt = txt.replace("[e textureBarrier];",
+                      "((void (*)(id, SEL))objc_msgSend)(e, @selector(textureBarrier));")
 
     mm.write_text(txt)
     print("Patched NativeAdrenoMetalV2.mm for iPhoneOS 18.5 SDK headers, Metal 4 types, and dlsym IOSurfaceCreateMachPort")
