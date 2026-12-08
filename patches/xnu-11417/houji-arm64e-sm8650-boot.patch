@@ -1,6 +1,6 @@
 SM8650 (houji) arm64e early boot safety:
 - Expand 4 KiB BOOTSTRAP_TABLE_SIZE from 16 to 22 pages for 8 GiB DRAM window.
-- Flush cpu_ttep to PoC in arm_vm_init for secondary cores started with MMU off.
+- Include <arm/caches_internal.h> and flush cpu_ttep to PoC in arm_vm_init for secondary cores started with MMU off.
 
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 index 425791b..e831c66 100644
@@ -19,7 +19,15 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index 52feebb..8b7f221 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -2000,6 +2000,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -42,6 +42,7 @@
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm/caches_internal.h>
+ #include <arm/misc_protos.h>
+ #include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+@@ -2000,6 +2001,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 */
  	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
  	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
