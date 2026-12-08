@@ -76,3 +76,23 @@ unixnu = "../UniXNU"
 
 [adt.defaults.u32]
 vmm-present = 1
+
+[firmware.image]
+# Official Xiaomi 14 (houji) HyperOS fastboot archive streamed via concurrent HTTP Range
+# requests by scripts/download-houji-firmware.py + scripts/extract-houji-firmware.py;
+# the archive is deleted immediately after extraction (--delete-archive).
+url = "https://cdnorg.d.miui.com/OS3.0.307.0.WNCCNXM/houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz"
+mirrors = [
+  "https://bn.d.miui.com/OS3.0.307.0.WNCCNXM/houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz",
+]
+md5 = "59aa823eacaa3a165cc71723621b2d0b"
+bytes = 9570518171
+sha256 = "2ae5613baf929700ed0137da0f844a21ada61f39d37f7b753ea4e5f808c99ec1"
+
+[firmware.linux_firmware]
+sqe_url = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/gen70900_sqe.fw"
+sqe_mirrors = [
+  "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/gen70900_sqe.fw",
+]
+sqe_bytes = 85364
+sqe_sha256 = "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842"
