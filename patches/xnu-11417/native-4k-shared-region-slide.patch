@@ -139,7 +139,7 @@ index 09e7cc7..7c32fa1 100644
  } *shared_region_pager_t;
  #define SHARED_REGION_PAGER_NULL        ((shared_region_pager_t) NULL)
  
-@@ -477,6 +481,196 @@ shared_region_pager_data_initialize(
+@@ -477,6 +481,195 @@ shared_region_pager_data_initialize(
  	return KERN_FAILURE;
  }
  
@@ -161,14 +161,13 @@ index 09e7cc7..7c32fa1 100644
 +	vm_fault_return_t vmfr;
 +
 +retry:
-+	vm_page_grab_prime();
 +	vm_object_lock(object);
 +	vm_object_paging_begin(object);
 +	error_code = 0;
 +	prot = VM_PROT_READ;
 +	page = VM_PAGE_NULL;
 +	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
-+	    &error_code, FALSE, fault_info, NULL);
++	    &error_code, FALSE, fault_info);
 +	switch (vmfr) {
 +	case VM_FAULT_SUCCESS:
 +		break;
