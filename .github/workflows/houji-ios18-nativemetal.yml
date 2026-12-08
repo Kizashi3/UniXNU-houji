@@ -142,11 +142,13 @@ jobs:
           for p in \
             UniXNU/patches/mesa/freedreno-tools-nir.patch \
             UniXNU/patches/mesa/ir3-darwin-build-id.patch \
-            UniXNU/patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch \
-            UniXNU/patches/mesa/mesa-darwin-os-misc-sysctl.patch; do
+            UniXNU/patches/mesa/ir3-portable-asm-roundtrip.patch \
+            UniXNU/patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch; do
             echo "Applying $p"
             git -C mesa-src apply "$GITHUB_WORKSPACE/$p"
           done
+          echo "Applying UniXNU/patches/mesa/mesa-darwin-os-misc-sysctl.patch (src/util/os_misc.c only)"
+          git -C mesa-src apply --include=src/util/os_misc.c "$GITHUB_WORKSPACE/UniXNU/patches/mesa/mesa-darwin-os-misc-sysctl.patch"
 
       - name: Build NativeAdrenoMetal.bundle (arm64e-apple-ios18.0) and pack NGPUADD2 gpuaddon
         run: |
