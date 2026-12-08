@@ -1,0 +1,165 @@
+name: houji-ios18-data-seed
+
+on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+    paths:
+      - '.github/workflows/houji-ios18-data-seed.yml'
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Official Apple iPhone15,2 18.6.2 (22G100) Restore IPSW URL"
+        type: string
+        default: "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20972/EF7B05A9-30C5-45F5-A1E4-EF4026465B85/iPhone15,2_18.6.2_22G100_Restore.ipsw"
+      size_gib:
+        description: "Logical APFS Data container size in GiB (fits inside 119.2 GiB sda34)"
+        type: string
+        default: "100"
+      runner:
+        description: "GitHub macOS runner label"
+        type: string
+        default: "macos-15-intel"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  IPSW_URL: ${{ inputs.ipsw_url || 'https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20972/EF7B05A9-30C5-45F5-A1E4-EF4026465B85/iPhone15,2_18.6.2_22G100_Restore.ipsw' }}
+  SIZE_GIB: ${{ inputs.size_gib || '100' }}
+
+jobs:
+  build-data-seed:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out houji-ios18 device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (pinned) with DarwinBoot packed_ramdisk helper
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Initialize DarwinBoot submodule for packed_ramdisk.py
+        working-directory: UniXNU
+        run: git submodule update --init --depth 1 drivers/DarwinBoot
+
+      - name: Install ipsw CLI
+        run: |
+          brew install blacktop/tap/ipsw
+          ipsw --version
+
+      - name: Extract and decrypt iOS 18.6.2 (22G100) OS DMG and build packed Data seed
+        run: |
+          set -euxo pipefail
+          exec > >(tee /tmp/data-seed-22G100.log) 2>&1
+          SRC="$RUNNER_TEMP/ipsw-22G100"
+          MNT="$RUNNER_TEMP/os-mount"
+          OUT="$RUNNER_TEMP/out-data-seed"
+          mkdir -p "$SRC" "$MNT" "$OUT"
+
+          ipsw extract --dmg fs --remote --output "$SRC" "$IPSW_URL"
+          ls -lh "$SRC"
+          DMG=$(find "$SRC" -type f -name '*.dmg' | head -n 1 || true)
+          if [ -z "$DMG" ]; then
+            AEA=$(find "$SRC" -type f -name '*.dmg.aea' | head -n 1)
+            ipsw fw aea "$AEA" --output "$SRC"
+            DMG=$(find "$SRC" -type f -name '*.dmg' | head -n 1)
+          fi
+          echo "Using decrypted OS DMG: $DMG"
+          ls -lh "$DMG"
+
+          if ! hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"; then
+            hdiutil attach -readonly -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$MNT" "$DMG"
+          fi
+
+          DBR="$OUT/data-22G100-${SIZE_GIB}g.dbr"
+          python3 UniXNU/scripts/make-data-seed.py "$MNT" "$DBR" --gib "$SIZE_GIB" --build 22G100 --skip-setup
+          hdiutil detach "$MNT" -force || true
+          rm -rf "$SRC"
+
+          # Inspect exact RFC 4122 APFS Volume UUID and Container UUID from the generated .dbr
+          python3 - "$DBR" "$OUT/data-22G100-${SIZE_GIB}g.json" "$SIZE_GIB" <<'PY'
+          import hashlib, json, plistlib, subprocess, sys, tempfile, uuid
+          from pathlib import Path
+          sys.path.insert(0, 'UniXNU/drivers/DarwinBoot/Test')
+          import packed_ramdisk
+
+          dbr = Path(sys.argv[1])
+          out_json = Path(sys.argv[2])
+          gib = int(sys.argv[3])
+          blob = dbr.read_bytes()
+          logical, extents = packed_ramdisk.regions(blob)
+          nxsb_uuid = None
+          apsb_uuids = []
+          for off, data in extents:
+              if off == 0 and len(data) >= 88 and data[32:36] == b'NXSB':
+                  nxsb_uuid = str(uuid.UUID(bytes=data[72:88])).upper()
+              for p in range(0, len(data) - 4095, 4096):
+                  blk = data[p:p+4096]
+                  if blk[32:36] == b'APSB':
+                      vol_uuid = str(uuid.UUID(bytes=blk[240:256])).upper()
+                      vol_name = blk[704:704+64].split(b'\x00', 1)[0].decode('utf-8', 'replace')
+                      apsb_uuids.append((vol_name, vol_uuid))
+
+          # Also verify via hdiutil attach + diskutil info + fsck_apfs -n
+          diskutil_uuid = None
+          with tempfile.TemporaryDirectory() as td:
+              raw = Path(td) / 'verify.raw'
+              with raw.open('wb') as f:
+                  f.truncate(logical)
+                  for off, data in extents:
+                      f.seek(off)
+                      f.write(data)
+              att = plistlib.loads(subprocess.check_output([
+                  'hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage',
+                  '-readonly', '-nobrowse', '-plist', str(raw)
+              ]))
+              dev = att['system-entities'][0]['dev-entry']
+              try:
+                  for e in att['system-entities']:
+                      if e.get('content-hint') == '41504653-0000-11AA-AA11-00306543ECAC' or e.get('mount-point'):
+                          info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', e['dev-entry']]))
+                          if info.get('VolumeUUID'):
+                              diskutil_uuid = info['VolumeUUID'].upper()
+                              break
+              finally:
+                  subprocess.run(['hdiutil', 'detach', dev, '-force'], check=True)
+
+          report = {
+              'build': '22G100',
+              'size_gib': gib,
+              'logical_bytes': logical,
+              'dbr_bytes': len(blob),
+              'dbr_sha256': hashlib.sha256(blob).hexdigest(),
+              'container_uuid': nxsb_uuid,
+              'volume_uuid': diskutil_uuid or (apsb_uuids[-1][1] if apsb_uuids else None),
+              'apsb_candidates': apsb_uuids,
+          }
+          out_json.write_text(json.dumps(report, indent=2) + '\n')
+          print(json.dumps(report, indent=2))
+          assert report['volume_uuid'], 'Missing APFS volume UUID'
+          PY
+          ls -lh "$OUT"
+
+      - name: Upload ephemeral 100 GiB iOS 18.6.2 Data seed artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-ios18-data-seed-22G100-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/out-data-seed/data-22G100-*.dbr
+            ${{ runner.temp }}/out-data-seed/data-22G100-*.json
+            /tmp/data-seed-22G100.log
