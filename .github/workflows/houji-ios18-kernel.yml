@@ -150,7 +150,7 @@ jobs:
           UNIXNU_XNU_ARCH: "arm64e"
           UNIXNU_XNU_TARGET: "ios"
         run: |
-          python3 scripts/build-fileset-release-reference.py --tree . --lto
+          python3 scripts/build-fileset-release-reference.py --tree out/houji/ios-18.6.2-22G100/houji_ios18/tree --lto
 
       - name: Prelink against iPhone15,2 22G100 kernelcache
         if: ${{ env.RUN_PRELINK == 'true' }}
@@ -189,7 +189,7 @@ jobs:
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/houji-ios18.adt
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/status.json
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/logs/**
-            UniXNU/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
-            UniXNU/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
-            UniXNU/build/xnu/fileset-reference/*.log
-            UniXNU/build/xnu/fileset-reference/*.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/*.log
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/*.json
