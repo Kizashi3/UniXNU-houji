@@ -141,17 +141,37 @@ jobs:
           ./unixnu fetch -D ../device xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily
           ./unixnu status -D ../device --json > out/houji/ios-18.6.2-22G100/houji_ios18/status.json
 
-      - name: Unpack Xiaomi 14 Adreno 750 GPU firmware from repository secret
+      - name: Cache Adreno 750 GPU firmware blobs (209 KB)
+        uses: actions/cache@v4
+        with:
+          path: device/.cache/firmware/gpu
+          key: houji-gpu-fw-v1-${{ hashFiles('device/scripts/data/houji-adreno-inputs.json') }}
+
+      - name: Stage Adreno 750 GPU firmware into .cache/firmware/gpu
         env:
           HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
+          HOUJI_FIRMWARE_URL: ${{ secrets.HOUJI_FIRMWARE_URL }}
         run: |
-          if [ -z "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
-            echo "::error::Missing HOUJI_GPU_FIRMWARE_TAR_B64 repository secret" >&2
-            exit 1
-          fi
-          FW_DIR="$GITHUB_WORKSPACE/device/.cache/firmware/gpu"
+          set -euo pipefail
+          DEVICE_DIR="$GITHUB_WORKSPACE/device"
+          FW_DIR="$DEVICE_DIR/.cache/firmware/gpu"
           mkdir -p "$FW_DIR"
-          printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          if [ -n "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
+            printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          fi
+          need_extract=0
+          for f in gmu_gen70900.bin gen70900_sqe.fw gen70900_aqe.fw gen70900_zap.mbn; do
+            if [ ! -f "$FW_DIR/$f" ]; then
+              need_extract=1
+            fi
+          done
+          if [ "$need_extract" = 1 ]; then
+            echo "GPU firmware not cached; auto-extracting pinned official Xiaomi 14 firmware..."
+            brew install erofs-utils e2fsprogs
+            export PATH="$(brew --prefix e2fsprogs)/sbin:$(brew --prefix)/sbin:$(brew --prefix)/bin:$PATH"
+            python3 "$DEVICE_DIR/scripts/download-houji-firmware.py" --device "$DEVICE_DIR" --connections 32
+            python3 "$DEVICE_DIR/scripts/extract-houji-firmware.py" --device "$DEVICE_DIR" --delete-archive
+          fi
           ls -lh "$FW_DIR"
           echo "UNIXNU_GPU_FIRMWARE_DIR=$FW_DIR" >> "$GITHUB_ENV"
 

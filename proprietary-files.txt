@@ -1,0 +1,40 @@
+# Xiaomi 14 (houji / SM8650) proprietary inputs manifest
+# Format: relative path | source | SHA-256 | consumer
+#
+# Per UniXNU policy, NO Apple IPSW files, kernelcaches, disk images, TrustCaches,
+# APFS Data seeds, boot images, compiled binaries, or Qualcomm vendor firmware
+# blobs are committed to this repository. Place extracted inputs under
+# `.cache/firmware/` (git-ignored) before running local builds or packaging.
+#
+# === 1. Apple iOS 16.7.16 (20H392) Restore IPSW (iPhone10,3 / d22ap) ===
+# Official URL:
+#   https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw
+ipsw/20H392/kernelcache.release.iphone10b | Apple 20H392 IPSW (IM4P member) | 2d6a13d040aaf87cec09bb6906d43e9bd8cea951e43d1aa1cd62707dfdc5aaec | kernel-prelink
+ipsw/20H392/kernelcache.decompressed | Apple 20H392 IPSW (decoded ARM64 Mach-O) | 2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221 | kernel-prelink
+ipsw/20H392/087-86715-047.dmg | Apple 20H392 IPSW (Cryptex1,AppOS) | 391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608 | merged-root,houji-m2v-userland
+ipsw/20H392/087-86698-044.dmg | Apple 20H392 IPSW (OS RootFS) | verify-from-BuildManifest.plist | merged-root,data-seed-225g
+ipsw/20H392/087-86593-047.dmg | Apple 20H392 IPSW (Cryptex1,SystemOS) | verify-from-BuildManifest.plist | merged-root,houji-m2v-userland
+ipsw/20H392/Firmware/087-86698-044.dmg.trustcache | Apple 20H392 IPSW (StaticTrustCache) | verify-from-BuildManifest.plist | payload-trustcache
+ipsw/20H392/Firmware/087-86593-047.dmg.trustcache | Apple 20H392 IPSW (Cryptex1,SystemTrustCache) | verify-from-BuildManifest.plist | payload-trustcache
+ipsw/20H392/Firmware/087-86715-047.dmg.trustcache | Apple 20H392 IPSW (Cryptex1,AppTrustCache) | verify-from-BuildManifest.plist | houji-m2v-userland,payload-trustcache
+ipsw/20H392/Firmware/all_flash/DeviceTree.d22ap.im4p | Apple 20H392 IPSW (D22AP /product properties) | verify-from-BuildManifest.plist | scripts/make-houji-adt.py
+#
+# === 2. Qualcomm Adreno 750 (SM8650) GPU Firmware ===
+# Place under `.cache/firmware/gpu/` (or set UNIXNU_GPU_FIRMWARE_DIR).
+gpu/gmu_gen70900.bin | Xiaomi 14 stock /vendor/firmware/gmu_gen70900.bin (78588 B) | 9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72 | scripts/build-houji-gpu.py
+gpu/gen70900_sqe.fw | linux-firmware qcom/gen70900_sqe.fw (85364 B) | f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842 | scripts/build-houji-gpu.py
+gpu/gen70900_aqe.fw | Xiaomi 14 stock /vendor/firmware/gen70900_aqe.fw (33176 B) | 25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825 | scripts/build-houji-gpu.py
+gpu/gen70900_zap.mbn | Xiaomi 14 stock /odm/firmware/gen70900_zap.mbn (12088 B, Xiaomi-signed) | ab6035deaf3df20b52f1fc0b27b10f2ad392398e2eb802b68746d5511981931e | scripts/build-houji-gpu.py
+#
+# === 3. Qualcomm WCN7850 (SM8650) Native Wi-Fi Firmware ===
+# Place under `.cache/firmware/wifi/` and pack locally via scripts/make-houji-wifi-runtime-pack.py.
+wifi/amss20.bin | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/amss20.bin | 4db7b0e1aa7e4ec071708359c9d0db8d3d7872390cd8e88ffa0bbb30d560bcc8 | scripts/make-houji-wifi-runtime-pack.py
+wifi/regdb_xiaomi.bin | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/regdb.bin | 237fc60976e5eb383ef0832e67d530d8b032e08e974fbe88a35f25c8c5784210 | scripts/make-houji-wifi-runtime-pack.py
+wifi/bd_n3.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/bdwlan.e* (houji board data) | 866c520d8f3546af587801e2f98e9280c9eeea55fd0d8be9aca76b4790d6f0c7 | scripts/make-houji-wifi-runtime-pack.py
+wifi/phy_ucode20.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/phy_ucode20.elf | 97c6accd597026a116a36ed2a167a1d229bd00d62653bbe381c2ec814cbbe3a7 | scripts/make-houji-wifi-runtime-pack.py
+#
+# === 4. Xiaomi 14 (houji) UEFI / Board DTB & Per-Device Runtime Inputs ===
+# Supplied locally by the builder; never committed or publicly redistributed.
+uefi/houji.dtb | Extracted from Xiaomi 14 stock HyperOS boot/vendor_boot DTB | device-stock-rom | bootimg-pack
+runtime/unique-chip-id | Per-device 8-hex-digit platform seed (UNIXNU_UNIQUE_CHIP_ID) | per-device-secret | payload-adt
+runtime/owner-data-225g.hjsprs.gz | Locally generated APFS Data seed (scripts/make-data-seed-225g.py) | local-build-output | userdata-win1
