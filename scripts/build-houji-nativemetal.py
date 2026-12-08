@@ -209,6 +209,10 @@ def patch_nativemetal_for_ios18(nm_dir: Path) -> None:
 #define MTLPixelFormatBC6H_RGBUfloat ((MTLPixelFormat)151)
 #define MTLPixelFormatBC7_RGBAUnorm ((MTLPixelFormat)152)
 #define MTLPixelFormatBC7_RGBAUnorm_sRGB ((MTLPixelFormat)153)
+typedef NSInteger MTLBufferSparseTier;
+static constexpr MTLBufferSparseTier MTLBufferSparseTierNone = 0;
+typedef NSInteger MTLTextureSparseTier;
+static constexpr MTLTextureSparseTier MTLTextureSparseTierNone = 0;
 #endif"""
     assert "#import <IOSurface/IOSurface.h>" in txt, "expected IOSurface.h import"
     txt = txt.replace("#import <IOSurface/IOSurface.h>", ios_shim, 1)
@@ -220,8 +224,15 @@ def patch_nativemetal_for_ios18(nm_dir: Path) -> None:
     assert old_port in txt, "expected IOSurfaceCreateMachPort call"
     txt = txt.replace(old_port, new_port, 1)
 
+    txt = txt.replace("@interface NMV2FunctionReflection : MTLFunctionReflection {",
+                      "@interface NMV2FunctionReflection : NSObject {", 1)
+    txt = txt.replace("[self synchronizeResource:texture];", "[(id)self synchronizeResource:texture];")
+    txt = txt.replace("[self synchronizeTexture:texture slice:slice level:level];",
+                      "[(id)self synchronizeTexture:texture slice:slice level:level];")
+    txt = txt.replace("[e textureBarrier];", "[(id)e textureBarrier];")
+
     mm.write_text(txt)
-    print("Patched NativeAdrenoMetalV2.mm for iPhoneOS 18.5 SDK headers & dlsym IOSurfaceCreateMachPort")
+    print("Patched NativeAdrenoMetalV2.mm for iPhoneOS 18.5 SDK headers, Metal 4 types, and dlsym IOSurfaceCreateMachPort")
 
 
 def build_mesa_ios18(mesa_src: Path, mesa_build: Path, ios_sdk: str, meson: str) -> None:
