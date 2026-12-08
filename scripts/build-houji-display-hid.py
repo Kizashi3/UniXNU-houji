@@ -498,9 +498,28 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
             require(slot_of.setdefault(name, i) == i, f'{name}: one slot')
             require(i not in hid_pure, f'{name}: abstract slot {i}')
             hid_bindings[name] = hid_slots[i][0] + slide
+    HID_SUPER_SLOTS = {
+        '__ZN11IOHIDDevice8DispatchE5IORPC': 12,
+        '__ZN11IOHIDDevice4freeEv': 14,
+        '__ZN11IOHIDDevice4initEP12OSDictionary': 21,
+        '__ZN11IOHIDDevice11setPropertyEPK8OSSymbolP8OSObject': 23,
+        '__ZN11IOHIDDevice13willTerminateEP9IOServicej': 76,
+        '__ZN11IOHIDDevice15configureReportEP19IOReportChannelListjPvS2_': 81,
+        '__ZN11IOHIDDevice12updateReportEP19IOReportChannelListjPvS2_': 82,
+        '__ZN11IOHIDDevice5startEP9IOService': 86,
+        '__ZN11IOHIDDevice4stopEP9IOService': 87,
+        '__ZN11IOHIDDevice10handleOpenEP9IOServicejPv': 91,
+        '__ZN11IOHIDDevice11handleCloseEP9IOServicej': 92,
+        '__ZNK11IOHIDDevice12handleIsOpenEPK9IOService': 93,
+        '__ZN11IOHIDDevice18matchPropertyTableEP12OSDictionaryPi': 101,
+        '__ZN11IOHIDDevice7messageEjP9IOServicePv': 132,
+        '__ZN11IOHIDDevice13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient': 140,
+    }
     for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
         if name in slot_of:
             slot = slot_of[name]
+        elif name in HID_SUPER_SLOTS:
+            slot = HID_SUPER_SLOTS[name]
         else:
             matches = by_div.get(discriminator(name[1:]), [])
             require(len(matches) == 1, f'{name}: unique original IOHIDDevice slot')
