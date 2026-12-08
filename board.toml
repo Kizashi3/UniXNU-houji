@@ -22,6 +22,8 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "build-houji-source-storage.py",
+  "build-houji-display-hid.py",
+  "build-houji-gpu.py",
 ]
 
 [device_tree]

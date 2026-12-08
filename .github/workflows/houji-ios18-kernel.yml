@@ -141,6 +141,20 @@ jobs:
           ./unixnu fetch -D ../device xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily
           ./unixnu status -D ../device --json > out/houji/ios-18.6.2-22G100/houji_ios18/status.json
 
+      - name: Unpack Xiaomi 14 Adreno 750 GPU firmware from repository secret
+        env:
+          HOUJI_GPU_FIRMWARE_TAR_B64: ${{ secrets.HOUJI_GPU_FIRMWARE_TAR_B64 }}
+        run: |
+          if [ -z "${HOUJI_GPU_FIRMWARE_TAR_B64:-}" ]; then
+            echo "::error::Missing HOUJI_GPU_FIRMWARE_TAR_B64 repository secret" >&2
+            exit 1
+          fi
+          FW_DIR="$GITHUB_WORKSPACE/device/.cache/firmware/gpu"
+          mkdir -p "$FW_DIR"
+          printf '%s' "$HOUJI_GPU_FIRMWARE_TAR_B64" | base64 -d | tar -xzf - -C "$FW_DIR"
+          ls -lh "$FW_DIR"
+          echo "UNIXNU_GPU_FIRMWARE_DIR=$FW_DIR" >> "$GITHUB_ENV"
+
       - name: Build xnu-11417.140.69 arm64e kernel and archives
         working-directory: UniXNU
         env:

@@ -1,0 +1,26 @@
+Trace NX769J/houji client submissions: print the first submissions and any ring submit failure.
+
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -488,6 +488,13 @@
+     }
+     return submitInner(&request->base,&snap,reply,clock);
+ }
++/* NX769J/houji: trace the first client submissions and any failure point so a Turnip DEVICE_LOST can be read on the console. */
++static volatile SInt32 nx769j_submit_log;
++static void nx769j_submit_trace(const char *where,IOReturn kr,uint32_t a,uint32_t b)
++{
++    if(OSIncrementAtomic(&nx769j_submit_log)<32)
++        printf("NX769J SUBMIT: %s kr=0x%x a=%u b=%u pid=%d\n",where,kr,a,b,proc_selfpid());
++}
+ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *request,
+     const NativeAdrenoSubmitManifest *manifest,NativeAdrenoAbiSubmitReply *reply,
+     const NativeAdrenoRingClock *clock)
+@@ -529,6 +536,7 @@
+     submit_->nextRole(task_get_gpu_role(current_task()));
+     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,
+         queue_base_+request->queue,&fence,clock,manifest);
++    nx769j_submit_trace(status?"ring submit failed":"ring submit ok",status,request->buffer_count,fence);
+     if(status)return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitBackend,
+         UINT32_MAX,0,0,request->buffer_count,0,0,queue_base_+request->queue);
+     reply->fence=fence;
