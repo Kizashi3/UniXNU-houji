@@ -70,7 +70,7 @@ native_source_storage_start(void)
         return;
     }
 
-    void *loadHandle = OSMetaClass::preModLoad("com.unixnu.driver.HoujiSourceStorage");
+    void *loadHandle = OSMetaClass::preModLoad("com.apple.iokit.IOStorageFamily");
     if (!loadHandle) {
         IOLog("HoujiSourceStorage: OSMetaClass::preModLoad failed\n");
         return;

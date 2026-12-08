@@ -2702,21 +2702,34 @@ static NativeUfs *gPendingProvider;
 static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
 {
   OSDictionary *matching = IOService::serviceMatching ("IOMedia");
-  OSDictionary *properties = OSDictionary::withCapacity (1);
-  OSString *wanted = OSString::withCString (uuid);
+  OSDictionary *properties = nullptr;
+  OSString *wanted = nullptr;
+  const bool exact = (uuid && uuid[0]);
+  bool ready = (matching != nullptr);
+  if (ready && exact) {
+    properties = OSDictionary::withCapacity (1);
+    wanted = OSString::withCString (uuid);
+    ready = properties && wanted && properties->setObject ("UUID", wanted) &&
+            matching->setObject ("IOPropertyMatch", properties);
+  }
   bool found = false;
-  if (matching && properties && wanted && properties->setObject ("UUID", wanted) &&
-      matching->setObject ("IOPropertyMatch", properties)) {
+  if (ready) {
     OSIterator *iterator = IOService::getMatchingServices (matching);
     if (iterator) {
       for (unsigned matches = 0; matches < 64 && !found; ++matches) {
         IORegistryEntry *media = OSDynamicCast (IORegistryEntry, iterator->getNextObject ());
         if (!media) break;
+        OSString *id = OSDynamicCast (OSString, media->getProperty ("UUID"));
+        if (!exact && (!id || !id->getLength ())) continue;
         IORegistryIterator *parents = IORegistryIterator::iterateOver (
           media, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents);
         if (parents) {
           found = ufsMediaHasAncestor (*parents, window);
           parents->release ();
+        }
+        if (found && !exact && id) {
+          IOLog ("NativeUfs: %s discovered child IOMedia UUID=%s\n",
+                 window ? window->windowLabel () : "?", id->getCStringNoCopy ());
         }
       }
       iterator->release ();
@@ -2747,6 +2760,7 @@ static void captureMissingMedia (const char *uuid)
   }
   OSSafeReleaseNULL (iterator);
   OSSafeReleaseNULL (matching);
+  IOLog ("NativeUfs: missing media snapshot:\n%s", gRootMediaText);
 }
 
 // Used only for objects that were never started/published. Started objects
