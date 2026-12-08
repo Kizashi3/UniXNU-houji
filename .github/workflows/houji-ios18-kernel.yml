@@ -138,9 +138,39 @@ jobs:
           from unixnu import devicetree
           ctx = Context(parser().parse_args(['status', '-D', '../device']))
           dtb = devicetree.compile_hardware(ctx)
-          adt = devicetree.generate(dtb, ctx.board, trust=True, root_policies=True)
+          import struct
+          adt = devicetree.generate(dtb, ctx.board, trust=True, root_policies=False)
+          def _parse(buf, pos):
+              np, nc = struct.unpack_from('<II', buf, pos); pos += 8
+              ps = []
+              for _ in range(np):
+                  nm = buf[pos:pos+32].split(b'\x00', 1)[0].decode('ascii')
+                  pr = struct.unpack_from('<I', buf, pos+32)[0]; pl = pr & 0x7fffffff
+                  ps.append((nm, pr, buf[pos+36:pos+36+pl])); pos += 36 + ((pl + 3) & ~3)
+              cs = []
+              for _ in range(nc):
+                  c, pos = _parse(buf, pos); cs.append(c)
+              return {'props': ps, 'children': cs}, pos
+          def _ser(n):
+              o = bytearray(struct.pack('<II', len(n['props']), len(n['children'])))
+              for nm, pr, v in n['props']:
+                  o += nm.encode('ascii')[:32].ljust(32, b'\x00') + struct.pack('<I', pr) + v + b'\x00' * ((-len(v)) & 3)
+              for c in n['children']: o += _ser(c)
+              return bytes(o)
+          def _fix(n):
+              pm = {k: v for k, _, v in n['props']}
+              if 'phandle' in pm and 'AAPL,phandle' not in pm:
+                  n['props'].append(('AAPL,phandle', len(pm['phandle']), pm['phandle']))
+              if pm.get('name', b'').rstrip(b'\x00') == b'intc' and '#redistributor-regions' not in pm:
+                  n['props'].append(('#redistributor-regions', 4, struct.pack('<I', 1)))
+              for c in n['children']: _fix(c)
+          root, _ = _parse(adt, 0)
+          _fix(root)
+          if not any(dict((k, v) for k, _, v in c['props']).get('name', b'').rstrip(b'\x00') == b'pram' for c in root['children']):
+              root['children'].append({'props': [('name', 5, b'pram\x00'), ('reg', 16, struct.pack('<QQ', 0xA7000000, 0x400000))], 'children': []})
+          adt = _ser(root)
           (ctx.work / 'device-tree/houji-ios18.adt').write_bytes(adt)
-          print(f'Generated DTB ({dtb.stat().st_size} B) and ADT ({len(adt)} B)')
+          print(f'Generated DTB ({dtb.stat().st_size} B) and boot-ready ADT ({len(adt)} B)')
           PY
 
       - name: Build xnu-11417.140.69 RELEASE LTO reference for XnuPrelink

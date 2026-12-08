@@ -11,49 +11,41 @@
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x000>;
-            unixnu,cluster-type = "E";
         };
         cpu@100 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x100>;
-            unixnu,cluster-type = "E";
         };
         cpu@200 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x200>;
-            unixnu,cluster-type = "P";
         };
         cpu@300 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x300>;
-            unixnu,cluster-type = "P";
         };
         cpu@400 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x400>;
-            unixnu,cluster-type = "P";
         };
         cpu@500 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x500>;
-            unixnu,cluster-type = "P";
         };
         cpu@600 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x600>;
-            unixnu,cluster-type = "P";
         };
         cpu@700 {
             device_type = "cpu";
             compatible = "qcom,kryo";
             reg = <0x700>;
-            unixnu,cluster-type = "P";
         };
     };
 

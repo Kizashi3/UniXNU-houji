@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Build houji SM8650 NativeUfs + arm64e deferred IOBlockStorageDevice adapter.
+
+Produces build/sheng-ufs/libShengUfs.a (the exact archive path linked by
+UniXNU/scripts/build-xnu-4k-baseline.sh when XNU_NATIVE_UFS=1).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_objcopy() -> str:
+    for candidate in (
+        shutil.which("llvm-objcopy"),
+        "/opt/homebrew/opt/llvm/bin/llvm-objcopy",
+        "/usr/local/opt/llvm/bin/llvm-objcopy",
+    ):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    try:
+        prefix = subprocess.check_output(["brew", "--prefix", "llvm"], text=True).strip()
+        p = Path(prefix) / "bin/llvm-objcopy"
+        if p.is_file():
+            return str(p)
+    except Exception:
+        pass
+    raise SystemExit("build-houji-source-storage: llvm-objcopy not found")
+
+
+def compile_cpp(record: dict, source: Path, output: Path, includes: list[str], extra: list[str]) -> None:
+    arguments = record["arguments"]
+    cmd = []
+    i = 0
+    replaced = False
+    while i < len(arguments):
+        val = arguments[i]
+        if val == record["file"]:
+            cmd.append(str(source))
+            replaced = True
+        elif val == "-o":
+            cmd.extend(["-o", str(output)])
+            i += 1
+        elif val in ("-MF", "-MT", "-MQ", "-MJ"):
+            i += 1
+        elif val in ("-MD", "-MMD", "-MP"):
+            pass
+        elif val == "-Xclang" and i + 1 < len(arguments) and arguments[i + 1].startswith("-W"):
+            i += 1
+        elif not val.startswith("-W"):
+            cmd.append(val)
+        i += 1
+    if not replaced:
+        raise SystemExit("IOPlatformExpert.cpo.json missing source path")
+    cmd += [
+        "-Wall", "-Wextra", "-Wno-error",
+        "-Wno-unused-parameter", "-Wno-c99-designator",
+        "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion",
+        "-Wno-unnecessary-virtual-specifier",
+        "-mgeneral-regs-only",
+        *includes,
+        *extra,
+    ]
+    (output.with_suffix(".cmd.json")).write_text(json.dumps(cmd, indent=2) + "\n")
+    res = subprocess.run(cmd, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (output.with_suffix(".log")).write_text(res.stdout)
+    if res.returncode != 0:
+        print(f"=== FAILED compiling {source.name} ===", file=sys.stderr)
+        print(res.stdout, file=sys.stderr)
+        raise SystemExit(res.returncode)
+    print(f"COMPILED {source.name} -> {output.name} ({output.stat().st_size} B)")
+
+
+def main() -> int:
+    device = Path(os.environ.get("UNIXNU_DEVICE", str(ROOT))).resolve()
+    driver_dir = device / "drivers/NativeUfs"
+    if not (driver_dir / "NativeUfs.cpp").is_file():
+        driver_dir = ROOT / "drivers/NativeUfs"
+    if not (driver_dir / "NativeUfs.cpp").is_file():
+        raise SystemExit(f"NativeUfs.cpp not found under {device} or {ROOT}")
+
+    storage = ROOT / "refer/IOStorageFamily"
+    ioblock_orig = storage / "IOBlockStorageDevice.cpp"
+    if not ioblock_orig.is_file():
+        raise SystemExit(f"Missing {ioblock_orig}; fetch IOStorageFamily first")
+
+    storage_inc = ROOT / "build/storage-abi/include"
+    if not (storage_inc / "IOKit/storage/IOBlockStorageDevice.h").is_file():
+        raise SystemExit(f"Missing prepared storage headers in {storage_inc}")
+
+    recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
+    record = json.loads(recipe.read_text().strip().rstrip(","))
+
+    out = ROOT / "build/houji-source-storage"
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Generate deferred IOBlockStorageDevice adapter subclassing prelinked IOBlockStorageDevice at runtime
+    orig_text = ioblock_orig.read_text()
+    macro = "OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)"
+    if orig_text.count(macro) != 1:
+        raise SystemExit(f"Expected exactly 1 {macro} in {ioblock_orig}")
+    ioblock_gen = out / "IOBlockStorageDevice.cpp"
+    ioblock_gen.write_text(orig_text.replace(macro, """
+extern "C" const OSMetaClass *native_source_storage_parent(void);
+OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )
+IOBlockStorageDevice::MetaClass::MetaClass()
+    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}
+OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
+OSDefineOperatorMethods(IOBlockStorageDevice)
+"""))
+
+    includes = [
+        "-I", str(storage_inc),
+        "-I", str(driver_dir),
+        "-I", str(ROOT / ".cache/xnu-work/osfmk"),
+    ]
+    extra = ["-DNATIVE_UFS_ROOT_PUBLICATION=1"]
+
+    objcopy = find_objcopy()
+    sources = [
+        ioblock_gen,
+        driver_dir / "NativeUfs.cpp",
+        driver_dir / "HoujiSourceStorage.cpp",
+    ]
+    objects = []
+    for src in sources:
+        obj = out / (src.stem + ".o")
+        compile_cpp(record, src, obj, includes, extra)
+        if src.name in ("IOBlockStorageDevice.cpp", "NativeUfs.cpp"):
+            late = obj.with_suffix(".late.o")
+            sym = f"__GLOBAL__sub_I_{src.name}"
+            subprocess.run(
+                [objcopy, "--remove-section=__DATA,__mod_init_func", f"--globalize-symbol={sym}", str(obj), str(late)],
+                check=True,
+            )
+            nm_out = subprocess.check_output(["xcrun", "nm", "-g", str(late)], text=True)
+            if sym not in nm_out:
+                raise SystemExit(f"Expected globalized symbol {sym} missing in {late}")
+            objects.append(late)
+        else:
+            objects.append(obj)
+
+    archive = out / "libHoujiSourceStorage.a"
+    archive.unlink(missing_ok=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)
+
+    # Place at the exact path build-xnu-4k-baseline.sh links under XNU_NATIVE_UFS=1
+    target_dir = ROOT / "build/sheng-ufs"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_archive = target_dir / "libShengUfs.a"
+    shutil.copyfile(archive, target_archive)
+    print(f"PASS: built {target_archive} ({target_archive.stat().st_size} B)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

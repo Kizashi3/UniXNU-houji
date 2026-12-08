@@ -1,0 +1,45 @@
+Houji arm64e source storage startup hook & bring-up rootauth opt-in:
+- Provide weak native_source_storage_start() stub overridden by HoujiSourceStorage.cpp.
+- Call native_source_storage_start() before setconf()/vfs_mountroot().
+- Allow DEVELOPMENT/DEBUG boot-arg houji-rootauth-skip=1 prior to owner .vroot signing.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4308ed8..b8054cc 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -563,6 +563,11 @@ native_mobile_graphics_load_probe(void)
+ }
+ #endif
+ 
++void __attribute__((weak))
++native_source_storage_start(void)
++{
++}
++
+ void
+ bsd_init(void)
+ {
+@@ -996,6 +1001,10 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
+ 
++	/* Houji: late-register arm64e IOBlockStorageDevice adapter & start NativeUfs before vfs_mountroot(). */
++	bsd_init_kprintf("calling native_source_storage_start\n");
++	native_source_storage_start();
++
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+ 		int err;
+@@ -1085,7 +1094,11 @@ bsd_init(void)
+ 				native_owner_root_checkpoint(autherr, owner, device);
+ 			}
+ #endif
+-			if (autherr && !owner_authorized) {
++			int skip_rootauth = 0;
++#if DEVELOPMENT || DEBUG
++			PE_parse_boot_argn("houji-rootauth-skip", &skip_rootauth, sizeof(skip_rootauth));
++#endif
++			if (autherr && !owner_authorized && !skip_rootauth) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+ #if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST

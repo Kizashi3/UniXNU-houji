@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """Assemble a Xiaomi 14 (houji) RAM-bootable Android boot.img v0 for iOS 18 arm64e.
 
-Uses the verified houji v0 layout:
-  kernel  = bootshim.bin + SILICIUM_UEFI-arm64e.fd + houji.dtb  @ 0x10008000
-  ramdisk = 176 MiB HOUJIXNU FAT32 (CRC32 0x0525501f)           @ 0xa8000000
+Matches the real-silicon verified houji v0 layout:
+  kernel  = gzip(bootshim.bin + SILICIUM_UEFI-arm64e.fd) + houji.dtb  @ 0x10008000
+  ramdisk = 176 MiB HOUJIXNU FAT32 (CRC32 0x0525501f)                 @ 0xa8000000
   tags    = 0x10000100, page_size = 2048
+  FAT32   = /EFI/UniXNU/unixnu.toml + /EFI/UniXNU/Payloads/kernel.macho{,.adt,.trustcache,.vroot,.gpuaddon}
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import importlib.util
 import os
-import shutil
 import struct
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 
-from fix_houji_payload_crc import EXPECTED_SIZE, solve_serial, SERIAL_OFFSET, EXPECTED_CRC
-import zlib
+_crc_path = Path(__file__).resolve().parent / "fix-houji-payload-crc.py"
+_spec = importlib.util.spec_from_file_location("fix_houji_payload_crc", _crc_path)
+assert _spec and _spec.loader
+_crc_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_crc_mod)
+EXPECTED_SIZE = _crc_mod.EXPECTED_SIZE
+EXPECTED_CRC = _crc_mod.EXPECTED_CRC
+SERIAL_OFFSET = _crc_mod.SERIAL_OFFSET
+solve_serial = _crc_mod.solve_serial
 
 
 def pack_bootimg_v0(kernel: bytes, ramdisk: bytes) -> bytes:
@@ -59,12 +69,14 @@ def main() -> int:
     p.add_argument("--fd", type=Path, required=True, help="SILICIUM_UEFI-arm64e.fd")
     p.add_argument("--dtb", type=Path, required=True, help="houji.dtb")
     p.add_argument("--kernel", type=Path, required=True, help="prelinked iOS 18 arm64e kernel.macho")
-    p.add_argument("--adt", type=Path, required=True, help="houji D73AP ADT")
-    p.add_argument("--trust-cache", type=Path, default=None)
-    p.add_argument("--root-policies", type=Path, default=None)
+    p.add_argument("--adt", type=Path, required=True, help="houji D73AP ADT -> Payloads/kernel.macho.adt")
+    p.add_argument("--trust-cache", type=Path, default=None, help="v2 TrustCache bundle -> Payloads/kernel.macho.trustcache")
+    p.add_argument("--root-policies", type=Path, default=None, help="VROOTB01 bundle -> Payloads/kernel.macho.vroot")
+    p.add_argument("--gpu-addon", type=Path, default=None, help="NGPUADD2 bundle -> Payloads/kernel.macho.gpuaddon")
     p.add_argument("--data-ramdisk", type=Path, default=None)
     p.add_argument("--args", default="-v debug=0x14e cpus=8 smp=1 smp-gic=1 armcpu-self-ipi=1 wdt=-1 amfi_get_out_of_my_way=1 cs_integrity_skip=1 cs_blob_lax=1 serial=3")
-    p.add_argument("--title", default="Xiaomi 14 iOS 18.6.2 (22G100 arm64e)")
+    p.add_argument("--ui-title", default="Xiaomi 14 (houji) - iOS 18.6.2 (22G100 arm64e)")
+    p.add_argument("--title", default="iOS 18.6.2 (22G100 arm64e)")
     p.add_argument("--timeout", type=int, default=5)
     p.add_argument("-o", "--output", type=Path, required=True)
     args = p.parse_args()
@@ -75,33 +87,61 @@ def main() -> int:
         env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
         sectors = EXPECTED_SIZE // 512
         subprocess.run(["mformat", "-C", "-F", "-T", str(sectors), "-v", "HOUJIXNU", "-i", str(fat), "::"], env=env, check=True)
-        subprocess.run(["mmd", "-i", str(fat), "::/Darwin"], env=env, check=True)
-        subprocess.run(["mcopy", "-i", str(fat), str(args.kernel), "::/Darwin/kernel.macho"], env=env, check=True)
-        subprocess.run(["mcopy", "-i", str(fat), str(args.adt), "::/Darwin/houji.adt"], env=env, check=True)
+        for d in ("::/EFI", "::/EFI/UniXNU", "::/EFI/UniXNU/Payloads"):
+            subprocess.run(["mmd", "-i", str(fat), d], env=env, check=True)
+
+        subprocess.run(["mcopy", "-i", str(fat), str(args.kernel), "::/EFI/UniXNU/Payloads/kernel.macho"], env=env, check=True)
+        subprocess.run(["mcopy", "-i", str(fat), str(args.adt), "::/EFI/UniXNU/Payloads/kernel.macho.adt"], env=env, check=True)
+        if args.trust_cache:
+            subprocess.run(["mcopy", "-i", str(fat), str(args.trust_cache), "::/EFI/UniXNU/Payloads/kernel.macho.trustcache"], env=env, check=True)
+        if args.root_policies:
+            subprocess.run(["mcopy", "-i", str(fat), str(args.root_policies), "::/EFI/UniXNU/Payloads/kernel.macho.vroot"], env=env, check=True)
+        if args.gpu_addon:
+            subprocess.run(["mcopy", "-i", str(fat), str(args.gpu_addon), "::/EFI/UniXNU/Payloads/kernel.macho.gpuaddon"], env=env, check=True)
 
         lines = [
+            "version = 1",
+            "[boot]",
             f"timeout = {args.timeout}",
-            "",
+            'default = "ios18"',
+            "rotate = 0",
+            "fallback_timeout = 0",
+            "[kits]",
+            "autoload = false",
+            "[ui]",
+            f'title = "{args.ui_title}"',
             "[[entry]]",
+            'id = "ios18"',
             f'title = "{args.title}"',
             'type = "xnu"',
-            'path = "Darwin/kernel.macho"',
-            'device_tree = "Darwin/houji.adt"',
+            'path = "Payloads/kernel.macho"',
             f'args = "{args.args}"',
         ]
-        if args.trust_cache:
-            subprocess.run(["mcopy", "-i", str(fat), str(args.trust_cache), "::/Darwin/trustcache.im4p"], env=env, check=True)
-            lines.append('trust_cache = "Darwin/trustcache.im4p"')
-        if args.root_policies:
-            subprocess.run(["mcopy", "-i", str(fat), str(args.root_policies), "::/Darwin/policies.vroot"], env=env, check=True)
-            lines.append('root_policies = "Darwin/policies.vroot"')
         if args.data_ramdisk:
-            subprocess.run(["mcopy", "-i", str(fat), str(args.data_ramdisk), "::/Darwin/data.dmg"], env=env, check=True)
-            lines.append('ramdisk = "Darwin/data.dmg"')
+            subprocess.run(["mcopy", "-i", str(fat), str(args.data_ramdisk), "::/EFI/UniXNU/Payloads/data.dmg"], env=env, check=True)
+            lines.append('ramdisk = "Payloads/data.dmg"')
+
+        lines.extend([
+            "",
+            "[[entry]]",
+            'id = "reset"',
+            'title = "Reboot"',
+            'type = "action"',
+            'action = "reset"',
+            "",
+            "[[entry]]",
+            'id = "shutdown"',
+            'title = "Shutdown"',
+            'type = "action"',
+            'action = "shutdown"',
+        ])
 
         cfg = td_p / "unixnu.toml"
         cfg.write_text("\n".join(lines) + "\n")
-        subprocess.run(["mcopy", "-i", str(fat), str(cfg), "::/unixnu.toml"], env=env, check=True)
+        subprocess.run(["mcopy", "-i", str(fat), str(cfg), "::/EFI/UniXNU/unixnu.toml"], env=env, check=True)
+
+        # Print FAT directory contents for verification
+        subprocess.run(["mdir", "-/", "-i", str(fat), "::"], env=env, check=True)
 
         ramdisk = bytearray(fat.read_bytes())
         assert len(ramdisk) == EXPECTED_SIZE
@@ -109,11 +149,12 @@ def main() -> int:
         struct.pack_into("<I", ramdisk, SERIAL_OFFSET, serial)
         assert (zlib.crc32(ramdisk) & 0xFFFFFFFF) == EXPECTED_CRC
 
-    uefi_kernel = args.bootshim.read_bytes() + args.fd.read_bytes() + args.dtb.read_bytes()
+    uefi_gz = gzip.compress(args.bootshim.read_bytes() + args.fd.read_bytes(), compresslevel=9, mtime=0)
+    uefi_kernel = uefi_gz + args.dtb.read_bytes()
     bootimg = pack_bootimg_v0(uefi_kernel, bytes(ramdisk))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(bootimg)
-    print(f"PASS: {args.output} ({len(bootimg)} B) sha256={hashlib.sha256(bootimg).hexdigest()} timeout={args.timeout}s")
+    print(f"PASS: {args.output} ({len(bootimg)} B, ksz={len(uefi_kernel)}, rsz={len(ramdisk)}) sha256={hashlib.sha256(bootimg).hexdigest()} timeout={args.timeout}s")
     return 0
 
 

@@ -1,7 +1,9 @@
-SM8650 (houji) arm64e early boot safety & 22G100 fileset layout fit:
+SM8650 (houji) arm64e early boot safety, SMP MPIDR affinity, & 22G100 fileset layout fit:
 - Expand 4 KiB BOOTSTRAP_TABLE_SIZE from 16 to 22 pages for 8 GiB DRAM window.
 - Include <arm/caches_internal.h> and flush cpu_ttep to PoC in arm_vm_init for secondary cores started with MMU off.
 - Define arm64_platform_sleep_hook (NULL) so ArmCpu's weak_import links cleanly on arm64e.
+- Map segTEXTB without ARM64_GRANULE_ALLOW_HINT so 4 KiB arm_vm_prot_finalize(__PRELINK_TEXT) does not hit the arm_vm_init.c:1106 ARM_PTE_HINT assertion.
+- Mask MPIDR_EL1 with 0xFFFF in start.s reset_vector for BCM2837 because SM8650 encodes CPU numbers in Aff1 (0x0000..0x0700).
 - Place DEVELOPMENT __assert descriptors in __DATA,__assert (230 KiB headroom) so __DATA_CONST + __LASTDATA_CONST fits cleanly in 22G100's 0xff090 front slot before the first retained kext.
 
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
@@ -38,6 +40,15 @@ index 52feebb..8b7f221 100644
  #if __ARM_KERNEL_PROTECT__
  /*
   * If we want to support __ARM_KERNEL_PROTECT__, we need a sufficient amount of
+@@ -1430,7 +1433,7 @@
+ 	 *
+ 	 * TEXT segment contains mach headers and other non-executable data. This will become RONX later.
+ 	 */
+-	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	/* Can DATACONST start out and stay RNX?
+ 	 * NO, stuff in this segment gets modified during startup (viz. mac_policy_init()/mac_policy_list)
 @@ -2000,6 +2003,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 */
  	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
@@ -46,6 +57,21 @@ index 52feebb..8b7f221 100644
  	bzero(cpu_tte, ARM_PGBYTES);
  	avail_end = gPhysBase + mem_size;
  	assert(!(avail_end & PAGE_MASK));
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 1111111..2222222 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,8 +145,8 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++#if HAS_CLUSTER || defined(BCM2837)
++	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1 (SM8650 numbers cores in Affinity1)
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
 diff --git a/osfmk/kern/assert.h b/osfmk/kern/assert.h
 index fcbeeb9..b988946 100644
 --- a/osfmk/kern/assert.h

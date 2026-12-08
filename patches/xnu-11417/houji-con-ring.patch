@@ -1,0 +1,75 @@
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index ea0c1d4..a646263 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1227,9 +1227,60 @@ gc_update_color(int color, boolean_t fore)
+ 	gc_ops.update_color(color, fore);
+ }
+ 
++/*
++ * HOUJI: capture every video-console byte into a dynamically allocated ring
++ * (zero static __DATA BSS overhead for 22G100 fileset front-slot fit).
++ */
++#define HOUJI_CON_RING_SIZE (4 * 1024 * 1024)
++char *unixnu_con_ring_buf;
++volatile uint32_t unixnu_con_ring_pos;
++volatile uint64_t unixnu_con_ring_total;
++
++void houji_con_ring_info(char **buf, uint32_t *size, uint32_t *pos,
++    uint64_t *total);
++
++void
++houji_con_ring_info(char **buf, uint32_t *size, uint32_t *pos, uint64_t *total)
++{
++	if (buf) *buf = unixnu_con_ring_buf;
++	if (size) *size = unixnu_con_ring_buf ? HOUJI_CON_RING_SIZE : 0;
++	if (pos) *pos = unixnu_con_ring_pos;
++	if (total) *total = unixnu_con_ring_total;
++}
++
++static inline void
++houji_con_ring_putc(char c)
++{
++	char *ring = unixnu_con_ring_buf;
++	if (!ring) {
++		return;
++	}
++	uint32_t pos = unixnu_con_ring_pos;
++
++	ring[pos] = c;
++	unixnu_con_ring_pos = (pos + 1) & (HOUJI_CON_RING_SIZE - 1);
++	unixnu_con_ring_total++;
++}
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++	houji_con_ring_putc(c);
++
++	/* HOUJI: while the boot UI owns the panel, keep kernel text in msgbuf. */
++	{
++		extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++		static int houji_bootui = -1;
++		if (houji_bootui < 0) {
++			uint32_t on = 0;
++			PE_parse_boot_argn("houji-bootui", &on, sizeof(on));
++			houji_bootui = (on != 0);
++		}
++		if (houji_bootui) {
++			return;
++		}
++	}
++
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
+@@ -3064,6 +3115,9 @@ vcattach(void)
+ 	gc_graphics_boot = FALSE;
+ 	gc_desire_text = TRUE;
+ 	disableConsoleOutput = FALSE;
++	if (!unixnu_con_ring_buf) {
++		unixnu_con_ring_buf = kalloc_data(HOUJI_CON_RING_SIZE, Z_WAITOK | Z_ZERO);
++	}
+ 
+ #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
+ 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;

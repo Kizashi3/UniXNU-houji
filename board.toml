@@ -21,6 +21,7 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "build-houji-source-storage.py",
 ]
 
 [device_tree]
@@ -46,6 +47,9 @@ kernel_args = [
   "amfi_get_out_of_my_way=1",
   "cs_integrity_skip=1",
   "cs_blob_lax=1",
+  "native-ufs-root=1",
+  "sheng-log=1",
+  "houji-rootauth-skip=1",
   "serial=3",
 ]
 
@@ -67,3 +71,6 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "ios-18.6.2-22G100" = "houji_ios18_defconfig"
+
+[adt.defaults.u32]
+vmm-present = 1

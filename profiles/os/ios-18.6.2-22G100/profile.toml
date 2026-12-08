@@ -31,10 +31,10 @@
 "slide" = "-0x1000000"
 # AMFI kmod_start (0xfffffff0091bf4b4) is a null __realmain trampoline in 22G100;
 # the kernel patch calls _initializeAppleMobileFileIntegrity() before MAC lockdown.
-"early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff0091b3e8c"
+"early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff0091b469c"
 # Bring-up: match against the symbol-bearing RELEASE LTO build of xnu-11417.140.69
 # (scripts/build-fileset-release-reference.py --lto) and report/stub any remaining gaps.
-"extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--allow-missing"]
+"extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"]
 "roots" = [
     "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
     "com.apple.driver.AppleARMPlatform",

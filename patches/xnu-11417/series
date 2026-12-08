@@ -75,3 +75,8 @@ arm64-memorystatus-idle-warn.patch
 arm64-ui-critical-tg-ageout.patch
 native-pac-qarma-fpac.patch
 houji-arm64e-sm8650-boot.patch
+houji-video-console.patch
+houji-con-ring.patch
+houji-msgbuf-16m.patch
+houji-persistent-early-log.patch
+houji-source-storage-hook.patch
