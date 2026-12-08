@@ -176,7 +176,7 @@ worker(void *, wait_result_t)
 		for (unsigned i = 0; i < 5u; ++i) {
 			if (gGroups[i].temperature >= 550) { allCool = false; break; }
 		}
-		IOSleep((houji_panel_is_blank() && allCool) ? 500u : 100u);
+		IOSleep((houji_panel_is_blank() && allCool) ? 1000u : 100u);
 	}
 }
 
@@ -426,7 +426,7 @@ worker(void *, wait_result_t)
 				thermal = 1u;
 			}
 			if (blank && w.n > 2u) {
-				const unsigned bCap = (w.n * 9u + 19u) / 20u;   // ~45% cap while display is off
+				const unsigned bCap = (w.n * 3u + 9u) / 10u;   // ~30% cap while display is off
 				if (bCap >= 1u && bCap < thermal) {
 					thermal = bCap;
 				}
@@ -482,7 +482,7 @@ worker(void *, wait_result_t)
 		for (unsigned id = 0; allFloor && id < kDomains; ++id) {
 			if (gDom[id].cur != 0u || gDom[id].load >= 150u) allFloor = false;
 		}
-		cpuSleepMs = allFloor ? 100u : 20u;
+		cpuSleepMs = allFloor ? (bigOff ? 250u : 100u) : 20u;
 	}
 }
 
@@ -681,9 +681,10 @@ hotplugWorker(void *, wait_result_t)
 		IOLog("HOUJI-HOTPLUG: disabled by boot-arg houji-cpu-hotplug=0\n");
 		return;
 	}
+	const int minCpu = (en == 2u) ? 2 : 1;
 	IOSleep(15000);
 	houji_cpu_hotplug_set_enabled(1);
-	IOLog("HOUJI-HOTPLUG: armed (blank>=3s -> PSCI CPU_OFF cpu2..7; wake -> PSCI CPU_ON)\n");
+	IOLog("HOUJI-HOTPLUG: armed (blank>=3s -> PSCI CPU_OFF cpu%d..7; wake -> PSCI CPU_ON)\n", minCpu);
 
 	uint32_t offlineMask = 0u;
 	uint64_t blankSinceNs = 0ULL;
@@ -698,7 +699,7 @@ hotplugWorker(void *, wait_result_t)
 				const uint64_t t0 = nowUs();
 				uint32_t brought = 0u;
 				int lastErr = 0;
-				for (int c = 2; c <= 7; ++c) {
+				for (int c = minCpu; c <= 7; ++c) {
 					if (!(offlineMask & (1u << c))) continue;
 					const int rc = houji_cpu_online(c);
 					if (rc == 0) {
@@ -709,7 +710,7 @@ hotplugWorker(void *, wait_result_t)
 						++failCount;
 					}
 				}
-				if (offlineMask == 0u) {
+				if ((offlineMask & 0xfcu) == 0u) {
 					__atomic_store_n(&gBigCoresOffline, 0u, __ATOMIC_RELEASE);
 				}
 				++onCycles;
@@ -734,7 +735,7 @@ hotplugWorker(void *, wait_result_t)
 			const uint64_t t0 = nowUs();
 			bool aborted = false;
 			int lastErr = 0;
-			for (int c = 7; c >= 2; --c) {
+			for (int c = 7; c >= minCpu; --c) {
 				if (houji_panel_is_blank() == 0 ||
 				    __atomic_load_n(&gHotplugEarlyWake, __ATOMIC_ACQUIRE) != 0u) {
 					aborted = true;
@@ -752,7 +753,7 @@ hotplugWorker(void *, wait_result_t)
 			if (aborted) {
 				continue;
 			}
-			if (offlineMask == 0xfcu) {
+			if ((offlineMask & 0xfcu) == 0xfcu) {
 				__atomic_store_n(&gBigCoresOffline, 1u, __ATOMIC_RELEASE);
 			}
 			++offCycles;
@@ -873,7 +874,7 @@ worker(void *, wait_result_t)
 	uint64_t idleAt = lastUs;
 	uint64_t wakeUntil = 0, touchWakeUntil = 0, lastTouchBurst = 0;
 	uint64_t lastSubmits = houji_gpu_submit_activity();
-	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0, ifpcTotalNs = 0;
+	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0, ifpcCount = 0;
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
@@ -907,12 +908,8 @@ worker(void *, wait_result_t)
 		if (haveIfpcCtr && readIfpcXo(&curIfpc)) {
 			const uint64_t dIfpc = curIfpc - lastIfpc;
 			lastIfpc = curIfpc;
-			if (dIfpc <= us * 192ULL / 10ULL + 19200ULL) {
-				uint64_t ifpcNs = dIfpc * 625ULL / 12ULL;
-				if (ifpcNs > ns) {
-					ifpcNs = ns;
-				}
-				ifpcTotalNs += ifpcNs;
+			if (dIfpc < 1000000ULL) {
+				ifpcCount += dIfpc;
 			}
 		}
 		winNs += ns;
@@ -1017,15 +1014,15 @@ worker(void *, wait_result_t)
 			(void)nx769j_gpu::gmuReadCore(0x50ecu, &pwrSt);
 			(void)nx769j_gpu::gmuReadCore(0x9315u, &rintSt);
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-ms=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u gx=%x pwr=%x ri=%x\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-cnt=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u gx=%x pwr=%x ri=%x\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
 			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
-			    (unsigned long long)(ifpcTotalNs / 1000000ULL), (unsigned long long)(atMaxNs / 1000000ULL),
+			    (unsigned long long)ifpcCount, (unsigned long long)(atMaxNs / 1000000ULL),
 			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
 			    gxSt, pwrSt, rintSt);
 		}
-		gpuSleepMs = (blank && level == 1u && bwZeroed && gpuIdleForBw) ? 100u : 20u;
+		gpuSleepMs = (blank && level == 1u && bwZeroed && gpuIdleForBw) ? 500u : 20u;
 	}
 }
 

@@ -1,7 +1,26 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1508,7 +1508,8 @@
+@@ -1461,6 +1461,18 @@
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++	if (uap->rval == 92 && p->p_comm[0] == 'l' && strcmp(p->p_comm, "lskdd") == 0) {
++		uint32_t pace_sec = 30u;
++		PE_parse_boot_argn("houji-lskdd-pace", &pace_sec, sizeof(pace_sec));
++		if (pace_sec > 0u) {
++			if (pace_sec > 120u) {
++				pace_sec = 120u;
++			}
++			struct timespec ts = { .tv_sec = (time_t)pace_sec, .tv_nsec = 0 };
++			(void)msleep(p, NULL, PWAIT | PCATCH, "houji_lskdd_pace", &ts);
++		}
++	}
++
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+@@ -1508,7 +1520,8 @@
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
  	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
  	 */
@@ -11,7 +30,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
  		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
  	}
-@@ -1892,6 +1893,19 @@
+@@ -1892,6 +1905,19 @@
  	task_t task = proc_task(p);
  
  

@@ -2520,7 +2520,7 @@ houjiTouchBitBang(void)
 			}
 			quietPolls = 250u;
 			idleTick = 0;
-			IOSleep(100);
+			IOSleep(250);
 			continue;
 		}
 		const bool isIdleMode = (quietPolls >= 250u) && !lastDown && !nativeDown;

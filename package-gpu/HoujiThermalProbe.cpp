@@ -18,6 +18,7 @@ void thread_deallocate(thread_t thread);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 uint64_t houji_cpu_idle_mach(int cpu);
+int houji_panel_is_blank(void);
 int32_t houji_battery_temperature_mc(void);
 void houji_thermal_hid_stats(uint32_t *published, uint64_t *reads);
 void houji_thermal_probe_start(void);
@@ -322,7 +323,7 @@ worker(void *, wait_result_t)
 			prevLevel = level;
 			logReport(sample + 1u, battMc, periodic);
 		}
-		IOSleep(gPeriodMs);
+		IOSleep((houji_panel_is_blank() && level == HOUJI_TL_NOMINAL) ? (gPeriodMs * 4u) : gPeriodMs);
 	}
 }
 

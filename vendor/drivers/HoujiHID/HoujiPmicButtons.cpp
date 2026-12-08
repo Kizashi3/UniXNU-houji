@@ -193,7 +193,7 @@ void sampleKeys(void *, wait_result_t)
                     reported = state;
                 }
             }
-            IOSleep((houji_panel_is_blank() && state == 0u && reported == 0u) ? (kPeriodMs * 2u) : kPeriodMs);
+            IOSleep((houji_panel_is_blank() && state == 0u && reported == 0u) ? (kPeriodMs * 3u) : kPeriodMs);
         }
         if (reported && houji_native_touch_consumer_report(0) != kIOReturnSuccess) {
             IOLog("HOUJI-PMICBTN: final key release failed\n");

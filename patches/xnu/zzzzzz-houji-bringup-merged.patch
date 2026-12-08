@@ -120,7 +120,7 @@ index c69d246..59fe55e 100644
 +int
 +houji_cpu_offline(int cpu)
 +{
-+	if (cpu < 2 || cpu > ((int)machine_info.logical_cpu_max - 1)) {
++	if (cpu < 1 || cpu > ((int)machine_info.logical_cpu_max - 1)) {
 +		return -1;
 +	}
 +	processor_t p = cpu_to_processor(cpu);
@@ -136,7 +136,7 @@ index c69d246..59fe55e 100644
 +int
 +houji_cpu_online(int cpu)
 +{
-+	if (cpu < 2 || cpu > ((int)machine_info.logical_cpu_max - 1)) {
++	if (cpu < 1 || cpu > ((int)machine_info.logical_cpu_max - 1)) {
 +		return -1;
 +	}
 +	processor_t p = cpu_to_processor(cpu);

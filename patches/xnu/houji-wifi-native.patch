@@ -194,7 +194,7 @@ new file mode 100644
 index 0000000..aa7b16b
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1468 @@
+@@ -0,0 +1,1484 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -315,7 +315,7 @@ index 0000000..aa7b16b
 +    IO80211Interface *service;unsigned stopping,worker_running;
 +    const char *error_domain,*operation;unsigned pci_trace,smmu_last_offset,smmu_last_value,smmu_seen,debug_wait;
 +    unsigned mhi_last_offset,mhi_last_value,mhi_seen;
-+    uint64_t last_full_scan_ms,last_sweep_start_ms,auth_since_ms,last_scan_done_ms;
++    uint64_t last_full_scan_ms,last_sweep_start_ms,auth_since_ms,last_scan_done_ms,blank_since_ms;
 +    unsigned ps_boot_enabled,scan_pace_ms,scan_paced_count;
 +    unsigned msi_boot_enabled,m2_boot_enabled,l1ss_boot_enabled,dwc_msi_attached,mhi_pm_enabled,mhi_wake_held,aspm_enabled,l11_enabled;
 +    volatile uint32_t msi_irqs,msi_seen_mask,msi_pending,msi_spurious;
@@ -1019,7 +1019,7 @@ index 0000000..aa7b16b
 +        r->translation.check_offset,r->translation.check_value,r->translation.check_expected);
 +    if(e)return e;
 +    r->error_domain="WIFI_SETUP";r->operation="msi-sink";
-+    r->msi_boot_enabled=1u;r->m2_boot_enabled=0u;r->l1ss_boot_enabled=0u;r->ps_boot_enabled=0u;r->mhi_wake_held=1u;
++    r->msi_boot_enabled=1u;r->m2_boot_enabled=0u;r->l1ss_boot_enabled=0u;r->ps_boot_enabled=2u;r->mhi_wake_held=1u;
 +    (void)PE_parse_boot_argn("houji-wifi-msi",&r->msi_boot_enabled,sizeof(r->msi_boot_enabled));
 +    (void)PE_parse_boot_argn("houji-wifi-m2",&r->m2_boot_enabled,sizeof(r->m2_boot_enabled));
 +    (void)PE_parse_boot_argn("houji-wifi-l1ss",&r->l1ss_boot_enabled,sizeof(r->l1ss_boot_enabled));
@@ -1289,7 +1289,7 @@ index 0000000..aa7b16b
 +        IOLockUnlock(r->lock);
 +        gn_deliver(r);
 +        unsigned sleep_ms=5;
-+        if(idle_ticks>=40)sleep_ms=(houji_panel_is_blank()&&r->mhi_pm_enabled&&r->mhi.in_m2)?250u:((r->station.phase==GWT_IDLE)?50u:(houji_panel_is_blank()?50u:25u));
++        if(idle_ticks>=40)sleep_ms=(houji_panel_is_blank()&&r->mhi_pm_enabled&&r->mhi.in_m2)?250u:(houji_panel_is_blank()?120u:((r->station.phase==GWT_IDLE)?50u:25u));
 +        else if(idle_ticks>=8)sleep_ms=(r->station.phase==GWT_IDLE)?25u:10u;
 +        gw_wait_ms(r,sleep_ms);
 +    }
@@ -1647,6 +1647,22 @@ index 0000000..aa7b16b
 +    struct gwi_cursor next_cursor=cursor;
 +    size_t used=out;IOReturn result=provider->query(q,buffer,&used,&next_cursor);
 +    if(trace<=256)printf("HOUJI UC: ret=%#x used=%zu\n",(unsigned)result,used);
++    if(houji_panel_is_blank()) {
++        static uint64_t uc_b_t0;static unsigned uc_b_tot,uc_b_type[8],uc_b_set[8],uc_b_rc[8],uc_b_cnt[8],uc_b_n;
++        uint64_t tnow=gw_now(NULL);if(!uc_b_t0)uc_b_t0=tnow;
++        uc_b_tot++;unsigned rcode=(unsigned)result&0xffffu,found=0;
++        for(unsigned k=0;k<uc_b_n;k++){if(uc_b_type[k]==q.type && uc_b_set[k]==q.set && uc_b_rc[k]==rcode){uc_b_cnt[k]++;found=1;break;}}
++        if(!found && uc_b_n<8u){uc_b_type[uc_b_n]=q.type;uc_b_set[uc_b_n]=q.set;uc_b_rc[uc_b_n]=rcode;uc_b_cnt[uc_b_n]=1u;uc_b_n++;}
++        if(tnow>=uc_b_t0+60000ULL) {
++            IOLog("HOUJI WIFI UC-BLANK: tot=%u n=%u (%u:%u/%x=%u %u:%u/%x=%u %u:%u/%x=%u %u:%u/%x=%u)\n",
++                uc_b_tot,uc_b_n,
++                uc_b_n>0?uc_b_type[0]:0u,uc_b_n>0?uc_b_set[0]:0u,uc_b_n>0?uc_b_rc[0]:0u,uc_b_n>0?uc_b_cnt[0]:0u,
++                uc_b_n>1?uc_b_type[1]:0u,uc_b_n>1?uc_b_set[1]:0u,uc_b_n>1?uc_b_rc[1]:0u,uc_b_n>1?uc_b_cnt[1]:0u,
++                uc_b_n>2?uc_b_type[2]:0u,uc_b_n>2?uc_b_set[2]:0u,uc_b_n>2?uc_b_rc[2]:0u,uc_b_n>2?uc_b_cnt[2]:0u,
++                uc_b_n>3?uc_b_type[3]:0u,uc_b_n>3?uc_b_set[3]:0u,uc_b_n>3?uc_b_rc[3]:0u,uc_b_n>3?uc_b_cnt[3]:0u);
++            uc_b_t0=tnow;uc_b_tot=0;uc_b_n=0;
++        }
++    }
 +    if(result==kIOReturnSuccess && used>out)result=kIOReturnBadArgument;
 +    if(result==kIOReturnSuccess && used) {
 +        if(a->structureOutputDescriptor){if(a->structureOutputDescriptor->writeBytes(0,buffer,used)!=used)result=kIOReturnBadArgument;}
@@ -7263,7 +7279,7 @@ new file mode 100644
 index 0000000..656290c
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,229 @@
 +/* Worker-only connection scheduling. A live profile is a volatile session
 + * credential, never a disk store. Explicit leave/power-off erases it. */
 +static void gn_forget_profile(houji_wifi_runtime *r) {
@@ -7468,13 +7484,26 @@ index 0000000..656290c
 +            }
 +        }
 +    }
++    unsigned blank_now=(unsigned)(houji_panel_is_blank()!=0);
++    if(!blank_now) {
++        r->blank_since_ms=0;
++        if(r->ps_boot_enabled==2u && r->station.ps_enabled && r->station.phase==GWT_RUN) {
++            if(!gwt_set_powersave(&r->station,0))
++                IOLog("HOUJI WIFI: STA powersave=0 (wake)\n");
++        }
++    } else if(!r->blank_since_ms) {
++        r->blank_since_ms=now;
++    }
 +    if(r->station.phase==GWT_RUN && r->dp.authorized) {
 +        if(!r->auth_since_ms)r->auth_since_ms=now;
-+        if(r->ps_boot_enabled && !r->station.ps_enabled && !r->wmi.scanning && !r->scan_pending &&
-+           !r->join_pending && !r->disconnect_pending && now>=r->auth_since_ms && (now-r->auth_since_ms)>=2000ULL &&
++        unsigned want_ps=(r->ps_boot_enabled==1u) ||
++            (r->ps_boot_enabled==2u && blank_now && r->blank_since_ms && now>=r->blank_since_ms && (now-r->blank_since_ms)>=5000ULL);
++        if(want_ps && !r->station.ps_enabled && !r->wmi.scanning && !r->scan_pending &&
++           !r->join_pending && !r->disconnect_pending && now>=r->auth_since_ms && (now-r->auth_since_ms)>=3000ULL &&
 +           (!r->last_scan_done_ms || (now>=r->last_scan_done_ms && (now-r->last_scan_done_ms)>=3000ULL))) {
 +            if(!gwt_set_powersave(&r->station,1))
-+                IOLog("HOUJI WIFI: STA powersave=1 (inact=%ums)\n",r->station.ps_inact_ms?r->station.ps_inact_ms:25u);
++                IOLog("HOUJI WIFI: STA powersave=1 (%s inact=%ums li=3)\n",
++                    blank_now?"blank":"always",r->station.ps_inact_ms?r->station.ps_inact_ms:25u);
 +        }
 +    } else {
 +        r->auth_since_ms=0;
@@ -7666,7 +7695,7 @@ new file mode 100644
 index 0000000..868a451
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_station.h
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,564 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * WCN7850 station control: Linux v6.12 ath12k wmi.h/wmi.c/mac.c/hw.c.
 + * Legacy 20 MHz, open authentication, PSK or SAE with CCMP-128. The kernel
@@ -7789,16 +7818,24 @@ index 0000000..868a451
 +    if(gwt_send(s,p,sizeof(p)))return GWT_TRANSPORT;
 +    s->active_policy=1;s->ps_enabled=0;return GWT_OK;
 +}
++static inline int gwt_set_listen_interval(struct gwt_state *s,unsigned li) {
++    if(!s || !s->wmi || !s->io || !s->wmi->vdev || !s->wmi->fw_ready || s->wmi->error)return GWT_UNAVAILABLE;
++    uint8_t vp[20];gwt_command(vp,sizeof(vp),0x5008,95);
++    gwq_w32(vp+12,4u);gwq_w32(vp+16,li?li:1u); /* WMI_VDEV_PARAM_LISTEN_INTERVAL */
++    return gwt_send(s,vp,sizeof(vp));
++}
 +static inline int gwt_set_powersave(struct gwt_state *s,unsigned enable) {
 +    if(!s || !s->wmi || !s->io || !s->wmi->vdev || !s->wmi->fw_ready || s->wmi->error)return GWT_UNAVAILABLE;
 +    if(enable) {
 +        uint8_t pp[20];gwt_command(pp,sizeof(pp),0x9002,109);
 +        gwq_w32(pp+12,3u);gwq_w32(pp+16,s->ps_inact_ms?s->ps_inact_ms:25u); /* WMI_STA_PS_PARAM_INACTIVITY_TIME */
 +        if(gwt_send(s,pp,sizeof(pp)))return GWT_TRANSPORT;
++        (void)gwt_set_listen_interval(s,3u);
 +    }
 +    uint8_t p[16];gwt_command(p,sizeof(p),0x9001,108);
 +    gwq_w32(p+12,enable?1u:0u);
 +    if(gwt_send(s,p,sizeof(p)))return GWT_TRANSPORT;
++    if(!enable)(void)gwt_set_listen_interval(s,1u);
 +    s->ps_enabled=enable?1u:0u;return GWT_OK;
 +}
 +static inline int gwt_vdev_command(struct gwt_state *s,unsigned id,unsigned tag) {
@@ -7865,7 +7902,7 @@ index 0000000..868a451
 +}
 +static inline size_t gwt_assoc_frame(struct gwt_state *s,uint8_t p[GWT_ASSOC_MAX]) {
 +    gwt_frame_header(s,p,0);gwq_w16(p+24,(uint16_t)(1|(s->request.security?0x10:0)));
-+    gwq_w16(p+26,1);size_t at=28;p[at++]=0;p[at++]=s->request.bss.ssid_len;
++    gwq_w16(p+26,5);size_t at=28;p[at++]=0;p[at++]=s->request.bss.ssid_len;
 +    gwq_copy(p+at,s->request.bss.ssid,s->request.bss.ssid_len);at+=s->request.bss.ssid_len;
 +    unsigned first=s->rate_count>8?8:s->rate_count;p[at++]=1;p[at++]=(uint8_t)first;
 +    gwq_copy(p+at,s->rates,first);at+=first;
@@ -8130,6 +8167,9 @@ index 0000000..868a451
 +                s->ps_enabled=0;
 +                uint8_t ps[16];gwt_command(ps,sizeof(ps),0x9001,108);
 +                (void)gww_send(s->wmi,s->io,s->wmi->endpoint,ps,sizeof(ps));
++                uint8_t vp[20];gwt_command(vp,sizeof(vp),0x5008,95);
++                gwq_w32(vp+12,4u);gwq_w32(vp+16,1u);
++                (void)gww_send(s->wmi,s->io,s->wmi->endpoint,vp,sizeof(vp));
 +            }
 +            s->stop_stage=1;
 +            struct gwt_channel current={0,0,0};

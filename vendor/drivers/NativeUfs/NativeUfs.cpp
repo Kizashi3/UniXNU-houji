@@ -1517,6 +1517,7 @@ houjiLogWriteSnapshot (uint8_t *buf, uint32_t seq)
 
 extern "C" void houji_zone_top (void);
 extern "C" unsigned long houji_sm_cache_hits (void);
+extern "C" int houji_panel_is_blank (void);
 
 static int houji_fb_test_parsed;
 static int houji_fb_test_on;
@@ -1827,6 +1828,7 @@ houjiLogThread (void *param, wait_result_t wr)
 	if (logMs > 120000u) logMs = 120000u;
 	const uint32_t logEvery = (logMs + 4999u) / 5000u;
 	int warned = 0;
+	bool blankSkipped = false;
 
 	(void) wr;
 	IOLog ("HOUJI-ARGS: %.400s\n", PE_boot_args ());
@@ -1892,7 +1894,12 @@ houjiLogThread (void *param, wait_result_t wr)
 			IOLog ("HOUJI-LOG: window open lba=%llu blocks=%llu\n",
 			    (unsigned long long)first, (unsigned long long)kLogReserveBlocks);
 		}
-		if (seq == 0 || (tick % logEvery) == 0) {
+		const bool isBlank = (houji_panel_is_blank () != 0);
+		const uint32_t effEvery = (isBlank && seq > 0) ? (logEvery * 4u) : logEvery;
+		const bool doFlush = (seq == 0) || ((tick % effEvery) == 0) || (!isBlank && blankSkipped);
+		if (isBlank && seq > 0 && (tick % logEvery) == 0 && !doFlush) blankSkipped = true;
+		if (doFlush) {
+			blankSkipped = false;
 			struct houji_msgbuf *mb = msgbufp;
 			if (mb && mb->msg_bufc && mb->msg_magic == 0x063061 &&
 			    mb->msg_size > 0 && mb->msg_size <= (1 << 23)) {
