@@ -56,3 +56,24 @@ index f09b8ef..c6877ff 100644
  	        break; \
  	}
  
+diff --git a/bsd/kern/uipc_socket.c b/bsd/kern/uipc_socket.c
+--- a/bsd/kern/uipc_socket.c
++++ b/bsd/kern/uipc_socket.c
+@@ -1719,7 +1719,7 @@
+ 					so->so_flags1 |= SOF1_APPROVED_APP_DOMAIN;
+ 				}
+ 				if (necp_set_socket_domain_attributes(so, metadata.domain, metadata.domain_owner)) {
+-					printf("connect() - failed necp_set_socket_domain_attributes");
++					/* Houji p3x-12: quiet routine domain-attribute printf spam */
+ 				}
+ 			}
+ 		}
+@@ -1843,7 +1843,7 @@
+ 					so->so_flags1 |= SOF1_APPROVED_APP_DOMAIN;
+ 				}
+ 				if (necp_set_socket_domain_attributes(so, metadata.domain, metadata.domain_owner)) {
+-					printf("connectx() - failed necp_set_socket_domain_attributes");
++					/* Houji p3x-12: quiet routine domain-attribute printf spam */
+ 				}
+ 			}
+ 		}

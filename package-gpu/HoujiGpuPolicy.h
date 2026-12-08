@@ -99,6 +99,8 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	if (!p->ready) {
 		p->ready = 1u;
 		p->filtered = busy;
+	} else if (busy < p->filtered) {
+		p->filtered = (p->filtered * 2u + busy) / 3u;
 	} else {
 		p->filtered = (p->filtered * 3u + busy) / 4u;
 	}
@@ -109,45 +111,45 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Piecewise GPU target (p3u): below 60% load, target ~64% util so light/medium
-	 * 120 Hz scrolling settles cleanly in 366-680 MHz without trapping at 903 MHz;
-	 * above 60% load or >= 72% busy, scale rapidly (/500ULL, burst 720 MHz, full cap
-	 * at busy >= 86% or queued >= 2 & busy >= 68%) so heavy blur never drops frames. */
-	uint64_t need = (load >= 600u) ? (curKhz * load / 500ULL) : (curKhz * load / 640ULL);
-	if (busy >= 860u || (queued >= 2u && busy >= 680u)) {
+	/* Piecewise GPU target (p3x-12): below 70% load, target ~70% util so normal
+	 * 120 Hz Safari/UI scrolling settles in 366-680 MHz (SVS/NOM) without trapping
+	 * at 903 MHz TURBO_L1; reserve instant 903 MHz jump for true saturation
+	 * (busy >= 90% or queued >= 2 & busy >= 80%) and 680 MHz burst at >= 78%. */
+	uint64_t need = (load >= 700u) ? (curKhz * load / 560ULL) : (curKhz * load / 700ULL);
+	if (busy >= 900u || (queued >= 2u && busy >= 800u)) {
 		need = houjiGpuOppFreqKhz(cap);
-	} else if (busy >= 720u) {
-		uint64_t burst = curKhz * 4ULL / 3ULL;
-		if (burst < 720000ULL) {
-			burst = 720000ULL;
+	} else if (busy >= 780u) {
+		uint64_t burst = curKhz * 5ULL / 4ULL;
+		if (burst < 680000ULL) {
+			burst = 680000ULL;
 		}
 		if (need < burst) {
 			need = burst;
 		}
 	}
-	if (queued >= 2u && busy >= 450u) {
-		need = need * 5ULL / 4ULL;
+	if (queued >= 2u && busy >= 550u) {
+		need = need * 9ULL / 8ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		floor = houjiGpuAtLeast(500000ULL, cap);
+		floor = houjiGpuAtLeast(422000ULL, cap);
 		p->reason = 2u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast(500000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(422000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
 		p->reason = 7u;
 	}
 	if (wake & 1u) {
-		uint64_t khz = curKhz * 3ULL / 2ULL;
-		if (khz < 500000ULL) {
+		uint64_t khz = curKhz * 4ULL / 3ULL;
+		if (khz < 422000ULL) {
+			khz = 422000ULL;
+		} else if (khz > 500000ULL) {
 			khz = 500000ULL;
-		} else if (khz > 578000ULL) {
-			khz = 578000ULL;
 		}
 		const unsigned f = houjiGpuAtLeast(khz, cap);
 		if (f > floor) {
@@ -156,7 +158,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->reason = 3u;
 	}
 	if (queued) {
-		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 578000ULL : 422000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 500000ULL : 366000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
@@ -183,14 +185,14 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	/* Exit high-voltage turbo (> 680 MHz) quickly (hold=3, step=2); keep smooth
-	 * 1-OPP step-down at <= 680 MHz during active scrolling and fast -3 when idle. */
-	const unsigned hold = (cur > 8u) ? 3u : 4u;
+	/* Exit high-voltage turbo (> 680 MHz) briskly (hold=2, step=2 active / 4 idle);
+	 * keep smooth 1-OPP step-down at <= 680 MHz during active scrolling. */
+	const unsigned hold = (cur > 8u) ? 2u : 3u;
 	if (++p->low < hold) {
 		return cur;
 	}
 	p->low = 0u;
-	const unsigned step = (active || queued || touch) ? ((cur > 8u) ? 2u : 1u) : 3u;
+	const unsigned step = (active || queued || touch) ? ((cur > 8u) ? 2u : 1u) : ((cur > 8u) ? 4u : 3u);
 	return (want + step < cur) ? (cur - step) : want;
 }
 #endif

@@ -161,7 +161,7 @@ new file mode 100644
 index 0000000..ec139c2
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,2422 @@
+@@ -0,0 +1,2447 @@
 +#define SWEET 1
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
@@ -212,6 +212,7 @@ index 0000000..ec139c2
 +extern "C" void houji_panel_boot_ui_ready(void);
 +extern "C" int houji_panel_wake_pending(void);
 +extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible);
++extern "C" int houji_panel_is_blank(void);
 +extern "C" void houji_phasegov_tick(void);
 +extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
@@ -473,12 +474,16 @@ index 0000000..ec139c2
 +houjiDblBufWaitTear(volatile uint8_t *mdss, uint32_t mask, bool isDirect, uint64_t t1)
 +{
 +	uint64_t budgetTicks = 0, teGuardTicks = 0, fallbackGuardTicks = 0;
-+	uint64_t napCoarseTicks = 0, napFineTicks = 0;
++	uint64_t napTeTicks = 0, napCoarseTicks = 0, napMidTicks = 0, napFineTicks = 0, napTailTicks = 0, teNearTicks = 0;
 +	nanoseconds_to_absolutetime(20000000ULL, &budgetTicks);
 +	nanoseconds_to_absolutetime(11000000ULL, &teGuardTicks);
 +	nanoseconds_to_absolutetime(2500000ULL, &fallbackGuardTicks);
-+	nanoseconds_to_absolutetime(600000ULL, &napCoarseTicks);
++	nanoseconds_to_absolutetime(1000000ULL, &napTeTicks);
++	nanoseconds_to_absolutetime(800000ULL, &napCoarseTicks);
++	nanoseconds_to_absolutetime(400000ULL, &napMidTicks);
 +	nanoseconds_to_absolutetime(250000ULL, &napFineTicks);
++	nanoseconds_to_absolutetime(100000ULL, &napTailTicks);
++	nanoseconds_to_absolutetime(5500000ULL, &teNearTicks);
 +	const uint64_t deadline = t1 + budgetTicks;
 +	volatile uint32_t *ctlFlush = reinterpret_cast<volatile uint32_t *>(mdss + 0x16018u);
 +	volatile uint32_t *ctlStart = reinterpret_cast<volatile uint32_t *>(mdss + 0x1601cu);
@@ -494,6 +499,9 @@ index 0000000..ec139c2
 +			thread_block(THREAD_CONTINUE_NULL);
 +		} else if (now + napFineTicks < limit) {
 +			assert_wait_deadline((event_t)&gHoujiDb.teSleepEvent, THREAD_UNINT, now + napFineTicks);
++			thread_block(THREAD_CONTINUE_NULL);
++		} else if (now + napTailTicks < limit) {
++			assert_wait_deadline((event_t)&gHoujiDb.teSleepEvent, THREAD_UNINT, now + napTailTicks);
 +			thread_block(THREAD_CONTINUE_NULL);
 +		} else {
 +			IODelay(20);
@@ -535,13 +543,13 @@ index 0000000..ec139c2
 +				} else if (now >= gHoujiDb.lastFlipAbs + fallbackGuardTicks) {
 +					break;
 +				}
-+				sleepAdaptive(cap, napCoarseTicks);
++				sleepAdaptive(cap, (now < gHoujiDb.lastFlipAbs + teNearTicks) ? napTeTicks : napMidTicks);
 +				line = (*tearLine) & 0xffffu;
 +			}
 +		}
 +	}
 +
-+	/* Step 3: Wait for active MDP scanout (wr_ptr < 2670) to finish. */
++	/* Step 3: Wait for active MDP scanout (wr_ptr < 2670) to finish (p3x-12 low-spin). */
 +	uint32_t line = (*tearLine) & 0xffffu;
 +	const bool waited = (line < 2670u);
 +	if (waited && (((*ctlFpa) & mask) != 0u)) {
@@ -552,10 +560,12 @@ index 0000000..ec139c2
 +		if (now >= deadline) {
 +			break;
 +		}
-+		if (line < 1600u) {
++		if (line < 1400u) {
 +			sleepAdaptive(deadline, napCoarseTicks);
-+		} else if (line < 2350u) {
++		} else if (line < 2250u) {
 +			sleepAdaptive(deadline, napFineTicks);
++		} else if (line < 2560u) {
++			sleepAdaptive(deadline, napTailTicks);
 +		} else {
 +			IODelay(20);
 +		}
@@ -569,8 +579,13 @@ index 0000000..ec139c2
 +			uint64_t fcDrainTicks = 0;
 +			nanoseconds_to_absolutetime(1500000ULL, &fcDrainTicks);
 +			const uint64_t fcEnd = mach_absolute_time() + fcDrainTicks;
++			unsigned fcSpins = 0;
 +			while ((*intfFc == gHoujiDb.flipFc) && mach_absolute_time() < fcEnd) {
-+				IODelay(20);
++				if (++fcSpins <= 3u) {
++					IODelay(20);
++				} else {
++					sleepAdaptive(fcEnd, napTailTicks);
++				}
 +			}
 +		}
 +		if (isDirect && gHoujiDb.fpaLive) {
@@ -582,7 +597,9 @@ index 0000000..ec139c2
 +				IODelay(20);
 +			}
 +		}
-+		IODelay(80);
++		/* Yield 100 us instead of busy-spinning IODelay(80) for DSI FIFO drain. */
++		assert_wait_deadline((event_t)&gHoujiDb.teSleepEvent, THREAD_UNINT, mach_absolute_time() + napTailTicks);
++		thread_block(THREAD_CONTINUE_NULL);
 +	}
 +
 +	const uint64_t done = mach_absolute_time();
@@ -1377,7 +1394,7 @@ index 0000000..ec139c2
 +		kern_return_t kr = kernel_thread_start_priority(&AppleCLCD::presentThreadEntry, this, kHoujiPresentPri, &thr);
 +		if (kr == KERN_SUCCESS && thr != THREAD_NULL) {
 +			thread_deallocate(thr);
-+			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d hyb=%u te11=1)\n",
++			IOLog("HOUJI-P3: async present thread started (pri=%d te-pll=%d dpu-scanout=%d vgate=%d hyb=%u te11=1 p3x12=1)\n",
 +			      (int)kHoujiPresentPri, fTePll, fDpuScanout, fDpuVsyncGate, fHybridFenceUs);
 +		} else {
 +			fAsyncPresent = 0;
@@ -1428,16 +1445,24 @@ index 0000000..ec139c2
 +
 +	// Absolute deadlines avoid adding the copy duration to every timer period.
 +	// Skip expired deadlines rather than emitting a burst of stale frames.
++	// While panel is blanked (after boot watchdog armed), pace VSync timer 120Hz -> 20Hz (p3x-12).
++	static int blankPace = -1;
++	if (blankPace < 0) {
++		uint32_t v = 1u;
++		PE_parse_boot_argn("houji-vsync-blank-pace", &v, sizeof(v));
++		blankPace = v ? 1 : 0;
++	}
++	const bool blanked = blankPace && (count > 7200) && (houji_panel_is_blank() != 0);
 +	now = mach_absolute_time();
-+	uint64_t next = fb->fNextVsync + fb->fVsyncPeriod;
-+	if (next <= now) {
++	uint64_t next = blanked ? (now + fb->fVsyncPeriod * 6ULL) : (fb->fNextVsync + fb->fVsyncPeriod);
++	if (!blanked && next <= now) {
 +		uint64_t skipped = (now - next) / fb->fVsyncPeriod + 1;
 +		next += skipped * fb->fVsyncPeriod;
 +		fb->fVsyncCount += skipped;
 +		__atomic_add_fetch(&houji_fb_missed_timer_ticks, skipped, __ATOMIC_RELAXED);
 +	}
 +	/* Phase 3A TE-locked VSync PLL: gently slew software VSync onto real panel VBlank rising edge. */
-+	if (fb->fTePll && fb->fVsyncPeriod > 0) {
++	if (!blanked && fb->fTePll && fb->fVsyncPeriod > 0) {
 +		const uint64_t anchor = __atomic_load_n(&gHoujiDb.lastVblankAbs, __ATOMIC_ACQUIRE);
 +		if (anchor != 0 && now >= anchor && (now - anchor) < fb->fVsyncPeriod * 6ULL) {
 +			const uint64_t period = fb->fVsyncPeriod;

@@ -2505,6 +2505,9 @@ houjiTouchBitBang(void)
 	}
 
 	volatile uint32_t *irq_io = (volatile uint32_t *)(tlmm + 0x1000ULL * 162 + 4);
+	uint32_t touchAttnActive = 1u;
+	PE_parse_boot_argn("houji-touch-attn", &touchAttnActive, sizeof(touchAttnActive));
+	HOUJI_FB_LOG("touch v46: loop start attn-active=%u (p3x-12)", touchAttnActive ? 1u : 0u);
 	unsigned idle = 0, touch = 0, quietPolls = 0, idleTick = 0;
 	unsigned lastFinger = 0, lastX = 0, lastY = 0;
 	bool lastDown = false, nativeDown = false;
@@ -2531,6 +2534,21 @@ houjiTouchBitBang(void)
 			if ((*irq_io & 1u) != 0u) {
 				if ((++idleTick & 31u) != 0u) {
 					doRead = false;
+				}
+			} else {
+				idleTick = 0;
+			}
+		} else if (touchAttnActive) {
+			/* Active / post-touch window (p3x-12): S3910 asserts active-low ATTN (GPIO 162)
+			 * whenever a report is pending. Skip empty 500 Hz SPI bit-bangs while ATTN is HIGH,
+			 * keeping a 16 ms failsafe while finger is down and 32 ms during cooldown. */
+			if ((*irq_io & 1u) != 0u) {
+				const unsigned failMask = (lastDown || nativeDown) ? 7u : 15u;
+				if ((++idleTick & failMask) != 0u) {
+					doRead = false;
+					if (!lastDown && !nativeDown && quietPolls < 250u) {
+						quietPolls++;
+					}
 				}
 			} else {
 				idleTick = 0;

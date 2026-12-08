@@ -3,10 +3,11 @@
 #define HOUJI_DVFS_POLICY_H
 #include <stdint.h>
 
-/* Interaction headroom for houji's four validated EPSS domains (p3u). Keep a
- * 50% big/prime (~1.50-1.65 GHz) and 35% E-core (~800 MHz) floor during active
- * frame rendering, 45% big/prime during touch-only activity, releasing after
- * 8 quiet samples (160 ms) so idle domains settle promptly at factory minimum. */
+/* Interaction headroom for houji's four validated EPSS domains (p3x-12).
+ * Separate active touch/scroll (45% A720 / 30% E-core floor for crisp 120 Hz)
+ * from passive framing (touch=0 cursor/spinner: 30% A720 only when busy >= 150,
+ * 0% E-core), gate Cortex-X4 prime floor on heavy load (>= 300 touch / >= 400
+ * frame), and release after 4 quiet samples (80 ms) so reading/idle settles fast. */
 static inline unsigned
 houjiDvfsInteractiveFloorEx(const uint32_t *khz, unsigned n, unsigned busy,
     bool performance, bool prime, bool touch, bool frame, unsigned *quiet)
@@ -14,21 +15,25 @@ houjiDvfsInteractiveFloorEx(const uint32_t *khz, unsigned n, unsigned busy,
 	if (!n) {
 		return 0;
 	}
-	*quiet = busy < 100u ? (*quiet < 8u ? *quiet + 1u : 8u) : 0u;
-	const bool active = *quiet < 8u;
+	*quiet = busy < 120u ? (*quiet < 4u ? *quiet + 1u : 4u) : 0u;
+	const bool active = *quiet < 4u;
 	unsigned pct = 0u;
 	if (prime) {
-		/* Cortex-X4 prime core (5.9x A520 power): skip forced floor during light
-		 * 120 Hz scrolling when A520/A720 handle the frame; engage immediately on real load. */
-		if (frame && active && busy >= 150u) {
-			pct = 50u;
-		} else if (touch && active && busy >= 120u) {
+		/* Cortex-X4 prime core (5.9x A520 power): pure demand scaling unless genuinely loaded. */
+		if (touch && active && busy >= 300u) {
+			pct = 45u;
+		} else if (frame && active && busy >= 400u) {
 			pct = 45u;
 		}
+	} else if (performance) {
+		if (touch && active) {
+			pct = frame ? 45u : 40u;
+		} else if (frame && active && busy >= 150u) {
+			pct = 30u;
+		}
 	} else {
-		pct = (frame && active) ? (performance ? 50u : 35u) : 0u;
-		if (performance && active && touch && pct < 45u) {
-			pct = 45u;
+		if (touch && frame && active) {
+			pct = 30u;
 		}
 	}
 	unsigned floor = 0u;
@@ -45,10 +50,10 @@ houjiDvfsInteractiveFloor(const uint32_t *khz, unsigned n, unsigned busy,
 	return houjiDvfsInteractiveFloorEx(khz, n, busy, performance, false, touch, frame, quiet);
 }
 
-/* Immediate rise: during active UI (floor > 0), target ~71% util (1.40x) and jump
- * straight to max turbo at busy >= 840 so heavy blur/App Library hits full clocks
- * immediately; when idle (floor == 0), keep cool 1.20x + 2-step burst and faster
- * downshift (hold=3 interactive / 2 idle) to cut unnecessary high-voltage dwell. */
+/* Immediate rise: during active UI (floor > 0), target ~77% util (1.30x) and jump
+ * straight to max turbo at busy >= 880 so heavy blur/App Library hits full clocks
+ * immediately; when idle (floor == 0), keep cool 1.20x + 2-step burst and brisk
+ * downshift (hold=2 interactive / 1 idle) to cut unnecessary high-voltage dwell. */
 static inline unsigned
 houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
     unsigned busy, unsigned floor, unsigned *low)
@@ -66,8 +71,8 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		busy = 1000u;
 	}
 	unsigned want = n - 1u;
-	const unsigned burstThr = floor > 0u ? 840u : 920u;
-	const uint64_t scale = floor > 0u ? 140ULL : 120ULL;
+	const unsigned burstThr = floor > 0u ? 880u : 920u;
+	const uint64_t scale = floor > 0u ? 130ULL : 120ULL;
 	if (busy < burstThr) {
 		const uint64_t need = (uint64_t)khz[cur] * busy * scale / 100000ULL;
 		want = floor;
@@ -93,7 +98,7 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		*low = 0u;
 		return cur;
 	}
-	const unsigned hold = floor > 0u ? 3u : 2u;
+	const unsigned hold = floor > 0u ? 2u : 1u;
 	if (++*low < hold) {
 		return cur;
 	}

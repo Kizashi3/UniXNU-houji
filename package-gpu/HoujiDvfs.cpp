@@ -176,7 +176,7 @@ worker(void *, wait_result_t)
 		for (unsigned i = 0; i < 5u; ++i) {
 			if (gGroups[i].temperature >= 550) { allCool = false; break; }
 		}
-		IOSleep((houji_panel_is_blank() && allCool) ? 1000u : 100u);
+		IOSleep(allCool ? (houji_panel_is_blank() ? 1000u : 250u) : 100u);
 	}
 }
 
@@ -366,7 +366,7 @@ worker(void *, wait_result_t)
 		recent = ((recent << 1) | (nextSubmits != submits ? 1u : 0u)) & 15u;
 		submits = nextSubmits;
 		if (__builtin_popcount(recent) >= 2) {
-			frameUntilNs = curNs + 180000000ULL;
+			frameUntilNs = curNs + 120000000ULL;
 		}
 		const bool framing = curNs < frameUntilNs;
 
@@ -416,7 +416,7 @@ worker(void *, wait_result_t)
 			}
 			unsigned floor = 0u;
 			if (blank) {
-				quiet[id] = 8u;
+				quiet[id] = 4u;
 			} else {
 				floor = houjiDvfsInteractiveFloorEx(w.khz, w.n, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
 			}
@@ -478,11 +478,13 @@ worker(void *, wait_result_t)
 				prevChanges[id] = gDom[id].changes;
 			}
 		}
-		bool allFloor = blank && !boosted && !framing;
+		bool allFloor = !boosted && !framing;
+		const unsigned quietLoadThr = blank ? 150u : 80u;
 		for (unsigned id = 0; allFloor && id < kDomains; ++id) {
-			if (gDom[id].cur != 0u || gDom[id].load >= 150u) allFloor = false;
+			if (bigOff && id != 0u) continue;
+			if (gDom[id].cur != 0u || gDom[id].load >= quietLoadThr) allFloor = false;
 		}
-		cpuSleepMs = allFloor ? (bigOff ? 250u : 100u) : 20u;
+		cpuSleepMs = allFloor ? (blank ? (bigOff ? 250u : 100u) : 40u) : 20u;
 	}
 }
 
@@ -864,7 +866,7 @@ worker(void *, wait_result_t)
 	PE_parse_boot_argn("houji_gpu_bw0", &bw0Arg, sizeof(bw0Arg));
 	bool bwZeroAllowed = (bw0Arg != 0u);
 	bool bwZeroed = false;
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u ifpc=%u; GMU HFI + XO + TSENS p3x\n",
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u ifpc=%u; GMU HFI + XO + TSENS p3x-12\n",
 	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u,
 	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u, nx769j_gpu::gpuIfpcArmed() ? 1u : 0u);
 
@@ -986,7 +988,7 @@ worker(void *, wait_result_t)
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		bool wantZeroBw = bwZeroAllowed && (want == 1u) && gpuIdleForBw && !wake && (blank || policy.quiet >= 10u);
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && gpuIdleForBw && !wake && (blank || policy.quiet >= 8u);
 		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
 			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
@@ -1022,7 +1024,7 @@ worker(void *, wait_result_t)
 			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
 			    gxSt, pwrSt, rintSt);
 		}
-		gpuSleepMs = (blank && level == 1u && bwZeroed && gpuIdleForBw) ? 500u : 20u;
+		gpuSleepMs = (level == 1u && bwZeroed && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 20u;
 	}
 }
 
