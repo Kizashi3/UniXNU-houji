@@ -161,7 +161,7 @@ def main() -> int:
         ]
         if args.data_ramdisk:
             subprocess.run(["mcopy", "-i", str(fat), str(args.data_ramdisk), "::/EFI/UniXNU/Payloads/data.dmg"], env=env, check=True)
-            lines.append('ramdisk = "Payloads/data.dmg"')
+            lines.append('initrd = "Payloads/data.dmg"')
 
         lines.extend([
             "",
