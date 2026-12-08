@@ -425,7 +425,54 @@ def main() -> int:
         "-o", str(exe),
     ])
 
-    run([sys.executable, args.unixnu / "scripts/rust-pac-rewrite.py", exe, link_map, "libnative_metal_v2_ffi_pac.a"])
+    # Patch rust-pac-rewrite.py in temp dir with CFG predecessor lookup (T4) for two-arm diamond
+    # vtable tail-calls (e.g., ldr x3, [x9,#0x18]; cbz w8, arm2; ... br x3; arm2: ... br x3).
+    rpr_patched = out / "rust-pac-rewrite-ios18.py"
+    rpr_src = (args.unixnu / "scripts/rust-pac-rewrite.py").read_text()
+    t4_anchor = "    if cur < sym_start:"
+    t4_code = """    # T4: Second arm of a diamond tail-call whose predecessor block loaded `tracked` via 64-bit ptr load
+    # before branching to `bb_start` (cur + 4). Every incoming branch targeting bb_start must provide ptr_load.
+    if cur >= sym_start and is_ctrl_barrier(read_word(data, cur, vmaddr, fileoff)):
+        bb_start = cur + 4
+        preds = []
+        for scan in range(sym_start, bb_start, 4):
+            sw = read_word(data, scan, vmaddr, fileoff)
+            tgt = None
+            if (sw & 0xFC000000) == 0x14000000:
+                tgt = scan + (_sxt(sw & 0x3FFFFFF, 26) << 2)
+            elif (sw & 0xFF000010) == 0x54000000 or (sw & 0x7E000000) == 0x34000000:
+                tgt = scan + (_sxt((sw >> 5) & 0x7FFFF, 19) << 2)
+            elif (sw & 0x7E000000) == 0x36000000:
+                tgt = scan + (_sxt((sw >> 5) & 0x3FFF, 14) << 2)
+            if tgt == bb_start:
+                preds.append(scan)
+        if preds:
+            all_ok = True
+            for pred_pc in preds:
+                pcur, psteps, ptrk, found_ld = pred_pc - 4, 0, tracked, False
+                while pcur >= sym_start and psteps < max_lookback:
+                    pw = read_word(data, pcur, vmaddr, fileoff)
+                    if is_ctrl_barrier(pw):
+                        break
+                    if is_64bit_ptr_load(pw, ptrk):
+                        found_ld = True
+                        break
+                    pmv = decode_mov_reg(pw)
+                    if pmv is not None and pmv[0] == ptrk:
+                        ptrk = pmv[1]; pcur -= 4; psteps += 1; continue
+                    if not is_definitely_non_writing(pw, ptrk):
+                        break
+                    pcur -= 4; psteps += 1
+                if not found_ld:
+                    all_ok = False
+                    break
+            if all_ok:
+                return 'cfg_ptr_load'
+
+    if cur < sym_start:"""
+    assert t4_anchor in rpr_src, "T4 anchor not found in rust-pac-rewrite.py"
+    rpr_patched.write_text(rpr_src.replace(t4_anchor, t4_code, 1))
+    run([sys.executable, rpr_patched, exe, link_map, "libnative_metal_v2_ffi_pac.a"])
     run(["strip", "-x", exe])
 
     (bundle / "Info.plist").write_bytes(plistlib.dumps({
