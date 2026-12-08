@@ -7,6 +7,7 @@
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
+#include <vm/pmap.h>
 #include <sys/param.h>
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 #include "verified_root.h"
@@ -2899,7 +2900,6 @@ static int gChunks;
 
 extern "C" uint32_t crc32 (uint32_t crc, const void *buf, size_t size);
 extern "C" unsigned long gPhysBase, gPhysSize, gVirtBase;
-#include <vm/pmap.h>
 
 extern "C" void
 native_ufs_fill_report (void)
