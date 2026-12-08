@@ -85,3 +85,17 @@ index fcbeeb9..b988946 100644
  
  /*!
   * @abstract
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -131,8 +131,8 @@ extern volatile struct xnu_hw_shmem_dbg_command_info *hwsd_info;
+ 
+ #if CONFIG_XNUPOST
+ #include <tests/xnupost.h>
+-extern int vsnprintf(char *, size_t, const char *, va_list);
+ #endif
++extern int vsnprintf(char *, size_t, const char *, va_list);
+ 
+ #if CONFIG_CSR
+ #include <sys/csr.h>
