@@ -112,4 +112,15 @@ houji_thermal_hid_stats(uint32_t *published, uint64_t *reads)
 	if (published) *published = 0;
 	if (reads) *reads = 0;
 }
+
+__attribute__((weak)) uint32_t
+native_gpu_trace_snapshot(void *, uint32_t)
+{
+	return 0;
+}
+
+__attribute__((weak)) void
+native_adreno_submit_rejected(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+}
 }
