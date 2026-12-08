@@ -94,7 +94,7 @@ jobs:
           path: |
             mesa-src
             mesa-build-ios18
-          key: houji-ios18-mesa-ir3-${{ env.MESA_COMMIT }}-v1
+          key: houji-ios18-mesa-ir3-${{ env.MESA_COMMIT }}-v2
 
       - name: Fetch pinned Mesa 85fda3b36405 sparse tree and apply Darwin/IR3 patches
         if: steps.mesa-cache.outputs.cache-hit != 'true'
@@ -102,43 +102,11 @@ jobs:
           mkdir -p mesa-src
           git -C mesa-src init
           git -C mesa-src remote add origin https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
-          git -C mesa-src config core.sparseCheckout true
-          sed 's/^ *//' <<'EOF' > mesa-src/.git/info/sparse-checkout
-          /*
-          !/*/*
-          /bin/
-          /include/
-          /build-support/
-          /subprojects/
-          /src/compiler/
-          /src/freedreno/
-          /src/util/
-          /src/c11/
-          /src/getopt/
-          /src/gtest/
-          /src/gallium/include/
-          /src/gallium/auxiliary/util/
-          /src/gallium/auxiliary/nir/
-          /src/gallium/auxiliary/tgsi/
-          /src/loader/
-          /src/mesa/main/
-          /src/android_stub/
-          /src/amd/common/
-          /src/amd/vulkan/bvh/
-          /src/amd/vulkan/tools/
-          /src/tool/
-          /src/virtio/virtio-gpu/
-          /src/gallium/frontends/
-          /src/gallium/drivers/llvmpipe/
-          /src/vulkan/runtime/bvh/
-          /src/mesa/program/
-          /src/vulkan/util/
-          /src/vulkan/
-          /src/gallium/auxiliary/
-          /src/gbm/
-          EOF
-          git -C mesa-src fetch --depth 1 origin "$MESA_COMMIT"
+          git -C mesa-src sparse-checkout init --cone
+          git -C mesa-src sparse-checkout set --cone             bin include build-support subprojects             src/compiler src/freedreno src/util src/c11 src/getopt src/gtest             src/gallium/include src/gallium/auxiliary src/gallium/frontends src/gallium/drivers/llvmpipe             src/loader src/mesa/main src/mesa/program src/android_stub             src/amd/common src/amd/vulkan/bvh src/amd/vulkan/tools             src/tool src/virtio/virtio-gpu src/vulkan src/gbm
+          git -C mesa-src fetch --depth 1 --filter=blob:none origin "$MESA_COMMIT"
           git -C mesa-src checkout --detach "$MESA_COMMIT"
+          ls -la mesa-src/include/meson.build
           for p in \
             UniXNU/patches/mesa/freedreno-tools-nir.patch \
             UniXNU/patches/mesa/ir3-darwin-build-id.patch \
