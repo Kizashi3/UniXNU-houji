@@ -2900,6 +2900,7 @@ static int gChunks;
 
 extern "C" uint32_t crc32 (uint32_t crc, const void *buf, size_t size);
 extern "C" unsigned long gPhysBase, gPhysSize, gVirtBase;
+extern "C" void pmap_protect (pmap_t pmap, vm_map_address_t start, vm_map_address_t end, vm_prot_t prot);
 
 extern "C" void
 native_ufs_fill_report (void)
