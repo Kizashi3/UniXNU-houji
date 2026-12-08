@@ -84,6 +84,15 @@ jobs:
             echo "Applying XnuPrelink patch: $p"
             git -C UniXNU/kits/XnuPrelink apply "$GITHUB_WORKSPACE/$p"
           done
+          python3 - <<'PYW'
+          from pathlib import Path
+          for f in list(Path('UniXNU/scripts').glob('*.py')) + [Path('UniXNU/scripts/build-xnu-4k-baseline.sh')]:
+              if f.is_file():
+                  t = f.read_text()
+                  if '-Wno-unnecessary-virtual-specifier' in t:
+                      f.write_text(t.replace('-Wno-unnecessary-virtual-specifier', '-Wno-unknown-warning-option'))
+                      print('Patched warning flag for Xcode 16.4:', f)
+          PYW
 
       - name: Select Xcode and install host tools
         run: |

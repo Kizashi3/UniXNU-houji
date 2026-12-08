@@ -60,7 +60,7 @@ def compile_cpp(record: dict, source: Path, output: Path, includes: list[str], e
         "-Wall", "-Wextra", "-Wno-error",
         "-Wno-unused-parameter", "-Wno-c99-designator",
         "-Wno-reorder-init-list", "-Wno-deprecated-enum-enum-conversion",
-        "-Wno-unnecessary-virtual-specifier", "-Wno-sign-conversion", "-Wno-implicit-int-conversion",
+        "-Wno-unknown-warning-option", "-Wno-sign-conversion", "-Wno-implicit-int-conversion",
         "-mgeneral-regs-only",
         *includes,
         *extra,
