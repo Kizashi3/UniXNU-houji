@@ -182,8 +182,46 @@ def patch_nativemetal_for_ios18(nm_dir: Path) -> None:
         txt = txt.replace(old_fam, new_fam, 1)
         print("Patched supportsFamily: Apple1..3 (non-RenderBox) for iOS 18")
 
-    # 3. Also ensure IOSurfaceCreateMachPort / IOKit headers compile cleanly under iphoneos SDK
+    # 3. iPhoneOS 18.5 SDK compatibility:
+    #    - Replace macOS-only <IOSurface/IOSurface.h> with <IOSurface/IOSurfaceRef.h> + optional ObjC header
+    #    - Define macOS-only Metal enum constants (BC1..BC7, StorageModeManaged, BarrierScopeRenderTargets)
+    #      so API_UNAVAILABLE(ios) does not reject switch/option code
+    #    - Resolve IOSurfaceCreateMachPort via dlsym (SPI stripped from public iPhoneOS IOSurface.tbd)
+    ios_shim = """#import <IOSurface/IOSurfaceRef.h>
+#if __has_include(<IOSurface/IOSurfaceObjC.h>)
+#import <IOSurface/IOSurfaceObjC.h>
+#endif
+#if TARGET_OS_IPHONE
+#define MTLStorageModeManaged ((MTLStorageMode)1)
+#define MTLResourceStorageModeManaged ((MTLResourceOptions)(1UL << MTLResourceStorageModeShift))
+#define MTLBarrierScopeRenderTargets ((MTLBarrierScope)(1UL << 2))
+#define MTLPixelFormatBC1_RGBA ((MTLPixelFormat)130)
+#define MTLPixelFormatBC1_RGBA_sRGB ((MTLPixelFormat)131)
+#define MTLPixelFormatBC2_RGBA ((MTLPixelFormat)132)
+#define MTLPixelFormatBC2_RGBA_sRGB ((MTLPixelFormat)133)
+#define MTLPixelFormatBC3_RGBA ((MTLPixelFormat)134)
+#define MTLPixelFormatBC3_RGBA_sRGB ((MTLPixelFormat)135)
+#define MTLPixelFormatBC4_RUnorm ((MTLPixelFormat)140)
+#define MTLPixelFormatBC4_RSnorm ((MTLPixelFormat)141)
+#define MTLPixelFormatBC5_RGUnorm ((MTLPixelFormat)142)
+#define MTLPixelFormatBC5_RGSnorm ((MTLPixelFormat)143)
+#define MTLPixelFormatBC6H_RGBFloat ((MTLPixelFormat)150)
+#define MTLPixelFormatBC6H_RGBUfloat ((MTLPixelFormat)151)
+#define MTLPixelFormatBC7_RGBAUnorm ((MTLPixelFormat)152)
+#define MTLPixelFormatBC7_RGBAUnorm_sRGB ((MTLPixelFormat)153)
+#endif"""
+    assert "#import <IOSurface/IOSurface.h>" in txt, "expected IOSurface.h import"
+    txt = txt.replace("#import <IOSurface/IOSurface.h>", ios_shim, 1)
+
+    old_port = "    return IOSurfaceCreateMachPort(surf);"
+    new_port = """    using CreatePortFn = mach_port_t (*)(IOSurfaceRef);
+    static CreatePortFn sCreatePort = (CreatePortFn)dlsym(RTLD_DEFAULT, "IOSurfaceCreateMachPort");
+    return sCreatePort ? sCreatePort(surf) : MACH_PORT_NULL;"""
+    assert old_port in txt, "expected IOSurfaceCreateMachPort call"
+    txt = txt.replace(old_port, new_port, 1)
+
     mm.write_text(txt)
+    print("Patched NativeAdrenoMetalV2.mm for iPhoneOS 18.5 SDK headers & dlsym IOSurfaceCreateMachPort")
 
 
 def build_mesa_ios18(mesa_src: Path, mesa_build: Path, ios_sdk: str, meson: str) -> None:
@@ -344,7 +382,7 @@ def main() -> int:
         o = obj_dir / ("air_" + Path(name).stem + ".o")
         tasks.append((air_flags + ["-c", str(air_dir / "src" / name), "-o", str(o)], o))
     mm_o = obj_dir / "NativeAdrenoMetalV2.o"
-    tasks.append((cxx_common + ["-fobjc-arc", "-Wno-deprecated-declarations", "-c", str(objc_dir / "NativeAdrenoMetalV2.mm"), "-o", str(mm_o)], mm_o))
+    tasks.append((cxx_common + ["-fobjc-arc", "-Wno-deprecated-declarations", "-Wno-unguarded-availability-new", "-c", str(objc_dir / "NativeAdrenoMetalV2.mm"), "-o", str(mm_o)], mm_o))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         objs += list(pool.map(_compile, tasks))
