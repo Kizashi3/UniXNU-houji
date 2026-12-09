@@ -305,7 +305,7 @@ index fe42892..fe235f5 100644
 +	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
 +	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
 +	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
-+	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
++	    sizeof(extensions_point), "/System/Library/Extensions",
 +	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
 +	    &native_gpu_addon_status);
 +	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),

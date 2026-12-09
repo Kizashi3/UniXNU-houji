@@ -19,13 +19,20 @@ index 4308ed8..b8054cc 100644
  void
  bsd_init(void)
  {
-@@ -996,6 +1001,10 @@ bsd_init(void)
+@@ -996,6 +1001,17 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
 +	/* Houji: late-register arm64e IOBlockStorageDevice adapter & start NativeUfs before vfs_mountroot(). */
 +	bsd_init_kprintf("calling native_source_storage_start\n");
 +	native_source_storage_start();
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
++	/* Start display/GPU/touch late probe AFTER NativeUfs has armed panic-reboot, misc BCB, and sheng-log. */
++	{
++		extern void native_legacy_display_late_probe(void);
++		native_legacy_display_late_probe();
++	}
++#endif
 +
  	/* Mount the root file system. */
  	while (TRUE) {

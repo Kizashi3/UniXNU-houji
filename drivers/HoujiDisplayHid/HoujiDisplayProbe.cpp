@@ -429,10 +429,13 @@ void native_legacy_display_late_probe(void) {
                     SInt32 score = 0;
                     native_legacy_probe_match = (phase != 4 || dtAttached) && display->probe(nub, &score) == display;
                     if (native_legacy_probe_match) attached = display->attach(nub);
+                    IOLog("HoujiDisplay: pre-start match=%u attached=%u dt=%u\n",
+                          native_legacy_probe_match, attached ? 1u : 0u, dtAttached ? 1u : 0u);
                     if (attached) {
                         native_legacy_stage = 5;
                         started = display->start(nub);
                         native_legacy_start_result = started;
+                        IOLog("HoujiDisplay: post-start started=%u\n", started ? 1u : 0u);
                     }
                     if (started && phase == 4) {
                         activeLegacyDisplay = display;

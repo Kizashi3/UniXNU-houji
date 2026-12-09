@@ -24,8 +24,14 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return gOriginalBlockStorageMeta;
 }
 
-extern "C" void native_source_storage_hook(void)
+extern "C" void native_source_storage_start(void)
 {
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    started = true;
+
     uint32_t probe = 0;
     uint32_t rootMode = 0;
     PE_parse_boot_argn("native-ufs-probe", &probe, sizeof(probe));
@@ -56,7 +62,7 @@ extern "C" void native_source_storage_hook(void)
         return;
     }
 
-    void *loadHandle = OSMetaClass::preModLoad("com.apple.iokit.IOStorageFamily");
+    void *loadHandle = OSMetaClass::preModLoad("com.unixnu.driver.HoujiSourceStorage");
     if (!loadHandle) {
         IOLog("HoujiSourceStorage: OSMetaClass::preModLoad failed\n");
         return;
