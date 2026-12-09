@@ -1,0 +1,159 @@
+Per-process kern.hv_vmm_present filter, AppleARMBacklight conformsTo hook, and backboardd CA env injection for houji iOS 18.6.2.
+
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -26,9 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <pexpert/pexpert.h>
+ #include <stdbool.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+@@ -132,6 +134,31 @@
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++extern const char *proc_best_name(proc_t p);
++volatile uint32_t native_vmm_hide_hits = 0;
++
++static bool
++native_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -147,6 +174,43 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	if (vmm_present != 0 && req != NULL && req->p != NULL) {
++		static char vmm_hide[256];
++		static int vmm_hide_state; /* 0 unread, 1 reading, 2 ready */
++		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++		const char *active_list = "backboardd,corebrightnessd";
++		char fallback[256];
++		if (state < 2) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				if (!PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide))) {
++					strlcpy(vmm_hide, "backboardd,corebrightnessd", sizeof(vmm_hide));
++				}
++				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				__atomic_store_n(&vmm_hide_state, 2, __ATOMIC_RELEASE);
++				state = 2;
++			} else if (expected < 2) {
++				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
++					fallback[sizeof(fallback) - 1] = '\0';
++					active_list = fallback;
++				}
++			} else {
++				state = expected;
++			}
++		}
++		if (state == 2) {
++			active_list = vmm_hide;
++		}
++		const char *pname = proc_best_name(req->p);
++		if (native_vmm_present_hidden_in_list(active_list, pname)) {
++			vmm_present = 0;
++			uint32_t hits = __atomic_add_fetch(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++			if (hits <= 8) {
++				printf("HOUJI-VMM-HIDE: hit #%u hiding kern.hv_vmm_present from %s\n", hits, pname);
++			}
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6100,6 +6100,43 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++	/* Houji: inject single-layer uncompressed QuartzCore env vars into backboardd before dyld/init_debug. */
++	if (imgp->ip_strings != NULL) {
++		size_t slen = strnlen(imgp->ip_strings, MAXPATHLEN + 32);
++		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
++			unsigned ca_env = 1, allow_detached = 0;
++			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
++			PE_parse_boot_argn("houji-ca-detached", &allow_detached, sizeof(allow_detached));
++			if (ca_env != 0) {
++				static const char kCaNoComp[] = "CA_DISABLE_FRAMEBUFFER_COMPRESSION=1";
++				static const char kCaNoDet[] = "CA_DISABLE_DETACHED=1";
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kCaNoComp), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				if (allow_detached == 0) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kCaNoDet), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nodetached=%u\n", allow_detached == 0 ? 1u : 0u);
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2541,6 +2541,8 @@
+ 	return ret;
+ }
+ 
++extern "C" void *houji_bl_service = nullptr;
++
+ /* Routine io_object_conforms_to */
+ kern_return_t
+ is_io_object_conforms_to(
+@@ -2553,6 +2555,9 @@
+ 	}
+ 
+ 	*conforms = (NULL != object->metaCast( className ));
++	if (!*conforms && (void *)object == houji_bl_service && strcmp(className, "AppleARMBacklight") == 0) {
++		*conforms = true;
++	}
+ 
+ 	return kIOReturnSuccess;
+ }

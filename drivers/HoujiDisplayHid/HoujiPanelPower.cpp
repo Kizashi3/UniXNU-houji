@@ -18,6 +18,7 @@ void proc_selfname(char *buf, int size);
 uint64_t proc_selfcsflags(void);
 void houji_panel_power_start(void);
 void houji_panel_observe(uint32_t selector, const uint64_t *scalars, uint32_t scalarCount);
+void houji_panel_set_power_state(unsigned on);
 void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 int houji_panel_try_set_properties(OSObject *obj);
 void houji_panel_boot_ui_ready(void);
@@ -451,6 +452,35 @@ extern "C" void houji_panel_observe(uint32_t selector, const uint64_t *scalars, 
         IOLockUnlock(gPanelLock);
         if (desired == 2) houji_cpu_hotplug_wake_hint();
         IOLog("HOUJI-PANEL: backboardd requested on=%u\n", desired - 1u);
+        return;
+    }
+    IOLockUnlock(gPanelLock);
+}
+
+extern "C" void houji_panel_set_power_state(unsigned on)
+{
+    if (on > 1u || !gPanelLock) {
+        return;
+    }
+    if (!__atomic_load_n(&gPanelEnabled, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const unsigned desired = on + 1u;
+    /* Guard against boot-time power-off so Apple logo / initial Lock Screen never blanks. */
+    if (desired == 1 && mach_absolute_time() < kBootGuardTicks) {
+        return;
+    }
+    IOLockLock(gPanelLock);
+    if (desired != gPanelRequested) {
+        if (desired == 2) {
+            gPanelWakeAt = mach_absolute_time();
+            __atomic_store_n(&gPanelBlankAtomic, 0u, __ATOMIC_RELEASE);
+        }
+        gPanelRequested = desired;
+        IOLockWakeup(gPanelLock, &gPanelRequested, false);
+        IOLockUnlock(gPanelLock);
+        if (desired == 2) houji_cpu_hotplug_wake_hint();
+        IOLog("HOUJI-PANEL: power-state requested on=%u\n", on);
         return;
     }
     IOLockUnlock(gPanelLock);

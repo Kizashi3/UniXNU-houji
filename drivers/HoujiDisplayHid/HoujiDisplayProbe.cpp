@@ -29,6 +29,9 @@ extern "C" void nx769j_gpu_start(void) __attribute__((weak));
 extern "C" void houji_touch_spi_start(void);
 extern "C" void houji_panel_frame_presented(uint64_t startedAt, uint64_t copiedBytes);
 extern "C" void houji_panel_boot_ui_ready(void);
+extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible);
+extern "C" void houji_panel_set_power_state(unsigned on);
+extern "C" volatile uint64_t houji_native_edge_owners[256];
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -118,7 +121,21 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_status = status;
     native_legacy_pm_ordinal = (uint32_t)ordinal;
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
-    if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+    if (stage == 3) {
+        native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+        if (status == kIOReturnSuccess && ordinal <= 1) {
+            houji_panel_set_power_state(static_cast<unsigned>(ordinal));
+        }
+    }
+}
+
+extern "C" void native_legacy_direct_frame_observed(uint64_t startedAt, uint64_t bytes) {
+    if (!gPanelBootUiNotified && bytes > 0) {
+        gPanelBootUiNotified = true;
+        houji_panel_boot_ui_ready();
+    }
+    houji_panel_frame_presented(startedAt, bytes);
+    houji_panel_wake_frame(startedAt, 1);
 }
 
 void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t format, uint32_t planes,
@@ -316,6 +333,9 @@ void native_legacy_display_probe(void) {
     }
     native_legacy_display_static_init();
     native_gop_presenter_static_init();
+    if (houji_native_edge_owners[0] == 0xdeadbeefULL) {
+        IOLog("HOUJI-NATIVE-EDGE: anchor\n");
+    }
     native_legacy_meta_status = OSMetaClass::postModLoad(handle);
     if (native_legacy_meta_status) {
         IOLog("HoujiDisplay: postModLoad failed status=0x%x\n", unsigned(native_legacy_meta_status));

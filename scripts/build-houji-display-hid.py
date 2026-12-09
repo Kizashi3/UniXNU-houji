@@ -278,8 +278,15 @@ public:
     (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
     gop_dir = UNIXNU / 'drivers/GopFramebuffer'
+    legacy_src = OUT / 'NativeLegacyDisplay.cpp'
+    shutil.copyfile(gop_dir / 'NativeLegacyDisplay.cpp', legacy_src)
+    gop_patch_dir = DEVICE / 'patches/drivers/GopFramebuffer'
+    if gop_patch_dir.is_dir():
+        for pf in sorted(gop_patch_dir.glob('*.patch')):
+            print(f'Applying GopFramebuffer patch: {pf.name}')
+            run(['patch', '-d', str(OUT), '-p1', '-i', str(pf)])
     legacy_obj = OUT / 'NativeLegacyDisplay.o'
-    compile_cpp(record, gop_dir / 'NativeLegacyDisplay.cpp', legacy_obj,
+    compile_cpp(record, legacy_src, legacy_obj,
                 extra=('-I', str(OUT), '-I', str(gop_dir)))
 
     raw = legacy_obj.read_bytes()
@@ -305,6 +312,17 @@ public:
             native.append(i)
     require(pure <= set(owned), 'All pure display slots implemented')
     undefined = {n for n, _, k in syms if k == 1 and 'IOMobileFramebufferLegacy' in n}
+    DISPLAY_SUPER_SLOTS = {
+        '__ZN25IOMobileFramebufferLegacy4freeEv': 14,
+        '__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject': 44,
+        '__ZN25IOMobileFramebufferLegacy5startEP9IOService': 86,
+        '__ZN25IOMobileFramebufferLegacy4stopEP9IOService': 87,
+        '__ZN25IOMobileFramebufferLegacy13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient': 140,
+        '__ZN25IOMobileFramebufferLegacy13setPowerStateEmP9IOService': 155,
+    }
+    for name in sorted(undefined - set(bindings)):
+        if name in DISPLAY_SUPER_SLOTS:
+            bindings[name] = slots[DISPLAY_SUPER_SLOTS[name]][0] + slide
     require(undefined <= set(bindings), 'Unbound legacy display imports: ' + ', '.join(sorted(undefined - set(bindings))))
 
     DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
@@ -546,11 +564,15 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     # 4. Archive libNativeLegacyDisplay.late.a & write build-report.json
     archive = OUT / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
+    edge_asm = hdir / 'houji-edge-latch-22g100.S'
+    edge_obj = OUT / 'houji-edge-latch-22g100.o'
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', edge_asm, '-o', edge_obj])
     objs = [
         legacy_late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
         gop_late, OUT / 'LegacyDisplaySupport22G100.o', OUT / 'HoujiDisplayProbe.o',
         touch_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o',
         OUT / 'HoujiTouchSpi.o', OUT / 'HoujiPanelPower.o', OUT / 'HoujiPmicButtons.o',
+        edge_obj,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objs])
 
