@@ -49,7 +49,7 @@ native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t)
 {
 }
 
-void
+__attribute__((weak)) void
 sheng_sched_note_gpu_client_thread(void)
 {
 }

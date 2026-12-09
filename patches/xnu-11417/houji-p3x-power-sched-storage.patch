@@ -58,10 +58,10 @@ index 6a0f166..7c7fae8 100644
  uint32_t udp_log_enable_flags = UDP_LOG_ENABLE_DEFAULT;
  SYSCTL_UINT(_net_inet_udp_log, OID_AUTO, enable,
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index 488969f..42fc073 100644
+index 488969f..30cf58c 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -988,6 +988,198 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
+@@ -988,6 +988,206 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
  }
  
  
@@ -157,9 +157,17 @@ index 488969f..42fc073 100644
 +	if (avail_bytes > free_bytes) {
 +		avail_bytes = free_bytes;
 +	}
++	uint64_t prev = __atomic_load_n(&houji_cached_vol_size, __ATOMIC_RELAXED);
 +	__atomic_store_n(&houji_cached_vol_free, free_bytes, __ATOMIC_RELAXED);
 +	__atomic_store_n(&houji_cached_vol_avail, avail_bytes, __ATOMIC_RELAXED);
 +	__atomic_store_n(&houji_cached_vol_size, reported, __ATOMIC_RELEASE);
++	if (prev == 0) {
++		printf("HOUJI-STORAGE: unified active actual=%lluMB reported=%lluMB free=%lluMB avail=%lluMB\n",
++		    (unsigned long long)(total_bytes / 1000000ULL),
++		    (unsigned long long)(reported / 1000000ULL),
++		    (unsigned long long)(free_bytes / 1000000ULL),
++		    (unsigned long long)(avail_bytes / 1000000ULL));
++	}
 +}
 +
 +int
@@ -260,7 +268,7 @@ index 488969f..42fc073 100644
  static int
  getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
      user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
-@@ -1487,21 +1679,30 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1487,21 +1687,30 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  		ATTR_PACK_CAST(&ab, uint32_t, vs.f_signature);
  		ab.actual.volattr |= ATTR_VOL_SIGNATURE;
  	}
@@ -580,10 +588,10 @@ index 3133708..0145ca3 100644
 +#endif
 +}
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index e48077a..2be4fdf 100644
+index e48077a..435f105 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -248,6 +248,50 @@ rt_runq_is_low_latency(processor_set_t pset)
+@@ -248,6 +248,85 @@ rt_runq_is_low_latency(processor_set_t pset)
  
  TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
  
@@ -594,6 +602,35 @@ index e48077a..2be4fdf 100644
 + * CPU 5..6 = A720 Mid-2 (0x60), CPU 7 = Cortex-X4 Prime (0x80).
 + */
 +TUNABLE(uint32_t, houji_sched_qos, "houji_sched_qos", 1);
++TUNABLE(uint32_t, houji_gpu_prime, "houji_gpu_prime", 1);
++static thread_t volatile houji_gpu_render_th = THREAD_NULL;
++static uint64_t volatile houji_gpu_render_dl = 0;
++
++void sheng_sched_note_gpu_client_thread(void);
++void
++sheng_sched_note_gpu_client_thread(void)
++{
++	if (!houji_gpu_prime) {
++		return;
++	}
++	uint64_t dl = 0;
++	clock_interval_to_deadline(250, NSEC_PER_MSEC, &dl);
++	__atomic_store_n(&houji_gpu_render_th, current_thread(), __ATOMIC_RELAXED);
++	__atomic_store_n(&houji_gpu_render_dl, dl, __ATOMIC_RELEASE);
++}
++
++static inline bool
++houji_thread_is_gpu_render(thread_t th)
++{
++	if (!houji_gpu_prime || th == THREAD_NULL) {
++		return false;
++	}
++	uint64_t dl = __atomic_load_n(&houji_gpu_render_dl, __ATOMIC_ACQUIRE);
++	if (dl == 0 || mach_absolute_time() >= dl) {
++		return false;
++	}
++	return __atomic_load_n(&houji_gpu_render_th, __ATOMIC_RELAXED) == th;
++}
 +
 +static inline bool
 +houji_thread_is_kernel(thread_t th)
@@ -606,10 +643,16 @@ index e48077a..2be4fdf 100644
 +}
 +
 +static inline int
-+houji_pick_idle_cpu(uint64_t idle_map, int sched_pri, bool is_kernel)
++houji_pick_idle_cpu(uint64_t idle_map, int sched_pri, bool is_kernel, bool is_gpu_render)
 +{
 +	if (!idle_map) {
 +		return -1;
++	}
++	if (is_gpu_render) {
++		if (idle_map & 0x80ULL) return 7;
++		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
++		if (idle_map & 0x1CULL) return 63 - __builtin_clzll(idle_map & 0x1CULL);
++		return lsb_first(idle_map);
 +	}
 +	if (!houji_sched_qos) {
 +		uint64_t big = idle_map & 0xFCULL;
@@ -634,31 +677,38 @@ index e48077a..2be4fdf 100644
  /* TODO: enable this, to 50us (less than the deferred IPI latency, to beat a spill) */
  TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 0); /* microseconds */
  static uint64_t nonurgent_preemption_timer_abs = 0;
-@@ -5836,6 +5880,33 @@ choose_processor(
+@@ -5836,6 +5915,40 @@ choose_processor(
  					 * that needn't be avoided, don't continue running on the same core.
  					 */
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
 +#if defined(BCM2837)
 +						if (thread->sched_pri < BASEPRI_RTQUEUES && idle_map != 0) {
 +							const bool houji_is_kern = houji_thread_is_kernel(thread);
++							const bool houji_is_gpu = !houji_is_kern && houji_thread_is_gpu_render(thread);
 +							int picked = -1;
-+							if (!houji_sched_qos) {
++							if (houji_is_gpu) {
++								if (processor->cpu_id != 7 && (idle_map & 0x80ULL)) {
++									picked = 7;
++								} else if (processor->cpu_id < 2 && (idle_map & 0xFCULL)) {
++									picked = houji_pick_idle_cpu(idle_map & 0xFCULL, thread->sched_pri, false, true);
++								}
++							} else if (!houji_sched_qos) {
 +								if (processor->cpu_id < 2 && (idle_map & 0xFCULL)) {
 +									picked = 63 - __builtin_clzll(idle_map & 0xFCULL);
 +								}
 +							} else if (thread->sched_pri <= BASEPRI_DEFAULT) {
 +								if (processor->cpu_id >= 2 && (idle_map & 0x03ULL)) {
-+									picked = houji_pick_idle_cpu(idle_map & 0x03ULL, thread->sched_pri, houji_is_kern);
++									picked = houji_pick_idle_cpu(idle_map & 0x03ULL, thread->sched_pri, houji_is_kern, false);
 +								}
 +							} else if (houji_sched_qos == 1u || thread->sched_pri < BASEPRI_FOREGROUND || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
 +								if (processor->cpu_id == 7 || processor->cpu_id < 2) {
-+									picked = houji_pick_idle_cpu(idle_map & 0x7CULL, thread->sched_pri, houji_is_kern);
++									picked = houji_pick_idle_cpu(idle_map & 0x7CULL, thread->sched_pri, houji_is_kern, false);
 +									if (picked < 0 && processor->cpu_id < 2 && (idle_map & 0x80ULL)) {
 +										picked = 7;
 +									}
 +								}
 +							} else if (processor->cpu_id < 2) {
-+								picked = houji_pick_idle_cpu(idle_map & 0xFCULL, thread->sched_pri, houji_is_kern);
++								picked = houji_pick_idle_cpu(idle_map & 0xFCULL, thread->sched_pri, houji_is_kern, false);
 +							}
 +							if (picked >= 0) {
 +								return processor_array[picked];
@@ -668,12 +718,13 @@ index e48077a..2be4fdf 100644
  						return processor;
  					}
  				}
-@@ -5977,6 +6048,12 @@ no_available_cpus:
+@@ -5977,6 +6090,13 @@ no_available_cpus:
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
 +#if defined(BCM2837)
-+		int houji_cpu = houji_pick_idle_cpu(idle_map, thread->sched_pri, houji_thread_is_kernel(thread));
++		const bool houji_k = houji_thread_is_kernel(thread);
++		int houji_cpu = houji_pick_idle_cpu(idle_map, thread->sched_pri, houji_k, !houji_k && houji_thread_is_gpu_render(thread));
 +		if (houji_cpu >= 0) {
 +			return processor_array[houji_cpu];
 +		}

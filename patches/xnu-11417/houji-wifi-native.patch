@@ -191,10 +191,10 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..9b0ecf7
+index 0000000..7c5bf09
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1527 @@
+@@ -0,0 +1,1537 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -1267,10 +1267,20 @@ index 0000000..9b0ecf7
 +    IOLockLock(r->lock);r->station.ps_inact_ms=ps_inact;r->station.max_tx_power=max_pwr;IOLockUnlock(r->lock);
 +    if(!r->error && r->service)IOLog("HOUJI WIFI: PCIe/MHI/QMI/WMI ready; en0 station service published; ps=%u inact=%ums max-pwr=%udBm m2=%u scan-pace=%ums\n",
 +        r->ps_boot_enabled,ps_inact,max_pwr,r->m2_boot_enabled,r->scan_pace_ms);
++    unsigned boot_scan_arg=0,boot_scan_done=0;
++    PE_parse_boot_argn("houji-wifi-boot-scan",&boot_scan_arg,sizeof(boot_scan_arg));
++    uint64_t boot_scan_ready_ms=gw_now(r);
 +    unsigned idle_ticks=0,last_rx=0,last_tx=0;
 +    while(!r->error && !__atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE)) {
 +        r->error_domain="TRANSPORT";r->operation="transport-poll";
 +        IOLockLock(r->lock);
++        if(boot_scan_arg && !boot_scan_done && r->ready && r->powered && !r->scan_pending && !r->wmi.scanning &&
++           r->station.phase==GWT_IDLE && gw_now(r)>=boot_scan_ready_ms+8000ULL) {
++            boot_scan_done=1;
++            gwn_clear(&r->scan_request,sizeof(r->scan_request));
++            r->scan_pending=1;
++            IOLog("HOUJI WIFI: boot-scan probe triggered (2.4G+5G passive)\n");
++        }
 +        gn_work(r);
 +        r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);
 +        unsigned busy=(r->dp.rx_packets!=last_rx)||(r->dp.tx_packets!=last_tx)||
