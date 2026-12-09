@@ -30,7 +30,7 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
   MESA_COMMIT: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
-  NATIVEMETAL_COMMIT: "3298298925"
+  NATIVEMETAL_COMMIT: "3298298925130320d81d55c24c2dfd23f257b363"
 
 jobs:
   build-nativemetal:
@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: breezeczz/NativeMetal
-          ref: 3298298925
+          ref: 3298298925130320d81d55c24c2dfd23f257b363
           path: NativeMetal
           persist-credentials: false
 
