@@ -4,6 +4,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 extern "C" void houji_battery_board_start(void) __attribute__((weak));
@@ -16,6 +17,7 @@ void thread_deallocate(thread_t thread);
 int houji_native_touch_start(IOService *provider);
 int houji_panel_is_blank(void);
 void houji_native_touch_report(const uint8_t *frame, unsigned size);
+void houji_native_touch_heartbeat(void);
 void houji_native_touch_release(void);
 void houji_touch_spi_start(void);
 }
@@ -478,11 +480,23 @@ houjiTouchBitBang(void)
 
 	volatile uint32_t *irq_io = (volatile uint32_t *)(tlmm + 0x1000ULL * 162 + 4);
 	uint32_t touchAttnActive = 1u;
+	uint32_t touchHbMs = 8u;
 	PE_parse_boot_argn("houji-touch-attn", &touchAttnActive, sizeof(touchAttnActive));
-	HOUJI_FB_LOG("touch v46: loop start attn-active=%u (p3x-12)", touchAttnActive ? 1u : 0u);
+	PE_parse_boot_argn("houji-touch-hb", &touchHbMs, sizeof(touchHbMs));
+	if (touchHbMs > 100u) {
+		touchHbMs = 100u;
+	}
+	uint64_t hbInterval = 0, hbMaxWindow = 0;
+	if (touchHbMs > 0u) {
+		nanoseconds_to_absolutetime((uint64_t)touchHbMs * 1000000ULL, &hbInterval);
+		nanoseconds_to_absolutetime(600ULL * 1000000ULL, &hbMaxWindow);
+	}
+	HOUJI_FB_LOG("touch v46: loop start attn-active=%u hb-ms=%u (p3x-12)",
+	    touchAttnActive ? 1u : 0u, touchHbMs);
 	unsigned idle = 0, touch = 0, quietPolls = 0, idleTick = 0;
 	unsigned lastFinger = 0, lastX = 0, lastY = 0;
 	bool lastDown = false, nativeDown = false;
+	uint64_t lastRealTouchTime = 0, lastReportTime = 0;
 	for (unsigned n = 0; ; n++) {
 		if (houji_panel_is_blank()) {
 			if (nativeDown && useNativeTouch) {
@@ -537,6 +551,9 @@ houjiTouchBitBang(void)
 						HOUJI_FB_LOG("touch v46: TOUCH%u len=%u active=%u", touch, len, active);
 					}
 					if (useNativeTouch) {
+						const uint64_t now = mach_absolute_time();
+						lastRealTouchTime = now;
+						lastReportTime = now;
 						nativeDown = (active > 0);
 						houji_native_touch_report(frame, sizeof(frame));
 					} else { (void)lastFinger; (void)lastX; (void)lastY; (void)lastDown; }
@@ -553,6 +570,13 @@ houjiTouchBitBang(void)
 						HOUJI_FB_LOG("touch v46: idle=%u touch=%u", idle, touch);
 					}
 				}
+			}
+		}
+		if (useNativeTouch && nativeDown && hbInterval > 0u) {
+			const uint64_t now = mach_absolute_time();
+			if ((now - lastReportTime) >= hbInterval && (now - lastRealTouchTime) <= hbMaxWindow) {
+				houji_native_touch_heartbeat();
+				lastReportTime = now;
 			}
 		}
 		IOSleep((quietPolls >= 250u && !lastDown && !nativeDown) ? 8 : 2);

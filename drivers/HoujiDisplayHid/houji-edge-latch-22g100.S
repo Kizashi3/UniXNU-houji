@@ -46,12 +46,12 @@ _houji_native_edge_hook:
     cbnz    w16, L_edge_check_owner
     cbz     w22, L_edge_normal
     str     xzr, [x15]
-    /* Narrow left edge (~6 pt = 18 px) + top edge (Control Center / Notifications) + bottom edge (Home Bar). */
+    /* Narrow left edge (~6 pt = 18 px) + top edge (~21 pt = 64 px) + bottom edge (~21 pt = 64 px, Home Bar). */
     cmp     w13, #0x3d0
     b.lo    L_edge_latch
-    cmp     w14, #0x49b
+    cmp     w14, #0x626
     b.lo    L_edge_latch
-    mov     w16, #0xfb66
+    mov     w16, #0xf9da
     cmp     w14, w16
     b.lo    L_edge_normal
 L_edge_latch:

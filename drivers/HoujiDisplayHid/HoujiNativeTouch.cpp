@@ -104,12 +104,15 @@ uint16_t normalize(uint16_t raw, unsigned max)
     return (raw < max ? raw : max) * 32767u / max;
 }
 
-void writeContact(uint8_t *field, HoujiTouchContact contact, bool down)
+void writeContact(uint8_t *field, HoujiTouchContact contact, bool down, bool toggleY)
 {
     const uint16_t x = normalize(contact.x, 1199);
-    const uint16_t y = normalize(contact.y, 2669);
+    uint16_t y = normalize(contact.y, 2669);
+    if (down && toggleY) {
+        y ^= 1u; /* 1/32767 (~0.027 pt) sub-pixel LSB toggle so IOHIDEventDriver emits Position(0x4) on stationary keepalives */
+    }
     field[0] = down ? 3 : 2;
-    field[1] = contact.identifier;
+    field[1] = static_cast<uint8_t>((contact.identifier & 0x0f) + 1u);
     field[2] = x;
     field[3] = x >> 8;
     field[4] = y;
@@ -128,13 +131,18 @@ public:
     OSString *newTransportString() const override;
     OSString *newProductString() const override;
     IOReturn newReportDescriptor(IOMemoryDescriptor **) const override;
-    void submitFrame(const HoujiTouchContact *contacts, unsigned count);
+    void submitFrame(const HoujiTouchContact *contacts, unsigned count, bool isHeartbeat = false);
+    void submitHeartbeat();
 
 private:
     IOWorkLoop *loop = nullptr;
     HoujiTouchContact previous[kHoujiTouchContacts] = {};
     unsigned previousCount = 0;
     unsigned reportCount = 0;
+    uint32_t moveCount = 0;
+    uint32_t dupCount = 0;
+    uint32_t hbCount = 0;
+    uint8_t stationaryToggle = 0;
 };
 
 OSDefineMetaClassAndStructors(HoujiNativeTouch, IOHIDDevice)
@@ -171,7 +179,7 @@ IOReturn HoujiNativeTouch::newReportDescriptor(IOMemoryDescriptor **out) const
     return *out ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
-void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned count)
+void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned count, bool isHeartbeat)
 {
     if (count > kHoujiTouchContacts || (count == 0 && previousCount == 0)) {
         return;
@@ -179,25 +187,54 @@ void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned c
     if (reportCount == 0 || reportCount == 40) {
         logTouchClients(this);
     }
+    bool sameCoords = (count > 0 && count == previousCount);
+    if (sameCoords) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (contacts[i].identifier != previous[i].identifier ||
+                contacts[i].x != previous[i].x ||
+                contacts[i].y != previous[i].y) {
+                sameCoords = false;
+                break;
+            }
+        }
+    }
+    if (sameCoords) {
+        stationaryToggle ^= 1u;
+        if (isHeartbeat) {
+            hbCount++;
+        } else {
+            dupCount++;
+        }
+    } else {
+        stationaryToggle = 0;
+        if (count > 0) {
+            moveCount++;
+        }
+    }
+    const bool toggleY = sameCoords && (stationaryToggle != 0);
     uint8_t report[kReportBytes] = {kReportID};
     unsigned slot = 0;
     unsigned active = 0;
     for (unsigned i = 0; i < count; ++i) {
         active |= 1u << (contacts[i].identifier & 0x0f);
-        writeContact(report + 1 + kContactBytes * slot++, contacts[i], true);
+        writeContact(report + 1 + kContactBytes * slot++, contacts[i], true, toggleY);
     }
     for (unsigned i = 0; i < previousCount && slot < kHoujiTouchContacts; ++i) {
         if (!(active & (1u << (previous[i].identifier & 0x0f)))) {
-            writeContact(report + 1 + kContactBytes * slot++, previous[i], false);
+            writeContact(report + 1 + kContactBytes * slot++, previous[i], false, false);
         }
     }
     report[kReportBytes - 1] = slot;
     IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
     IOReturn status = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
     OSSafeReleaseNULL(buffer);
-    if (++reportCount <= 8 || (status != kIOReturnSuccess && reportCount % 100 == 0)) {
-        IOLog("HOUJI-NATIVEHID: report=%u active=%u slots=%u status=0x%x\n",
-            reportCount, count, slot, status);
+    ++reportCount;
+    if (reportCount <= 8 || (status != kIOReturnSuccess && reportCount % 100 == 0)) {
+        IOLog("HOUJI-NATIVEHID: report=%u active=%u slots=%u hb=%u status=0x%x\n",
+            reportCount, count, slot, isHeartbeat ? 1u : 0u, status);
+    } else if ((reportCount % 500u) == 0u) {
+        IOLog("HOUJI-NATIVEHID: stats reports=%u moves=%u dups=%u hb=%u\n",
+            reportCount, moveCount, dupCount, hbCount);
     }
     if (status == kIOReturnSuccess) {
         for (unsigned i = 0; i < count; ++i) {
@@ -205,6 +242,19 @@ void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned c
         }
         previousCount = count;
     }
+}
+
+void HoujiNativeTouch::submitHeartbeat()
+{
+    if (previousCount == 0 || previousCount > kHoujiTouchContacts) {
+        return;
+    }
+    HoujiTouchContact cur[kHoujiTouchContacts];
+    const unsigned count = previousCount;
+    for (unsigned i = 0; i < count; ++i) {
+        cur[i] = previous[i];
+    }
+    submitFrame(cur, count, true);
 }
 
 
@@ -354,6 +404,13 @@ extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size)
             houji_dvfs_touch();
         }
         touchDevice->submitFrame(contacts, count);
+    }
+}
+
+extern "C" void houji_native_touch_heartbeat(void)
+{
+    if (touchDevice) {
+        touchDevice->submitHeartbeat();
     }
 }
 
