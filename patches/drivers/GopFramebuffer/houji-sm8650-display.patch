@@ -1,3 +1,5 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a26472a..c66453b 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -23,6 +23,7 @@
@@ -8,7 +10,7 @@
  #include <libkern/c++/OSNumber.h>
  #include <pexpert/pexpert.h>
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-@@ -54,6 +55,11 @@
+@@ -54,6 +55,11 @@ extern "C" bool native_legacy_prepare_scanout(void);
  extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
  extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
  extern "C" void native_legacy_retirement_observed(IOService *);
@@ -20,15 +22,21 @@
  // GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
  // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
  // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
-@@ -543,6 +549,7 @@
+@@ -543,11 +549,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      uint64_t latchLeadAbs=0,latchPollAbs=0;
      uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
      unsigned vsyncHz=0;
-+    unsigned houjiVsyncBlankPace=1;
++    unsigned houjiVsyncBlankPace=1,houjiDpuClean=0;
      bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
      // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
      // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
-@@ -628,7 +635,7 @@
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
++    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;IOMemoryMap *cpuMap;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+     IOMemoryMap *mdpMap=nullptr;
+@@ -628,7 +635,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      }
      const char *scanReach(int entry) const {
          if(entry<0 || entry>=int(kDirectSlots))return nullptr;
@@ -37,7 +45,7 @@
              return "VIG0 active IOVA scans the page";
          if(entry==shownSlot)return "shownSlot scans the page";
          if(entry==pendingSlot)return "pendingSlot armed for latch";
-@@ -690,7 +697,16 @@
+@@ -690,7 +697,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      IOTimerEventSource *fenceTimer=nullptr;
      IOInterruptEventSource *fenceWakeSource=nullptr;
      bool directOn=false,directBoot=true;
@@ -55,7 +63,7 @@
      static void fenceWakeCallback(void *ctx) {
          auto *d=static_cast<NativeLegacyDisplay *>(ctx);
          if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
-@@ -718,39 +734,92 @@
+@@ -718,39 +734,93 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          return false;
  #endif
      }
@@ -155,6 +163,7 @@
 +            }
 +        }
 +        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
++        PE_parse_boot_argn("houji-dpu-clean",&houjiDpuClean,sizeof(houjiDpuClean));
 +        const uint32_t smmuState=&native_ufs_dpu_state?native_ufs_dpu_state:0u;
 +        IOLog("HOUJI-DPU: init pipes=%u p0=0x%x(d=0x%x) p1=0x%x(d=0x%x) mask=0x%x stride=%u buf1=%d smmu=0x%x mode=%u fence=%d\n",
 +              houjiPipeCount,houjiPipeOff[0],houjiPipeDelta[0],houjiPipeOff[1],houjiPipeDelta[1],
@@ -170,7 +179,7 @@
          scanReturn.reset();
          snapshotPin={};
          if(!__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE)) {
-@@ -764,9 +833,11 @@
+@@ -764,9 +834,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          clearStaged();
          pendingE1={};
          latchCoarseWake=false;
@@ -182,9 +191,23 @@
      }
      // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
      // visible width) so the picture shows what the panel shows.
-@@ -832,11 +903,29 @@
+@@ -831,12 +903,43 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         args.source->release();
          args.bootMap->release();
      }
++    void houjiCleanSlot(int slot,uint32_t stride) {
++        if(!houjiDpuClean || slot<0 || slot>=int(kDirectSlots))return;
++        IOMemoryMap *cm=directSlots[slot].cpuMap;
++        if(!cm)return;
++        const uintptr_t base=static_cast<uintptr_t>(cm->getVirtualAddress());
++        uint64_t bytes=uint64_t(stride)*uint64_t(height?height:2670u);
++        const uint64_t mapLen=cm->getLength();
++        if(!bytes || bytes>mapLen)bytes=mapLen;
++        if(!base || !bytes)return;
++        for(uint64_t off=0;off<bytes;off+=64u)
++            __asm__ volatile("dc cvac, %0" :: "r"(base+off) : "memory");
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
      void flip(uint32_t iova,uint32_t stride) {
 +        if(!mdp || !houjiFlushMask || !houjiPipeCount)return;
 +        if(!houjiAutoRefreshCleared) {
@@ -200,12 +223,12 @@
 +            mdp[(houjiPipeOff[p]+0x14u)/4]=iova+houjiPipeDelta[p];
 +            mdp[(houjiPipeOff[p]+0x24u)/4]=houjiPipeYstHi[p]|(stride&0xffffu);
 +        }
-+        __asm__ volatile("dsb sy" ::: "memory");
-+        mdp[kHoujiCtlFlush/4]=houjiFlushMask;
          __asm__ volatile("dsb sy" ::: "memory");
 -        mdp[kCtlFlush/4]=0x3;
-+        mdp[kHoujiCtlStart/4]=1u;
++        mdp[kHoujiCtlFlush/4]=houjiFlushMask;
          __asm__ volatile("dsb sy" ::: "memory");
++        mdp[kHoujiCtlStart/4]=1u;
++        __asm__ volatile("dsb sy" ::: "memory");
 +        if(houjiFlipLogs<6u) {
 +            ++houjiFlipLogs;
 +            IOLog("HOUJI-DPU-FLIP: #%u iova=0x%x stride=%u fc=%u direct=%d\n",
@@ -214,7 +237,25 @@
      }
      // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
      int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
-@@ -901,6 +990,9 @@
+@@ -850,6 +953,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(pick<0)return -1;
+         DirectSlot &slot=directSlots[pick];
+         if(slot.surface) {
++            OSSafeReleaseNULL(slot.cpuMap);
+             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
+             native_legacy_direct[6]=native_legacy_direct[6]+1;
+         }
+@@ -868,7 +972,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint64_t firstPa=count?directPages[0]:0;
+         const uint64_t midPa=count?directPages[count/2]:0;
+         const uint64_t lastPa=count?directPages[count-1]:0;
+-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
++        IOMemoryMap *cpuMap=houjiDpuClean?memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache):nullptr;
++        slot={surface,memory,cpuMap,iova,directClock,firstPa,midPa,lastPa};
+         native_legacy_direct[1]=native_legacy_direct[1]+1;
+         return pick;
+     }
+@@ -901,6 +1006,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
                  (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
          }
@@ -224,7 +265,15 @@
          if(known && !fenceCaptured) {
              fenceTarget=submitted;fenceCaptured=true;
              if(useE1Query) {
-@@ -1144,9 +1236,17 @@
+@@ -1047,6 +1155,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         pendingE1=stagedE1;
+         clearStaged();
+         native_legacy_swap_stage(1);
++        houjiCleanSlot(slot,stride);
+         flip(directSlots[slot].iova,stride);directBoot=false;
+         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+         if(phase1) {
+@@ -1144,9 +1253,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(!latchRequest)return;
          const uint64_t latchNow=mach_absolute_time();
          uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
@@ -244,7 +293,7 @@
          if(pending && !late){armLatchTimer(false);return;}
          if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
              ++latchCoarseOvershoots;
-@@ -1257,6 +1357,29 @@
+@@ -1257,6 +1374,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          native_legacy_direct[5]=native_legacy_direct[5]+us;
          const int prevShown=shownSlot;
          shownSlot=pendingSlot;pendingSlot=-1;
@@ -274,7 +323,7 @@
          stat(10);note(5,shownSlot,latchRequest);
          const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
          const uint64_t confirmedTime=pending?0:latchNow;
-@@ -1285,7 +1408,9 @@
+@@ -1285,7 +1425,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(latchTimer)latchTimer->cancelTimeout();
          vsyncPllAnchor=0;
          if(phase1)lastConfirmedLatchUs=0;
@@ -285,7 +334,7 @@
          native_legacy_direct[8]=native_legacy_direct[8]+1;
      }
      bool vsyncWanted() const {
-@@ -1306,9 +1431,11 @@
+@@ -1306,9 +1448,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const uint64_t now=mach_absolute_time();
          native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
          native_legacy_vsync_observed(1,vsyncHz);
@@ -300,7 +349,7 @@
             now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
              const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
              if(rem<=vsyncInterval/2) {
-@@ -1338,6 +1465,7 @@
+@@ -1338,6 +1482,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(!timer)return;
          if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
          nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
@@ -308,16 +357,17 @@
          nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
          nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
          nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
-@@ -1404,7 +1532,7 @@
+@@ -1404,7 +1549,8 @@ public:
          vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
          directOn=false;
          if(logicalPM){PMstop();logicalPM=false;}
 -        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
++        for(unsigned k=0;k<kDirectSlots;++k)OSSafeReleaseNULL(directSlots[k].cpuMap);
 +        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(houjiBuf1Map);OSSafeReleaseNULL(mdpMap);mdp=nullptr;OSSafeReleaseNULL(bootMapping);
      }
      // The panel is already lit by the firmware's GOP framebuffer, which is the one thing the original code's power-state word (the "powered" word
      // of the state pair) is meant to say; the platform subclass that normally writes it is not part of this
-@@ -1490,8 +1618,55 @@
+@@ -1490,8 +1636,55 @@ public:
          // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
          unsigned hz=native_legacy_refresh_hz();
          if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
@@ -373,7 +423,7 @@
      bool isMainDisplay() override {return primary;}
      // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
      // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
-@@ -1567,6 +1742,11 @@
+@@ -1567,6 +1760,11 @@ public:
                  native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
@@ -385,7 +435,15 @@
              shadowValid=false;
              transferred=true;
              native_legacy_frame_observed(1,0,0,0,0,0);
-@@ -1653,10 +1833,10 @@
+@@ -1636,6 +1834,7 @@ public:
+                 }
+                 noteScanTaken(request,directSlots[slot].memory);
+                 native_legacy_swap_stage(1);
++                houjiCleanSlot(slot,uint32_t(sourceStride));
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 if(phase1) {
+@@ -1653,10 +1852,10 @@ public:
              native_legacy_direct[7]=native_legacy_direct[7]+1;
          }
          if(snapshotPin.deferFallbackKickIfActive())return;
@@ -399,7 +457,7 @@
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -1671,6 +1851,14 @@
+@@ -1671,6 +1870,14 @@ public:
              }
              return;
          }
@@ -414,7 +472,7 @@
          // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
          // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
          IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
-@@ -1681,11 +1869,16 @@
+@@ -1681,11 +1888,16 @@ public:
          if(half) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -432,7 +490,7 @@
              {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
              obsPath(5);
-@@ -1720,14 +1913,19 @@
+@@ -1720,14 +1932,19 @@ public:
          }
          if(stored==UINT64_MAX) {
              shadowValid=false;
