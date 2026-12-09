@@ -480,7 +480,7 @@ houjiTouchBitBang(void)
 
 	volatile uint32_t *irq_io = (volatile uint32_t *)(tlmm + 0x1000ULL * 162 + 4);
 	uint32_t touchAttnActive = 1u;
-	uint32_t touchHbMs = 8u;
+	uint32_t touchHbMs = 0u;
 	PE_parse_boot_argn("houji-touch-attn", &touchAttnActive, sizeof(touchAttnActive));
 	PE_parse_boot_argn("houji-touch-hb", &touchHbMs, sizeof(touchHbMs));
 	if (touchHbMs > 100u) {

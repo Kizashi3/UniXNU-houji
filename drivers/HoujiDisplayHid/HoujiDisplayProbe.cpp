@@ -435,6 +435,11 @@ void native_legacy_display_late_probe(void) {
                     const char type[] = "display-subsystem";
                     OSData *data = OSData::withBytes(type, sizeof(type));
                     if (displayTreeParent && data && nub->setProperty("device_type", data)) {
+                        const uint32_t dotPitch = 460u;
+                        OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch));
+                        const bool pitchSet = pitchData && nub->setProperty("dot-pitch", pitchData);
+                        OSSafeReleaseNULL(pitchData);
+                        IOLog("HoujiDisplay: dot-pitch=%u set=%u\n", dotPitch, pitchSet ? 1u : 0u);
                         nub->setName("gop-display", gIODTPlane);
                         dtAttached = nub->attachToParent(displayTreeParent, gIODTPlane);
                     }

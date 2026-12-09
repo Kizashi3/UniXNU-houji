@@ -6,7 +6,7 @@ Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers 
 5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index ca1b7eb..cae86bb 100644
+index ca1b7eb..a7106ea 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -7773,30 +7773,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
@@ -71,7 +71,7 @@ index ca1b7eb..cae86bb 100644
  			}
  			at += entry->d_reclen;
  		}
-@@ -7826,22 +7822,94 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -7826,22 +7822,61 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -84,38 +84,18 @@ index ca1b7eb..cae86bb 100644
 +native_ls_store_drop(proc_t p, user_addr_t scratch)
 +{
 +	/* LaunchServices keeps its database in Library/Caches of lsd's data container, whose UUID is generated per Data volume.
-+	 * Drop stale (< 9 MiB) com.apple.LaunchServices-* once before lsd starts so lsd rebuilds its cache from /Applications
-+	 * union (owner-staged-apps=1) and /System/Cryptexes/OS, then mark /private/var/ngpu/ls-store-rebuilt-v2 once a full
-+	 * (>= 9 MiB) database is persisted so subsequent boots skip the ~2.5 min rebuild. Pass houji-ls-drop=1 to force drop.
-+	 * Status: -2 marker skip, -3 already rebuilt & marked, removed * 1000 + containers looked at, or -errno. */
-+	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-v2";
++	 * Drop com.apple.LaunchServices-* on every boot before lsd starts so lsd rebuilds its cache from the /Applications union
++	 * view (owner-staged-apps=1) and /System/Cryptexes/OS view. Status: removed * 1000 + data containers looked at. */
 +	static const char *const parents[] = {
 +		"/private/var/mobile/Containers/Data/InternalDaemon",
 +		"/private/var/containers/Data/InternalDaemon",
 +		"/private/var/containers/Data/System"
 +	};
 +	static const char prefix[] = "com.apple.LaunchServices-";
-+	vfs_context_t ctx = vfs_context_current();
-+	uint32_t force_drop = 0;
-+	PE_parse_boot_argn("houji-ls-drop", &force_drop, sizeof(force_drop));
-+	if (!force_drop) {
-+		vnode_t mvp = NULLVP;
-+		if (!vnode_lookup(marker, 0, &mvp, ctx)) {
-+			vnode_put(mvp);
-+			native_ls_store_status = -2;
-+			return;
-+		}
-+	} else {
-+		struct unlink_args mreq = {.path = scratch + 0xc00};
-+		int32_t mres = 0;
-+		if (!copyout(marker, mreq.path, sizeof(marker))) {
-+			(void)unlink(p, &mreq, &mres);
-+		}
-+	}
 +	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
 +	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
 +	char *path = kalloc_data(256, Z_WAITOK);
-+	int removed = 0, looked = 0, already_rebuilt = 0;
++	int removed = 0, looked = 0;
 +	if (!containers || !files || !path) {
 +		native_ls_store_status = -ENOMEM;
 +		goto done;
@@ -142,19 +122,6 @@ index ca1b7eb..cae86bb 100644
 +			looked++;
 +			for (unsigned j = 0; j < n; ++j) {
 +				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
-+				if (!force_drop) {
-+					vnode_t fvp = NULLVP;
-+					if (!vnode_lookup(path, 0, &fvp, ctx)) {
-+						off_t fsize = 0;
-+						errno_t serr = vnode_size(fvp, &fsize, ctx);
-+						vnode_put(fvp);
-+						if (!serr && fsize >= (off_t)(9 * 1024 * 1024)) {
-+							(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
-+							already_rebuilt = 1;
-+							continue;
-+						}
-+					}
-+				}
 +				struct unlink_args request = {.path = scratch + 0xc00};
 +				int32_t result = 0;
 +				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
@@ -165,7 +132,7 @@ index ca1b7eb..cae86bb 100644
  	}
 -	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 -	native_ls_store_status = removed;
-+	native_ls_store_status = (already_rebuilt && !removed) ? -3 : (removed * 1000 + looked);
++	native_ls_store_status = removed * 1000 + looked;
 +done:
 +	if (containers) {
 +		kfree_data(containers, 128 * 64);
@@ -179,7 +146,7 @@ index ca1b7eb..cae86bb 100644
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -7873,10 +7941,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7873,10 +7908,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
@@ -192,7 +159,7 @@ index ca1b7eb..cae86bb 100644
  
  	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
  	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
-@@ -8449,15 +8517,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8449,15 +8484,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));

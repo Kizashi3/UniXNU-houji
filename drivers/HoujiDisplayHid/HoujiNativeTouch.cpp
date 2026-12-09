@@ -7,6 +7,9 @@
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -64,9 +67,18 @@ void logTouchClients(IOService *device)
             continue;
         }
         while (auto service = OSDynamicCast(IOService, clients->getNextObject())) {
-            IOLog("HOUJI-NATIVEHID: interface client=%s HIDServiceSupport=%d\n",
+            OSObject *sdObj = service->copyProperty("SurfaceDimensions");
+            OSDictionary *sd = OSDynamicCast(OSDictionary, sdObj);
+            uint32_t sdW = 0, sdH = 0;
+            if (sd) {
+                if (auto w = OSDynamicCast(OSNumber, sd->getObject("Width"))) sdW = w->unsigned32BitValue();
+                if (auto h = OSDynamicCast(OSNumber, sd->getObject("Height"))) sdH = h->unsigned32BitValue();
+            }
+            OSSafeReleaseNULL(sdObj);
+            IOLog("HOUJI-NATIVEHID: interface client=%s HIDServiceSupport=%d SurfaceDimensions=%u,%u\n",
                 service->getMetaClass()->getClassName(),
-                service->getProperty("HIDServiceSupport") == kOSBooleanTrue);
+                service->getProperty("HIDServiceSupport") == kOSBooleanTrue,
+                sdW, sdH);
         }
         clients->release();
     }
@@ -80,11 +92,17 @@ constexpr unsigned kReportBytes = 2 + kContactBytes * kHoujiTouchContacts;
 // Touch Screen application; each Finger reports Tip Switch, Confidence,
 // Contact Identifier and 16-bit X/Y. The report ends with Contact Count.
 #define HOUJI_FINGER_DESC                                                       \
-    0x09, 0x22, 0xa1, 0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,      \
-    0x95, 0x01, 0x81, 0x02, 0x09, 0x47, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,      \
-    0x81, 0x03, 0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff,      \
-    0x00, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f,      \
-    0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02, 0x05, 0x0d, 0xc0,
+    0x09, 0x22, 0xa1, 0x02,                                                     \
+    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,     \
+    0x09, 0x47, 0x81, 0x02,                                                     \
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03,                                         \
+    0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x81, 0x02, \
+    0x05, 0x01, 0x55, 0x0e, 0x65, 0x11,                                         \
+    0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01,                       \
+    0x35, 0x00, 0x46, 0x97, 0x02, 0x09, 0x30, 0x81, 0x02,                       \
+    0x35, 0x00, 0x46, 0xc2, 0x05, 0x09, 0x31, 0x81, 0x02,                       \
+    0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00,                             \
+    0x05, 0x0d, 0xc0,
 
 constexpr uint8_t kTouchDescriptor[] = {
     0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, kReportID,
@@ -98,6 +116,10 @@ constexpr uint8_t kTouchDescriptor[] = {
     0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0xc0,
 };
 #undef HOUJI_FINGER_DESC
+
+struct HoujiStrokePt { uint16_t dtMs; uint16_t x; uint16_t y; uint8_t act; uint8_t pad; };
+constexpr unsigned kStrokeCap = 512;
+HoujiStrokePt gStrokePts[kStrokeCap];
 
 uint16_t normalize(uint16_t raw, unsigned max)
 {
@@ -143,6 +165,10 @@ private:
     uint32_t dupCount = 0;
     uint32_t hbCount = 0;
     uint8_t stationaryToggle = 0;
+    uint64_t strokeStartTicks = 0;
+    unsigned strokeLen = 0;
+    unsigned strokesLogged = 0;
+    bool strokeRecording = false;
 };
 
 OSDefineMetaClassAndStructors(HoujiNativeTouch, IOHIDDevice)
@@ -211,7 +237,8 @@ void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned c
             moveCount++;
         }
     }
-    const bool toggleY = sameCoords && (stationaryToggle != 0);
+    /* Only apply sub-pixel dither on explicit heartbeat frames (when enabled via houji-touch-hb>0). */
+    const bool toggleY = isHeartbeat && sameCoords && (stationaryToggle != 0);
     uint8_t report[kReportBytes] = {kReportID};
     unsigned slot = 0;
     unsigned active = 0;
@@ -237,6 +264,38 @@ void HoujiNativeTouch::submitFrame(const HoujiTouchContact *contacts, unsigned c
             reportCount, moveCount, dupCount, hbCount);
     }
     if (status == kIOReturnSuccess) {
+        /* Record first 4 bottom-edge strokes (y >= 2600) in RAM and dump only after lift-off. */
+        if (previousCount == 0 && count > 0 && strokesLogged < 4 && contacts[0].y >= 2600) {
+            strokeRecording = true;
+            strokeStartTicks = mach_absolute_time();
+            strokeLen = 0;
+        }
+        if (strokeRecording) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - strokeStartTicks, &ns);
+            uint32_t ms = static_cast<uint32_t>(ns / 1000000ULL);
+            if (strokeLen < kStrokeCap) {
+                gStrokePts[strokeLen++] = {
+                    static_cast<uint16_t>(ms > 65535u ? 65535u : ms),
+                    count > 0 ? contacts[0].x : previous[0].x,
+                    count > 0 ? contacts[0].y : previous[0].y,
+                    static_cast<uint8_t>(count),
+                    0
+                };
+            }
+            if (count == 0) {
+                strokeRecording = false;
+                strokesLogged++;
+                IOLog("HOUJI-STROKE #%u: samples=%u dur_ms=%u\n", strokesLogged, strokeLen, ms);
+                /* Dump start (first 8) and tail (last 24) samples so lift-off trajectory & velocity are exact. */
+                for (unsigned i = 0; i < strokeLen; ++i) {
+                    if (i < 8 || i + 24 >= strokeLen || (i % 8) == 0) {
+                        IOLog("HOUJI-STROKE #%u[%u]: t=%ums x=%u y=%u act=%u\n",
+                            strokesLogged, i, gStrokePts[i].dtMs, gStrokePts[i].x, gStrokePts[i].y, gStrokePts[i].act);
+                    }
+                }
+            }
+        }
         for (unsigned i = 0; i < count; ++i) {
             previous[i] = contacts[i];
         }
