@@ -332,10 +332,23 @@ index 8d2cad3..2ac9dc9 100644
  #endif
  	/*NOTREACHED*/
 diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
-index 3133708..ec49ecb 100644
+index 3133708..0145ca3 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -1899,3 +1899,106 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+@@ -152,8 +152,12 @@ TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", false);
+ #if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT
+ TUNABLE(bool, enable_processor_exit, "processor_exit", true);
+ #else
++#if defined(BCM2837)
++TUNABLE(bool, enable_processor_exit, "processor_exit", true);
++#else
+ TUNABLE(bool, enable_processor_exit, "processor_exit", false);
+ #endif
++#endif
+ 
+ SECURITY_READ_ONLY_LATE(int)    master_cpu = 0;
+ 
+@@ -1899,3 +1903,105 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
  }
  
  #endif /* defined(__arm64__) */
@@ -371,7 +384,6 @@ index 3133708..ec49ecb 100644
 +#if defined(BCM2837)
 +	houji_cpu_hotplug_enabled = en ? 1u : 0u;
 +	if (en) {
-+		enable_processor_exit = true;
 +		if (!sched_is_cpu_init_completed()) {
 +			sched_cpu_init_completed();
 +		}
