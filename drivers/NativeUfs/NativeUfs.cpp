@@ -1343,7 +1343,7 @@ static bool houjiFirmwareReadsEnabled ()
   return gStoreGeometry.valid && PE_parse_boot_argn ("houji-battery-mode", &enabled, sizeof (enabled)) && (enabled == 1 || enabled == 2);
 }
 
-// HoujiFirmwareUfs.inc deferred to Phase 2 (ADSP/battery/modem)
+#include "HoujiFirmwareUfs.inc"
 
 extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
 

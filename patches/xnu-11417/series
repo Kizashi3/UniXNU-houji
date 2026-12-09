@@ -84,3 +84,4 @@ houji-shared-region-slide-clamp.patch
 houji-user-abort-diag.patch
 houji-39bit-va-t0sz25.patch
 houji-vmm-filter-backlight-ca-env.patch
+houji-p3x-power-sched-storage.patch

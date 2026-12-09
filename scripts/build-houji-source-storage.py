@@ -75,6 +75,54 @@ def compile_cpp(record: dict, source: Path, output: Path, includes: list[str], e
     print(f"COMPILED {source.name} -> {output.name} ({output.stat().st_size} B)")
 
 
+def compile_c(record: dict, source: Path, output: Path, includes: list[str], extra: list[str]) -> None:
+    arguments = record["arguments"]
+    cmd = []
+    i = 0
+    replaced = False
+    while i < len(arguments):
+        val = arguments[i]
+        if val == record["file"]:
+            cmd.extend(["-x", "c", "-std=gnu11", str(source)])
+            replaced = True
+        elif val == "-o":
+            cmd.extend(["-o", str(output)])
+            i += 1
+        elif i == 0 and val.endswith("clang++"):
+            cmd.append(val[:-2])
+        elif val in ("-MF", "-MT", "-MQ", "-MJ", "-x"):
+            i += 1
+        elif val in ("-MD", "-MMD", "-MP", "--driver-mode=g++", "-fsized-deallocation",
+                     "-fc++-static-destructors=none", "-fapple-kext", "-xc++", "-xobjective-c++",
+                     "-fno-rtti", "-fno-exceptions", "-fcheck-new", "-fapple-pragma-pack"):
+            pass
+        elif val.startswith("-std=") or val.startswith("-stdlib="):
+            pass
+        elif val == "-Xclang" and i + 1 < len(arguments) and arguments[i + 1].startswith("-W"):
+            i += 1
+        elif not val.startswith("-W"):
+            cmd.append(val)
+        i += 1
+    if not replaced:
+        raise SystemExit("IOPlatformExpert.cpo.json missing source path")
+    cmd += [
+        "-Wall", "-Wextra", "-Wno-error",
+        "-Wno-unused-parameter", "-Wno-unknown-warning-option",
+        "-Wno-sign-conversion", "-Wno-implicit-int-conversion",
+        "-mgeneral-regs-only",
+        *includes,
+        *extra,
+    ]
+    (output.with_suffix(".cmd.json")).write_text(json.dumps(cmd, indent=2) + "\n")
+    res = subprocess.run(cmd, cwd=record["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (output.with_suffix(".log")).write_text(res.stdout)
+    if res.returncode != 0:
+        print(f"=== FAILED compiling C {source.name} ===", file=sys.stderr)
+        print(res.stdout, file=sys.stderr)
+        raise SystemExit(res.returncode)
+    print(f"COMPILED C {source.name} -> {output.name} ({output.stat().st_size} B)")
+
+
 def main() -> int:
     device = Path(os.environ.get("UNIXNU_DEVICE", str(ROOT))).resolve()
     driver_dir = device / "drivers/NativeUfs"
@@ -122,6 +170,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     includes = [
         "-I", str(storage_inc),
         "-I", str(driver_dir),
+        "-I", str(driver_dir / "battery"),
         "-I", str(ramblock_dir),
         "-I", str(keystore_dir),
         "-I", str(ROOT / ".cache/xnu-work/osfmk"),
@@ -153,6 +202,16 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                 raise SystemExit(f"Expected globalized symbol {sym} missing in {late}")
             objects.append(late)
         else:
+            objects.append(obj)
+
+    battery_dir = driver_dir / "battery"
+    if (battery_dir / "HoujiBatteryEntry.cpp").is_file():
+        for unit in sorted([*battery_dir.glob("*.c"), *battery_dir.glob("*.cpp")]):
+            obj = out / (unit.stem + ".battery.o")
+            if unit.suffix == ".c":
+                compile_c(record, unit, obj, includes, extra)
+            else:
+                compile_cpp(record, unit, obj, includes, extra)
             objects.append(obj)
 
     archive = out / "libHoujiSourceStorage.a"

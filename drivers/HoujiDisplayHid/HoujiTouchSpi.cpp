@@ -6,6 +6,7 @@
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+extern "C" void houji_battery_board_start(void) __attribute__((weak));
 #include <stdint.h>
 #include <string.h>
 
@@ -578,7 +579,7 @@ houjiTouchProbe(void)
 	IOSleep(6000);
 	int bbPower = houjiTouchPowerOn();
 	HOUJI_FB_LOG("touch v30: power=%d", bbPower);
-	/* Battery board service optional on iOS 18. */
+	if (&houji_battery_board_start) houji_battery_board_start();
 	HOUJI_FB_LOG("touch v30: reset about to run");
 	IOSleep(6000);
 	houjiTouchReset();
