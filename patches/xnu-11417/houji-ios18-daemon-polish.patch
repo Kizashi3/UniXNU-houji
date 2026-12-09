@@ -1,4 +1,4 @@
-houji iOS 18 daemon/VFS polish: BTAudio hide, disabled.plist, backboardd AIR cache dir, pre-APFS MNT_CPROTECT strip (open/guarded/setattr/fcntl), staged-apps symlink+log, and register+slide HOUJI-EXC.
+iOS 18.6.2 (22G100) daemon/desktop polish for houji: pre-APFS MNT_CPROTECT strip, BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 default wallpaper 7600 PNG overlay, OS staged_system_apps union bindfs over /Applications, and PAC/exception telemetry.
 
 diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
 index 91969eb..563851b 100644
@@ -17,10 +17,10 @@ index 91969eb..563851b 100644
  		VATTR_SET(&va, va_dataprotect_class, tmp);
  
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b4f0baf..e746114 100644
+index 77ef2c4..0c2058a 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7844,6 +7844,92 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7875,6 +7875,109 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -79,21 +79,22 @@ index b4f0baf..e746114 100644
 +		}
 +	}
 +
-+	/* HOUJI-AIR-CACHE: pre-create persistent AIR shader cache dir writable by backboardd inside its sandbox. */
++	/* HOUJI-AIR-CACHE: pre-create Apple metal shader cache dir writable by backboardd inside its sandbox. */
 +	{
 +		uint32_t air_cache = 1;
 +		PE_parse_boot_argn("houji-air-cache", &air_cache, sizeof(air_cache));
 +		if (air_cache) {
-+			static const char *const dirs[2] = {
++			static const char *const dirs[3] = {
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd",
-+			    "/private/var/mobile/Library/Caches/com.apple.backboardd/NativeAdrenoMetal-air",
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal",
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air",
 +			};
 +			int perr = native_gpu_addon_parents(p, scratch,
-+			    "/private/var/mobile/Library/Caches/com.apple.backboardd/NativeAdrenoMetal-air/.keep");
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air/.keep");
 +			int aerr = perr;
 +			if (!perr) {
 +				vfs_context_t ctx = vfs_context_current();
-+				for (int k = 0; k < 2 && !aerr; ++k) {
++				for (int k = 0; k < 3 && !aerr; ++k) {
 +					vnode_t dvp = NULLVP;
 +					aerr = vnode_lookup(dirs[k], VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
 +					if (!aerr) {
@@ -101,7 +102,7 @@ index b4f0baf..e746114 100644
 +						VATTR_INIT(&va);
 +						VATTR_SET(&va, va_uid, 501);
 +						VATTR_SET(&va, va_gid, 501);
-+						VATTR_SET(&va, va_mode, k == 1 ? 0777 : 0755);
++						VATTR_SET(&va, va_mode, k >= 1 ? 0777 : 0755);
 +						aerr = vnode_setattr(dvp, &va, ctx);
 +						vnode_put(dvp);
 +					}
@@ -110,10 +111,26 @@ index b4f0baf..e746114 100644
 +			printf("HOUJI-AIR-CACHE: parents=%d attr=%d\n", perr, aerr);
 +		}
 +	}
++
++	/* HOUJI-WALLPAPER-7600: overlay iPhone15,2 (D73) default wallpaper 7600 with PNG in place of Background.HEIC. */
++	{
++		static const char wp7600_src[] = "/private/var/ngpu/wallpaper";
++		static const char wp7600_dst[] =
++		    "/Library/Wallpaper/Collections/iPhone-D73-D74.wallpaperCollection/Wallpapers/"
++		    "7600.Space_Black-D73.wallpaper/7600.DK_Background-393w-852h@3x~iphone.ca";
++		volatile int wp_stage = 0, wp_err = -1;
++		native_gpu_addon_mount(p, scratch, 0x800, wp7600_src, sizeof(wp7600_src), wp7600_dst, sizeof(wp7600_dst),
++		    "/Library/Wallpaper/Collections/iPhone-D73-D74.wallpaperCollection/Wallpapers/"
++		    "7600.Space_Black-D73.wallpaper/7600.DK_Background-393w-852h@3x~iphone.ca/assets/Black Mask.png",
++		    "/Library/Wallpaper/Collections/iPhone-D73-D74.wallpaperCollection/Wallpapers/"
++		    "7600.Space_Black-D73.wallpaper/7600.DK_Background-393w-852h@3x~iphone.ca/Background.png",
++		    &wp_stage, &wp_err);
++		printf("HOUJI-WALLPAPER-7600: stage=%d err=%d\n", wp_stage, wp_err);
++	}
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8028,6 +8114,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8059,6 +8162,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -150,7 +167,7 @@ index b4f0baf..e746114 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8151,6 +8267,10 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8182,6 +8315,10 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  		kfree_data(path, MAXPATHLEN);
  	}
  	vnode_put(vp);
@@ -161,6 +178,39 @@ index b4f0baf..e746114 100644
  }
  
  static int
+@@ -8220,6 +8357,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	memcpy(payload + 16, &mode, sizeof(mode));
+ 	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+ 	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++	/* HOUJI-APPS-UNION: union-mount OS /private/var/staged_system_apps over /Applications before Data covers /private/var. */
++	volatile int houji_apps_stage = 0, houji_apps_err = -1;
++	uint32_t houji_apps_union = 1;
++	PE_parse_boot_argn("houji-apps-union", &houji_apps_union, sizeof(houji_apps_union));
++	if (houji_apps_union) {
++		static const char apps_src[] = "/private/var/staged_system_apps";
++		static const char apps_dst[] = "/Applications";
++		native_gpu_addon_mount(p, scratch, 0x400, apps_src, sizeof(apps_src), apps_dst, sizeof(apps_dst),
++		    "/Applications/Preferences.app/Info.plist", "/Applications/MobileSafari.app/Info.plist",
++		    &houji_apps_stage, &houji_apps_err);
++	}
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = 0, .data = scratch + 0x200};
+ 	int32_t result = 0;
+@@ -8242,6 +8390,14 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error && houji_apps_union) {
++		vnode_t app_probe = NULLVP;
++		int post_err = vnode_lookup("/Applications/MobileSafari.app/Info.plist", 0, &app_probe, vfs_context_current());
++		if (!post_err) {
++			vnode_put(app_probe);
++		}
++		printf("HOUJI-APPS-UNION: pre=%d/%d post=%d\n", houji_apps_stage, houji_apps_err, post_err);
++	}
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 1b10c8a..4058033 100644
 --- a/bsd/vfs/kpi_vfs.c

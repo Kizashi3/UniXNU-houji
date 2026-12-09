@@ -1,4 +1,4 @@
-Per-process kern.hv_vmm_present filter, AppleARMBacklight conformsTo hook, and backboardd CA + AIR cache env injection for houji iOS 18.6.2.
+Per-process kern.hv_vmm_present filter, AppleARMBacklight conformsTo hook, backboardd CA + AIR cache, and NativeMetal UBWC/flag env injection for houji iOS 18.6.2.
 
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
 index fb0b67c..deb3d57 100644
@@ -93,10 +93,10 @@ index fb0b67c..deb3d57 100644
  }
  
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 46676e2..b4f0baf 100644
+index 46676e2..77ef2c4 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6100,6 +6100,58 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6100,6 +6100,89 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -135,7 +135,8 @@ index 46676e2..b4f0baf 100644
 +				unsigned air_cache = 1;
 +				PE_parse_boot_argn("houji-air-cache", &air_cache, sizeof(air_cache));
 +				if (air_cache != 0) {
-+					static const char kAirCache[] = "NATIVE_METAL_CACHE_DIR=/private/var/mobile/Library/Caches/com.apple.backboardd/NativeAdrenoMetal-air";
++					/* Contains /com.apple.metal/ so NativeMetal air_cache skips mkdir_p(/private) and uses Apple metal shader cache sandbox naming. */
++					static const char kAirCache[] = "NATIVE_METAL_CACHE_DIR=/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air";
 +					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kAirCache), UIO_SYSSPACE, TRUE);
 +					if (error) {
 +						goto bad;
@@ -147,7 +148,37 @@ index 46676e2..b4f0baf 100644
 +					imgp->ip_argspace -= new_ptr_size;
 +					imgp->ip_envc++;
 +				}
-+				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nodetached=%u aircache=%u\n", allow_detached == 0 ? 1u : 0u, air_cache != 0 ? 1u : 0u);
++				unsigned nm_flags_log = 1;
++				PE_parse_boot_argn("houji-nm-flags", &nm_flags_log, sizeof(nm_flags_log));
++				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nodetached=%u aircache=%u nm=0x%x\n",
++				    allow_detached == 0 ? 1u : 0u, air_cache != 0 ? 1u : 0u, nm_flags_log);
++			}
++		}
++		/* Houji: inject NativeMetal diagnostic/fix env vars across Metal clients (default 0x1 = NATIVE_METAL_DISABLE_UBWC=1). */
++		{
++			static const char *const kNmEnvVars[5] = {
++				"NATIVE_METAL_DISABLE_UBWC=1",
++				"NATIVE_METAL_DISABLE_HEAP_TILED=1",
++				"NATIVE_METAL_DISABLE_FAST_SYNC=1",
++				"NATIVE_METAL_PREFER_GMEM_1X=1",
++				"NM_V2_COHERENT_CLIENT_IOSURFACE=0",
++			};
++			unsigned nm_flags = 1;
++			PE_parse_boot_argn("houji-nm-flags", &nm_flags, sizeof(nm_flags));
++			for (unsigned b = 0; b < 5 && nm_flags != 0; ++b) {
++				if ((nm_flags & (1u << b)) == 0) {
++					continue;
++				}
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kNmEnvVars[b]), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
 +			}
 +		}
 +	}

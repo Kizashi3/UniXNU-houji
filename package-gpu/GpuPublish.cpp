@@ -219,11 +219,14 @@ publish()
 	if (published) {
 		return false;
 	}
-	native_adreno_io_coherent = 1;
-	native_adreno_owned_coherent = 1;
-	native_adreno_walk_coherent[0] = 1;
+	uint32_t gpuCoh = 7;
+	PE_parse_boot_argn("houji-gpu-coh", &gpuCoh, sizeof(gpuCoh));
+	native_adreno_io_coherent = (gpuCoh & 1u) ? 1u : 0u;
+	native_adreno_owned_coherent = (gpuCoh & 2u) ? 1u : 0u;
+	native_adreno_walk_coherent[0] = (gpuCoh & 4u) ? 1u : 0u;
 	__asm__ volatile("dsb ishst" ::: "memory");
-	IOLog("HOUJI-COH: io=1 owned=1 walk=1 (WB+ISH + ASID-unmap)\n");
+	IOLog("HOUJI-COH: io=%u owned=%u walk=%u (mask=0x%x WB+ISH + ASID-unmap)\n",
+	    (unsigned)native_adreno_io_coherent, (unsigned)native_adreno_owned_coherent, (unsigned)native_adreno_walk_coherent[0], (unsigned)gpuCoh);
 	if (!(houji_dvfs_flags() & 1u) || !houji_cpu_dvfs_start()) {
 		houjiBoostCpuEpssOnce();
 	}
