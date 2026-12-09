@@ -2324,10 +2324,13 @@ static int houjiHaltRestart (unsigned int type)
     for (;;) { __asm__ volatile ("wfe"); }
   }
   if (type == kPEPanicDiagnosticsDone) {
-    if (gPanicBuf && gLogRegionBlocks && !gSnapshotActive && IOLockTryLock (gHost.lock)) {
+    if (gPanicBuf && gLogRegionBlocks) {
+      bool locked = IOLockTryLock (gHost.lock);
       houjiPanicSnapshotHeld ((uint32_t) mach_absolute_time ());
       houjiPanicConRingHeld ();
-      IOLockUnlock (gHost.lock);
+      if (locked) {
+        IOLockUnlock (gHost.lock);
+      }
     }
     houjiPsciReset ();
   }

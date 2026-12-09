@@ -2,14 +2,14 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 206fd50f..d0111c12 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4373,6 +4373,36 @@ is_io_service_set_authorization_id(
+@@ -4373,6 +4373,39 @@ is_io_service_set_authorization_id(
  }
  
  /* Routine io_service_open_ndr */
 +/*
 + * The native GPU driver names, by the property NativeSandboxGrantProcess on its accelerator service, the processes (a comma-separated list of
-+ * process names, the render server and the other processes that run its Metal plugin) to which it grants its own user client in place of the
-+ * sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
++ * process names, or "*" for all Metal clients) to which it grants its own user client in place of the sandbox's verdict: the original profiles
++ * name no class of that driver. Nothing else is affected.
 + */
 +extern "C" void proc_selfname(char * buf, int size);
 +static bool
@@ -26,6 +26,9 @@ index 206fd50f..d0111c12 100644
 +		while (at[length] && at[length] != ',') {
 +			++length;
 +		}
++		if (length == 1 && at[0] == '*') {
++			return true;
++		}
 +		/* A process name holds 16 characters, so a longer entry is compared by its first 16. */
 +		if (length && 0 == strncmp(name, at, length < sizeof(name) - 1 ? length : sizeof(name) - 1)
 +		    && (length >= sizeof(name) - 1 || name[length] == 0)) {
@@ -39,7 +42,7 @@ index 206fd50f..d0111c12 100644
  kern_return_t
  is_io_service_open_extended(
  	io_object_t _service,
-@@ -4401,7 +4431,7 @@ is_io_service_open_extended(
+@@ -4401,7 +4434,7 @@ is_io_service_open_extended(
  	}
  
  #if CONFIG_MACF
@@ -48,7 +51,7 @@ index 206fd50f..d0111c12 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -4560,7 +4590,9 @@ is_io_service_open_extended(
+@@ -4560,7 +4593,9 @@ is_io_service_open_extended(
  				res = kIOReturnNotPrivileged;
  			}
  #if CONFIG_MACF
@@ -59,7 +62,7 @@ index 206fd50f..d0111c12 100644
  				IOLog("IOUC %s failed MACF in process %s\n",
  				    client->getMetaClass()->getClassName(), creatorNameCStr);
  				res = kIOReturnNotPermitted;
-@@ -4568,6 +4600,7 @@ is_io_service_open_extended(
+@@ -4568,6 +4603,7 @@ is_io_service_open_extended(
  #endif
  
  			if ((kIOReturnSuccess == res)

@@ -1506,7 +1506,7 @@
     "__ZN25IOMobileFramebufferLegacyD2Ev": "0xfffffff009ccea90",
     "__ZN25IOMobileFramebufferLegacy10gMetaClassE": "0xfffffff00a78cec8",
     "__ZTV25IOMobileFramebufferLegacy": "0xfffffff007dbc980",
-    "_native_legacy_surface_descriptor": "0xfffffff009e25ee0",
+    "_native_legacy_surface_descriptor": "0xfffffff009e25d74",
     "_native_legacy_surface_width": "0xfffffff009e25e68",
     "_native_legacy_surface_height": "0xfffffff009e25e74",
     "_native_legacy_surface_stride": "0xfffffff009e25e8c",
@@ -1519,8 +1519,8 @@
   },
   "checks": [
     [
-      "0xfffffff009e25ee0",
-      "5f2403d5001440f9c0035fd6"
+      "0xfffffff009e25d74",
+      "5f2403d5001840f9c0035fd6"
     ],
     [
       "0xfffffff009e25e68",

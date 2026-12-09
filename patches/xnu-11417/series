@@ -38,7 +38,7 @@ mockfs-typed-allocation.patch
 native-lookup-trace.patch
 native-union-getattrlistbulk.patch
 native-union-lower-directory.patch
-native-union-statfs-fsid.patch
+native-union-one-volume.patch
 native-work-interval-trace.patch
 offline-component-load-probes.patch
 offline-legacy-start.patch
