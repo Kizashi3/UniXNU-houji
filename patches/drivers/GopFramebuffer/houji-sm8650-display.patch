@@ -231,16 +231,16 @@
 -        const uint32_t flush=mdp[kCtlFlush/4];
 +        const uint32_t flush=mdp[kHoujiCtlFlush/4];
 +        const uint32_t startBit=mdp[kHoujiCtlStart/4];
-+        const uint32_t wr=mdp[kHoujiTearLine/4]&0xffffu;
 +        const uint32_t fc=mdp[kHoujiIntfFc/4];
-+        if(wr<2670u)houjiSawScanout=true;
 +        const bool blank=(houji_panel_is_blank()!=0);
 +        const bool ctlBusy=((flush&houjiFlushMask)!=0u)||((startBit&1u)!=0u);
-+        const bool scanning=(wr<2670u);
-+        const bool postTeWindow=!ctlBusy && !scanning && !houjiSawScanout && (fc==houjiFlipFc) && (ns<14000000ull);
++        /* Do NOT wait on INTF_TEAR_LINE_COUNT (wr < 2670): wr is the panel's free-running
++         * 120 Hz TE counter and stays < 2670 for ~95% of every frame, stalling latch for 16-25 ms.
++         * Command-mode flip is latched once CTL_FLUSH & CTL_START clear and INTF_FRAME_COUNT advances. */
++        const bool waitTe=!ctlBusy && (fc==houjiFlipFc) && (ns<9000000ull);
          gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
 -        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;
-+        const bool pending=!blank && (ctlBusy || scanning || postTeWindow), late=ns>=25000000ull;
++        const bool pending=!blank && (ctlBusy || waitTe), late=ns>=18000000ull;
          if(pending && !late){armLatchTimer(false);return;}
          if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
              ++latchCoarseOvershoots;

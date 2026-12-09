@@ -1,0 +1,136 @@
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index 91969eb..4db8057 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -4405,6 +4405,10 @@ dropboth:
+ 		VATTR_SET(&va, va_dataprotect_class, tmp);
+ 
+ 		error = VNOP_SETATTR(vp, &va, ctx);
++		if (error == ENOTSUP && vp->v_mount != NULL &&
++		    !(vfs_flags(vp->v_mount) & MNT_CPROTECT)) {
++			error = 0;
++		}
+ 
+ 		vnode_put(vp);
+ 		break;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index beb6f14..362dba2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7829,6 +7829,60 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+ 	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
+ 	    native_cryptex_os_stage, native_cryptex_os_status);
++
++	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
++	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
++	{
++		uint32_t hide_bt = 1;
++		PE_parse_boot_argn("houji-hide-btaudio", &hide_bt, sizeof(hide_bt));
++		if (hide_bt) {
++			static const char empty_src[] = "/private/var/empty";
++			static const char bt_point[] = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
++			int derr = native_gpu_addon_parents(p, scratch, "/private/var/empty/.keep");
++			int berr = derr;
++			if (!derr) {
++				struct mount_args req = {.type = scratch + 0x400, .path = scratch + 0x420,
++				    .flags = MNT_RDONLY, .data = scratch + 0x500};
++				int32_t res = 0;
++				if (!(berr = copyout("bindfs", req.type, 7)) &&
++				    !(berr = copyout(bt_point, req.path, sizeof(bt_point))) &&
++				    !(berr = copyout(empty_src, req.data, sizeof(empty_src)))) {
++					native_bindfs_boot_mount = 1;
++					berr = mount(p, &req, &res);
++					native_bindfs_boot_mount = 0;
++				}
++			}
++			printf("HOUJI-BTAUDIO: hide BTAudioHALPlugin.driver dir=%d bind=%d\n", derr, berr);
++		}
++	}
++
++	/* HOUJI-DAEMONS: disable broken/absent-hardware daemons before launchd starts
++	 * (fairplayd.H2 Settings deadlock, cameracaptured 50MB corpse storm, bluetoothd, CommCenter, accessoryupdaterd). */
++	{
++		uint32_t dis_daemons = 1;
++		PE_parse_boot_argn("houji-disable-daemons", &dis_daemons, sizeof(dis_daemons));
++		if (dis_daemons) {
++			static const char disabled_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++			static const char disabled_xml[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++			    "<plist version=\"1.0\"><dict>\n"
++			    "\t<key>com.apple.fairplayd.H2</key><true/>\n"
++			    "\t<key>com.apple.cameracaptured</key><true/>\n"
++			    "\t<key>com.apple.bluetoothd</key><true/>\n"
++			    "\t<key>com.apple.CommCenter</key><true/>\n"
++			    "\t<key>com.apple.CommCenterMobileHelper</key><true/>\n"
++			    "\t<key>com.apple.CommCenterRootHelper</key><true/>\n"
++			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
++			    "</dict></plist>\n";
++			vfs_context_t ctx = vfs_context_current();
++			int perr = native_gpu_addon_parents(p, scratch, disabled_path);
++			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)disabled_xml,
++			    sizeof(disabled_xml) - 1, 0644, ctx);
++			printf("HOUJI-DAEMONS: disabled.plist parents=%d write=%d\n", perr, werr);
++		}
++	}
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index adabd23..5b6fae9 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5172,6 +5172,16 @@ openat_dprotected_internal(vfs_context_t ctx, user_addr_t path, int flags, int m
+ 	error = open1at(vfs_context_current(), &nd, flags, &va,
+ 	    NULL, NULL, retval, fd, authfd);
+ 
++	if ((error == ENOTSUP || error == EPERM || error == EINVAL) &&
++	    (flags & O_CREAT) && class != PROTECTION_CLASS_DEFAULT &&
++	    !(dpflags & (O_DP_GETRAWENCRYPTED | O_DP_GETRAWUNENCRYPTED | O_DP_AUTHENTICATE))) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, cmode & ACCESSPERMS);
++		NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, segflg, path, ctx);
++		error = open1at(vfs_context_current(), &nd, flags, &va,
++		    NULL, NULL, retval, fd, authfd);
++	}
++
+ 	return error;
+ }
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 7b3c26a..7205de3 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -948,6 +948,30 @@ exception_triage(
+ #endif /* MACH_BSD */
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#ifdef MACH_BSD
++	{
++		void *hproc = get_bsdtask_info(task);
++		if (hproc != NULL) {
++			const char *hname = proc_name_address(hproc);
++			if (hname != NULL &&
++			    (strcmp(hname, "PosterBoard") == 0 ||
++			     strcmp(hname, "Preferences") == 0 ||
++			     strcmp(hname, "mobileassetd") == 0 ||
++			     strcmp(hname, "SpringBoard") == 0 ||
++			     strcmp(hname, "backboardd") == 0)) {
++				static uint32_t houji_exc_logs = 0;
++				uint32_t seq = os_atomic_inc_orig(&houji_exc_logs, relaxed);
++				if (seq < 48u) {
++					printf("HOUJI-EXC: #%u pid=%d (%s) exc=%#x code0=%#llx code1=%#llx\n",
++					    seq + 1u, proc_pid(hproc), hname, (unsigned)exception,
++					    (unsigned long long)code[0],
++					    (unsigned long long)(codeCnt > 1 ? code[1] : 0));
++				}
++			}
++		}
++	}
++#endif
++
+ #if __has_feature(ptrauth_calls)
+ 	if (exception & EXC_PTRAUTH_BIT) {
+ 		exception &= ~EXC_PTRAUTH_BIT;
