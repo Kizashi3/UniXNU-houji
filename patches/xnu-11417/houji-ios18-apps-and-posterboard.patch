@@ -1,0 +1,546 @@
+Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers on iOS 18.6.2 (22G100):
+1. bindfs_vget + MNTK_PATH_FROM_ID + VOL_CAP_FMT_PERSISTENTOBJECTIDS|VOL_CAP_FMT_PATH_FROM_ID so LaunchServices resolves /Applications & Cryptex union bundles by file ID.
+2. Dynamic native_ls_store_drop (scans all 3 container roots every boot) + owner-staged-apps=1 union of OS /private/var/staged_system_apps over /Applications.
+3. owner-dataprotect=1 xattr-backed va_dataprotect_class emulation (default class D) in VNOP_GETATTR, VNOP_SETATTR, and vn_open_auth_do_create so PosterBoard accepts its data store.
+4. native_kobj_map_grant allowing io_connect_map/unmap_memory (2863/2864) on AGXDeviceUserClient for sandboxed Metal clients (poster extensions, iconservicesagent, WebKit GPU).
+5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ca1b7eb..a7106ea 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7773,30 +7773,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
+  * Status for the boot log: files removed, or -2 done before, or -errno. */
+ #include <sys/dirent.h>
+ volatile int native_ls_store_status = -1;
+-static void
+-native_ls_store_drop(proc_t p, user_addr_t scratch)
++static int
++native_ls_store_names(const char *path, const char *prefix, char (*names)[64], unsigned max, unsigned *found)
+ {
+-	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-1";
+-	static const char caches[] = "/private/var/mobile/Containers/Data/InternalDaemon/5C583048-0C53-456F-B110-BB12068B787F/Library/Caches";
+-	static const char prefix[] = "com.apple.LaunchServices-";
++	/* The entries of directory path whose names start with prefix ("" for all but . and ..), at most max of them. */
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP;
+-	if (!vnode_lookup(marker, 0, &vp, ctx)) {
+-		vnode_put(vp);
+-		native_ls_store_status = -2;
+-		return;
+-	}
+-	int error = vnode_lookup(caches, 0, &vp, ctx);
++	*found = 0;
++	int error = vnode_lookup(path, 0, &vp, ctx);
+ 	if (error) {
+-		native_ls_store_status = -error;
+-		return;
++		return error;
+ 	}
+-	char names[8][64];
+-	unsigned found = 0;
+ 	char *buffer = kalloc_data(4096, Z_WAITOK);
+ 	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (!uio) {
++		error = ENOMEM;
++	}
+ 	int eof = 0;
+-	while (uio && !eof && found < 8) {
++	const size_t prefix_length = strlen(prefix);
++	while (uio && !eof && *found < max) {
+ 		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
+ 		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
+ 		int entries = 0;
+@@ -7807,14 +7802,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 		if (!used) {
+ 			break;
+ 		}
+-		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 8;) {
++		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && *found < max;) {
+ 			const struct dirent *entry = (const struct dirent *)(buffer + at);
+ 			if (!entry->d_reclen) {
+ 				break;
+ 			}
+-			if (entry->d_namlen < sizeof(names[0]) && !strncmp(entry->d_name, prefix, sizeof(prefix) - 1)) {
+-				memcpy(names[found], entry->d_name, entry->d_namlen);
+-				names[found++][entry->d_namlen] = 0;
++			const int dot = entry->d_name[0] == '.' && (entry->d_namlen == 1 || (entry->d_namlen == 2 && entry->d_name[1] == '.'));
++			if (!dot && entry->d_namlen < 64 && !strncmp(entry->d_name, prefix, prefix_length)) {
++				memcpy(names[*found], entry->d_name, entry->d_namlen);
++				names[(*found)++][entry->d_namlen] = 0;
+ 			}
+ 			at += entry->d_reclen;
+ 		}
+@@ -7826,22 +7822,61 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 		kfree_data(buffer, 4096);
+ 	}
+ 	vnode_put(vp);
+-	if (error) {
+-		native_ls_store_status = -error;
+-		return;
++	return error;
++}
++static void
++native_ls_store_drop(proc_t p, user_addr_t scratch)
++{
++	/* LaunchServices keeps its database in Library/Caches of lsd's data container, whose UUID is generated per Data volume.
++	 * Drop com.apple.LaunchServices-* on every boot before lsd starts so lsd rebuilds its cache from the /Applications union
++	 * view (owner-staged-apps=1) and /System/Cryptexes/OS view. Status: removed * 1000 + data containers looked at. */
++	static const char *const parents[] = {
++		"/private/var/mobile/Containers/Data/InternalDaemon",
++		"/private/var/containers/Data/InternalDaemon",
++		"/private/var/containers/Data/System"
++	};
++	static const char prefix[] = "com.apple.LaunchServices-";
++	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
++	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
++	char *path = kalloc_data(256, Z_WAITOK);
++	int removed = 0, looked = 0;
++	if (!containers || !files || !path) {
++		native_ls_store_status = -ENOMEM;
++		goto done;
+ 	}
+-	int removed = 0;
+-	char path[192];
+-	for (unsigned i = 0; i < found; ++i) {
+-		snprintf(path, sizeof(path), "%s/%s", caches, names[i]);
+-		struct unlink_args request = {.path = scratch + 0xc00};
+-		int32_t result = 0;
+-		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+-			removed++;
++	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
++		unsigned count = 0;
++		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
++			continue;
++		}
++		for (unsigned i = 0; i < count; ++i) {
++			snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
++			unsigned n = 0;
++			if (native_ls_store_names(path, prefix, files, 8, &n)) {
++				continue;
++			}
++			looked++;
++			for (unsigned j = 0; j < n; ++j) {
++				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
++				struct unlink_args request = {.path = scratch + 0xc00};
++				int32_t result = 0;
++				if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
++					removed++;
++				}
++			}
+ 		}
+ 	}
+-	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+-	native_ls_store_status = removed;
++	native_ls_store_status = removed * 1000 + looked;
++done:
++	if (containers) {
++		kfree_data(containers, 128 * 64);
++	}
++	if (files) {
++		kfree_data(files, 8 * 64);
++	}
++	if (path) {
++		kfree_data(path, 256);
++	}
+ }
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7873,10 +7908,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+-	printf("HOUJI-GPU-ADDON: files=%d written=%d same=%d failed=%d err=%d ext=%d/%d cryptex=%d/%d\n",
++	printf("HOUJI-GPU-ADDON: files=%d written=%d same=%d failed=%d err=%d ext=%d/%d cryptex=%d/%d ls=%d\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+ 	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
+-	    native_cryptex_os_stage, native_cryptex_os_status);
++	    native_cryptex_os_stage, native_cryptex_os_status, native_ls_store_status);
+ 
+ 	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
+ 	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
+@@ -8449,15 +8484,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	memcpy(payload + 16, &mode, sizeof(mode));
+ 	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+ 	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
+-	/* HOUJI-APPS-UNION: union-mount OS /private/var/staged_system_apps over /Applications before Data covers /private/var. */
++	/* HOUJI-STAGED-UNION: union-mount sealed OS /private/var/staged_system_apps over /Applications before Data covers /private/var.
++	 * Enabled via upstream owner-staged-apps=1 (or legacy houji-apps-union=1). With bindfs_vget + native_ls_store_drop,
++	 * LaunchServices registers all 40 deletable system apps natively as built-in apps. */
+ 	volatile int houji_apps_stage = 0, houji_apps_err = -1;
+ 	uint32_t houji_apps_union = 0;
+-	PE_parse_boot_argn("houji-apps-union", &houji_apps_union, sizeof(houji_apps_union));
++	{
++		uint32_t owner_staged = 0;
++		PE_parse_boot_argn("owner-staged-apps", &owner_staged, sizeof(owner_staged));
++		PE_parse_boot_argn("houji-apps-union", &houji_apps_union, sizeof(houji_apps_union));
++		if (owner_staged == 1) {
++			houji_apps_union = 1;
++		}
++	}
+ 	if (houji_apps_union) {
+ 		static const char apps_src[] = "/private/var/staged_system_apps";
+ 		static const char apps_dst[] = "/Applications";
+-		native_gpu_addon_mount(p, scratch, 0x400, apps_src, sizeof(apps_src), apps_dst, sizeof(apps_dst),
+-		    "/Applications/Preferences.app/Info.plist", "/Applications/MobileSafari.app/Info.plist",
++		native_gpu_addon_mount(p, scratch, 0x800, apps_src, sizeof(apps_src), apps_dst, sizeof(apps_dst),
++		    "/Applications/Preferences.app/Info.plist", "/Applications/Weather.app/Info.plist",
+ 		    &houji_apps_stage, &houji_apps_err);
+ 	}
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 4d57bb5..c9a167a 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1881,7 +1881,10 @@ found:
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	/* Reading hw.pagesize (getpagesize / sysconf(_SC_PAGESIZE)) is left open so sandboxed Metal/WebKit GPU clients
++	 * can size IOSurface mappings without returning -1. */
++	const int page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
++	if (!from_kernel && !page_size_read) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 4466a64..f37c973 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -225,6 +225,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	vfs_setfsprivate(mp, xmp);
+ 	vfs_getnewfsid(mp);
+ 	vfs_setlocklocal(mp);
++	/* Paths from file IDs (fsgetpath, volfs): mount_lookupby_volfsid only finds a mount that says it can. See bindfs_vget. */
++	mp->mnt_kern_flag |= MNTK_PATH_FROM_ID;
+ 
+ 	/* fill in the stat block */
+ 	sp = vfs_statfs(mp);
+@@ -416,13 +418,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+-			/* don't support vget */
+-			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+-
++			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
++			 * from IDs are kept (CoreFoundation gives no file ID, which LaunchServices records bundles by, without them). */
+ 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+-			capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+-
+ 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+ 			/* dont' support interfaces that only make sense on a writable file system
+@@ -542,6 +541,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+ 	return 0;
+ }
+ 
++/*
++ * Lookup by file ID (fsgetpath, volfs paths). LaunchServices records a bundle's files by volume and file ID and resolves them
++ * back through fsgetpath; without a vfs_vget every bundle seen through a bind mount came back unresolvable, so it was registered
++ * with no platform and its plug-ins with no extension point (a widget extension then looks "restricted" to chronod). bindfs
++ * reports the lower file system's file IDs, so: get the lower vnode, take its path relative to the bound root, and look that
++ * path up from our root -- the vnode returned is ours, named and parented under the mount point, as build_path needs. An ID
++ * outside the bound tree is not found.
++ */
++static int
++bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
++{
++	struct bind_mount * bindm = MOUNTTOBINDMOUNT(mp);
++	vnode_t lowervp = NULLVP;
++	char * lowerpath = NULL;
++	char * rootpath = NULL;
++	const char * relative = NULL;
++	size_t rootlen;
++	int len, error;
++
++	*vpp = NULLVP;
++	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
++		return ENOTSUP;
++	}
++	error = VFS_VGET(vnode_mount(bindm->bindm_lowerrootvp), ino, &lowervp, ctx);
++	if (error) {
++		return error;
++	}
++	if (lowervp == bindm->bindm_lowerrootvp) {
++		vnode_put(lowervp);
++		error = vnode_get(bindm->bindm_rootvp);
++		if (error == 0) {
++			*vpp = bindm->bindm_rootvp;
++		}
++		return error;
++	}
++	lowerpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++	rootpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++	len = MAXPATHLEN;
++	error = vn_getpath(lowervp, lowerpath, &len);
++	vnode_put(lowervp);
++	if (error == 0) {
++		len = MAXPATHLEN;
++		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
++	}
++	if (error == 0) {
++		rootlen = strlen(rootpath);
++		if (rootlen == 1 && rootpath[0] == '/') {
++			relative = lowerpath + 1;
++		} else if (strncmp(lowerpath, rootpath, rootlen) == 0 && lowerpath[rootlen] == '/') {
++			relative = lowerpath + rootlen + 1;
++		}
++		error = relative && *relative ? vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, bindm->bindm_rootvp) : ENOENT;
++	}
++	kfree_data(lowerpath, MAXPATHLEN);
++	kfree_data(rootpath, MAXPATHLEN);
++	return error;
++}
++
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+ 
+ const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
+@@ -555,6 +612,7 @@ struct vfsops bindfs_vfsops = {
+ 	.vfs_root               = bindfs_root,
+ 	.vfs_getattr            = bindfs_vfs_getattr,
+ 	.vfs_sync               = bindfs_sync,
++	.vfs_vget               = bindfs_vget,
+ 	.vfs_init               = bindfs_init,
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 1b10c8a..091fddc 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -105,6 +105,7 @@
+ #include <sys/user.h>
+ #include <sys/lockf.h>
+ #include <sys/xattr.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ 
+ #include <kern/assert.h>
+@@ -3820,6 +3821,81 @@ struct vnop_getattr_args {
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++/*
++ * Data protection on a volume without content protection (a UniXNU owner Data volume is an unencrypted APFS volume, MNT_CPROTECT
++ * clear). APFS answers class 0 ("none") for every file there and keeps no class a caller sets, so a daemon that sets one and checks
++ * it back never sees it: PosterBoard creates its poster data store with NSFileProtectionNone (class D), finds the class missing,
++ * judges the store not viable and has no wallpaper. With boot-arg owner-dataprotect=1 a writable volume without content
++ * protection keeps the class a caller sets in an extended attribute, and a file without one reads as class D, which is what an
++ * unencrypted file is. Nothing is encrypted either way.
++ */
++#define NATIVE_DATAPROTECT_XATTR "com.unixnu.dataprotect-class"
++#define NATIVE_DATAPROTECT_CLASS_D 4
++
++static int
++native_dataprotect_emulated(vnode_t vp)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 0;
++		enabled = PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value)) && value == 1;
++	}
++	mount_t mp = vnode_mount(vp);
++	return enabled && mp != NULL && !(vfs_flags(mp) & MNT_CPROTECT) && !vfs_isrdonly(mp) &&
++	       (vnode_isreg(vp) || vnode_isdir(vp));
++}
++
++static void
++native_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t dp_class = 0;
++	size_t size = sizeof(dp_class);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++	if (vn_getxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, &size, XATTR_NOSECURITY, ctx) != 0 || dp_class == 0 || dp_class > 7) {
++		dp_class = NATIVE_DATAPROTECT_CLASS_D;
++	}
++	uio_free(uio);
++	vap->va_dataprotect_class = dp_class;
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++}
++
++/* Keeps the class asked for and takes it out of what the file system is asked to set (which would only drop it). */
++static void
++native_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t dp_class = vap->va_dataprotect_class;
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++	if (vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx) == 0) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++	uio_free(uio);
++}
++
++void native_dataprotect_store_class(vnode_t vp, uint32_t dp_class, vfs_context_t ctx);
++void
++native_dataprotect_store_class(vnode_t vp, uint32_t dp_class, vfs_context_t ctx)
++{
++	if (vp == NULLVP || dp_class == 0 || dp_class > 7 || !native_dataprotect_emulated(vp)) {
++		return;
++	}
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++	(void)vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx);
++	uio_free(uio);
++}
++
+ errno_t
+ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ {
+@@ -3833,6 +3909,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_getattr(vp, vap, ctx);
++	}
+ 
+ 	return _err;
+ }
+@@ -3861,6 +3940,12 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_setattr(vp, vap, ctx);
++		if (vap->va_active == 0) {
++			return 0;
++		}
++	}
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 9c57d59..372f8a6 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -210,10 +210,13 @@ bad:
+  * May do nameidone() to allow safely adding an FSEvent.  Cue off of ni_dvp to
+  * determine whether that has happened.
+  */
++extern void native_dataprotect_store_class(vnode_t vp, uint32_t dp_class, vfs_context_t ctx);
++
+ static int
+ vn_open_auth_do_create(struct nameidata *ndp, struct vnode_attr *vap, int fmode, boolean_t *did_create, boolean_t *did_open, vfs_context_t ctx)
+ {
+ 	uint32_t status = 0;
++	uint32_t saved_dp_class = 0;
+ 	vnode_t dvp = ndp->ni_dvp;
+ 	int batched;
+ 	int error;
+@@ -226,6 +229,12 @@ vn_open_auth_do_create(struct nameidata *ndp, struct vnode_attr *vap, int fmode,
+ 	if (fmode & O_EXCL) {
+ 		vap->va_vaflags |= VA_EXCLUSIVE;
+ 	}
++	if (dvp != NULLVP && dvp->v_mount != NULL &&
++	    !(vfs_flags(dvp->v_mount) & MNT_CPROTECT) &&
++	    VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		saved_dp_class = vap->va_dataprotect_class;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
+ 
+ #if NAMEDRSRCFORK
+ 	if (ndp->ni_cnd.cn_flags & CN_WANTSRSRCFORK) {
+@@ -282,6 +291,10 @@ vn_open_auth_do_create(struct nameidata *ndp, struct vnode_attr *vap, int fmode,
+ 
+ 	vp = ndp->ni_vp;
+ 
++	if (error == 0 && *did_create && vp != NULLVP && saved_dp_class != 0 && saved_dp_class != 4) {
++		native_dataprotect_store_class(vp, saved_dp_class, ctx);
++	}
++
+ 	if (*did_create) {
+ 		int     update_flags = 0;
+ 
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 6101a44..a93dae5 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4388,6 +4388,15 @@ native_sandbox_client_grant(IOUserClient * client)
+ 	return client && client->getProperty("NativeSandboxGrant") == kOSBooleanTrue;
+ }
+ 
++/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */
++extern "C" boolean_t native_adreno_connect_granted(io_object_t obj);
++extern "C" boolean_t
++native_adreno_connect_granted(io_object_t obj)
++{
++	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
++	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+index 7e94031..ef76ea4 100644
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -130,6 +130,25 @@ iokit_lookup_connect_port(
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
++ * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
++extern boolean_t native_adreno_connect_granted(io_object_t obj);
++boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++boolean_t
++native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
++{
++	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_kotype(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	boolean_t granted = native_adreno_connect_granted(obj);
++	iokit_remove_connect_reference(obj);
++	return granted;
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(
+ 	ipc_port_t      port)
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+index f91e128..9afef20 100644
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -129,6 +129,8 @@
+ #include <ipc/ipc_kmsg.h>
+ #include <ipc/ipc_policy.h>
+ #include <ipc/ipc_port.h>
++
++extern boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
+ #include <ipc/ipc_voucher.h>
+ #include <kern/sync_sema.h>
+ #include <kern/work_interval.h>
+@@ -588,10 +590,13 @@ ipc_kobject_server_internal(
+ 	int idx = ptr->kobjidx;
+ 	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
+ 
+-	/* Check kobject mig filter mask, if exists. */
++	/* Check kobject mig filter mask, if exists. The native GPU driver's own user client is mapped and unmapped by its
++	 * sandboxed Metal clients (iconservicesagent, the poster extensions), which the original profiles never let reach
++	 * io_connect_map_memory_into_task: native_kobj_map_grant lets those two routines through for that client only. */
+ 	if (filter_mask != NULL &&
+ 	    (idx == KOBJ_IDX_NOT_SET || !bitstr_test(filter_mask, idx)) &&
+-	    mac_task_kobj_msg_evaluate != NULL) {
++	    mac_task_kobj_msg_evaluate != NULL &&
++	    !native_kobj_map_grant(port, request_msgh_id)) {
+ 		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);

@@ -1,26 +1,10 @@
-iOS 18.6.2 (22G100) daemon/desktop polish for houji: pre-APFS MNT_CPROTECT strip, BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps + one-shot migration reset + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
+iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
-diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
-index 91969eb..563851b 100644
---- a/bsd/kern/kern_descrip.c
-+++ b/bsd/kern/kern_descrip.c
-@@ -4401,6 +4401,11 @@ dropboth:
- 
- 		struct vnode_attr va;
- 
-+		if (vp->v_mount != NULL && !(vfs_flags(vp->v_mount) & MNT_CPROTECT)) {
-+			vnode_put(vp);
-+			error = 0;
-+			break;
-+		}
- 		VATTR_INIT(&va);
- 		VATTR_SET(&va, va_dataprotect_class, tmp);
- 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 77ef2c4..0c2058a 100644
+index 64cb18e..ca1b7eb 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7875,6 +7875,129 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7877,129 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -150,7 +134,7 @@ index 77ef2c4..0c2058a 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8059,6 +8182,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8186,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -187,12 +171,10 @@ index 77ef2c4..0c2058a 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8182,6 +8335,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
- 		kfree_data(path, MAXPATHLEN);
- 	}
+@@ -8189,6 +8342,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
-+
+ 
 +static int
 +houji_unlink_path(proc_t p, user_addr_t scratch, const char *path)
 +{
@@ -263,9 +245,11 @@ index 77ef2c4..0c2058a 100644
 +	vnode_put(dvp);
 +	return error ? -error : total;
 +}
- 
++
  static int
-@@ -8220,6 +8444,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8225,6 +8449,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -283,7 +267,7 @@ index 77ef2c4..0c2058a 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8242,6 +8477,62 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8482,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -346,42 +330,10 @@ index 77ef2c4..0c2058a 100644
 +		}
 +	}
  done:
-diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 1b10c8a..4058033 100644
---- a/bsd/vfs/kpi_vfs.c
-+++ b/bsd/vfs/kpi_vfs.c
-@@ -3117,6 +3117,13 @@ vnode_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
- 		VATTR_CLEAR_ACTIVE(vap, va_uid);
- 		VATTR_CLEAR_ACTIVE(vap, va_gid);
- 	}
-+	if (vp->v_mount != NULL && !(vfs_flags(vp->v_mount) & MNT_CPROTECT) &&
-+	    VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
-+		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
-+		if (vap->va_active == 0) {
-+			return 0;
-+		}
-+	}
- 
- 	/*
- 	 * Make sure that extended security is enabled if we're going to try
-diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
-index 9c57d59..dda6fc9 100644
---- a/bsd/vfs/vfs_vnops.c
-+++ b/bsd/vfs/vfs_vnops.c
-@@ -226,6 +226,11 @@ vn_open_auth_do_create(struct nameidata *ndp, struct vnode_attr *vap, int fmode,
- 	if (fmode & O_EXCL) {
- 		vap->va_vaflags |= VA_EXCLUSIVE;
- 	}
-+	if (dvp != NULLVP && dvp->v_mount != NULL &&
-+	    !(vfs_flags(dvp->v_mount) & MNT_CPROTECT) &&
-+	    VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
-+		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
-+	}
- 
- #if NAMEDRSRCFORK
- 	if (ndp->ni_cnd.cn_flags & CN_WANTSRSRCFORK) {
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 7b3c26a..27ba088 100644
+index 7b3c26a..13e938c 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -89,6 +89,12 @@
@@ -397,7 +349,7 @@ index 7b3c26a..27ba088 100644
  #include <sys/reason.h>
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -948,6 +954,53 @@ exception_triage(
+@@ -948,6 +954,58 @@ exception_triage(
  #endif /* MACH_BSD */
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -416,6 +368,11 @@ index 7b3c26a..27ba088 100644
 +			     strncmp(hname, "CollectionsPost", 15) == 0 ||
 +			     strncmp(hname, "LegacyPoster", 12) == 0 ||
 +			     strncmp(hname, "GradientPoster", 14) == 0 ||
++			     strncmp(hname, "EmojiPoster", 11) == 0 ||
++			     strncmp(hname, "MercuryPoster", 13) == 0 ||
++			     strncmp(hname, "PaperBoard", 10) == 0 ||
++			     strcmp(hname, "lsd") == 0 ||
++			     strncmp(hname, "iconservices", 12) == 0 ||
 +			     strncmp(hname, "com.apple.datami", 16) == 0)) {
 +				static uint32_t houji_exc_logs = 0;
 +				uint32_t seq = os_atomic_inc_orig(&houji_exc_logs, relaxed);
