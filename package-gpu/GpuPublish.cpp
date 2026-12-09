@@ -144,8 +144,8 @@ extern "C" int native_adreno_present_begin_frame(uint32_t fence)
 {
 	uint32_t submitted = 0, completed = 0;
 	if (!native_adreno_fences(&submitted, &completed) || fence == 0) return 1;
-	for (unsigned i = 0; i < 160 && (int32_t)(completed - fence) < 0; ++i) {
-		IODelay(100);
+	for (unsigned i = 0; i < 64 && (int32_t)(completed - fence) < 0; ++i) {
+		(void)nx769j_gpu::gpuWaitIrq(500);
 		if (!native_adreno_fences(&submitted, &completed)) break;
 	}
 	return 1;
@@ -164,6 +164,8 @@ void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_Native
 IOService *native_adreno_accelerator_allocate(void);
 unsigned native_adreno_accelerator_instance_size(void);
 IOService *native_adreno_published_service(void);
+extern volatile uint32_t native_adreno_cp_aperture[4];
+extern volatile uint32_t native_adreno_wc_enabled;
 }
 
 namespace nx769j_gpu {
@@ -201,6 +203,15 @@ publish()
 		return false;
 	}
 	const IOReturn attached = gSubmit.attach(vm, ring);
+	if (!attached) {
+		configurePreemption(&gSubmit);
+	}
+	openCpAperture();
+	{
+		unsigned wc = 1;
+		PE_parse_boot_argn("gpu-wc", &wc, sizeof(wc));
+		native_adreno_wc_enabled = wc ? 1u : 0u;
+	}
 	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 	uint64_t ticks = 0;
 	if (!timer) {
@@ -225,8 +236,13 @@ publish()
 	native_adreno_owned_coherent = (gpuCoh & 2u) ? 1u : 0u;
 	native_adreno_walk_coherent[0] = (gpuCoh & 4u) ? 1u : 0u;
 	__asm__ volatile("dsb ishst" ::: "memory");
-	IOLog("HOUJI-COH: io=%u owned=%u walk=%u (mask=0x%x WB+ISH + ASID-unmap)\n",
-	    (unsigned)native_adreno_io_coherent, (unsigned)native_adreno_owned_coherent, (unsigned)native_adreno_walk_coherent[0], (unsigned)gpuCoh);
+	IOLog("HOUJI-COH: io=%u owned=%u walk=%u wc=%u (mask=0x%x WB+ISH + ASID-unmap)\n",
+	    (unsigned)native_adreno_io_coherent, (unsigned)native_adreno_owned_coherent, (unsigned)native_adreno_walk_coherent[0],
+	    (unsigned)native_adreno_wc_enabled, (unsigned)gpuCoh);
+	IOLog("HOUJI GPU TTBR: aperture=0x%x/0x%x check=0x%x mode=%u preempt=%u\n",
+	    (unsigned)native_adreno_cp_aperture[0], (unsigned)native_adreno_cp_aperture[1],
+	    (unsigned)native_adreno_cp_aperture[2], (unsigned)native_adreno_cp_aperture[3],
+	    gSubmit.preemption() ? 1u : 0u);
 	if (!(houji_dvfs_flags() & 1u) || !houji_cpu_dvfs_start()) {
 		houjiBoostCpuEpssOnce();
 	}
@@ -270,6 +286,10 @@ publish()
 	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	accelerator->setProperty("NativeSandboxGrantProcess", "*");
 	accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	// iOS/iPadOS libGFXShared reads these from IOAcceleratorES before exposing an EAGL/OpenGL ES renderer (PR #175).
+	accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+	accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+	accelerator->setProperty("IOGLESDefaultUseMetal", true);
 	IOService *attachParent = native_adreno_published_service();
 	if (attachParent) {
 		attachParent->setProperty("NativeSandboxGrantProcess", "*");

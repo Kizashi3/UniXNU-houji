@@ -58,10 +58,10 @@ index 6a0f166..7c7fae8 100644
  uint32_t udp_log_enable_flags = UDP_LOG_ENABLE_DEFAULT;
  SYSCTL_UINT(_net_inet_udp_log, OID_AUTO, enable,
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index baa051f..d1cb009 100644
+index 488969f..42fc073 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -999,6 +999,122 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
+@@ -988,6 +988,198 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
  }
  
  
@@ -137,10 +137,71 @@ index baa051f..d1cb009 100644
 +	return VFS_RETURNED_DONE;
 +}
 +
++static volatile uint64_t houji_cached_vol_size = 0;
++static volatile uint64_t houji_cached_vol_free = 0;
++static volatile uint64_t houji_cached_vol_avail = 0;
++
++void houji_record_data_vol_space(uint64_t total_bytes, uint64_t free_bytes, uint64_t avail_bytes);
++int houji_adjust_statfs_blocks(mount_t mp, uint64_t bsize, uint64_t *blocks_p, uint64_t *bfree_p, uint64_t *bavail_p);
++
++void
++houji_record_data_vol_space(uint64_t total_bytes, uint64_t free_bytes, uint64_t avail_bytes)
++{
++	if (total_bytes < HOUJI_MIN_DATA_VOL_BYTES) {
++		return;
++	}
++	uint64_t reported = houji_nominal_disk_bytes(total_bytes);
++	if (free_bytes > reported) {
++		free_bytes = reported;
++	}
++	if (avail_bytes > free_bytes) {
++		avail_bytes = free_bytes;
++	}
++	__atomic_store_n(&houji_cached_vol_free, free_bytes, __ATOMIC_RELAXED);
++	__atomic_store_n(&houji_cached_vol_avail, avail_bytes, __ATOMIC_RELAXED);
++	__atomic_store_n(&houji_cached_vol_size, reported, __ATOMIC_RELEASE);
++}
++
++int
++houji_adjust_statfs_blocks(mount_t mp, uint64_t bsize, uint64_t *blocks_p, uint64_t *bfree_p, uint64_t *bavail_p)
++{
++	if (mp == NULL || bsize == 0 || blocks_p == NULL || bfree_p == NULL || bavail_p == NULL) {
++		return 0;
++	}
++	if (strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") == 0) {
++		uint64_t total_b = bsize * (*blocks_p);
++		uint64_t free_b = bsize * (*bfree_p);
++		uint64_t avail_b = bsize * (*bavail_p);
++		if (total_b >= HOUJI_MIN_DATA_VOL_BYTES) {
++			houji_record_data_vol_space(total_b, free_b, avail_b);
++			uint64_t reported = houji_nominal_disk_bytes(total_b);
++			*blocks_p = reported / bsize;
++			if (*bfree_p > *blocks_p) *bfree_p = *blocks_p;
++			if (*bavail_p > *bfree_p) *bavail_p = *bfree_p;
++			return 1;
++		}
++		return 0;
++	}
++	if (rootvnode != NULL && mp == rootvnode->v_mount) {
++		uint64_t sz = __atomic_load_n(&houji_cached_vol_size, __ATOMIC_ACQUIRE);
++		if (sz >= HOUJI_MIN_DATA_VOL_BYTES) {
++			uint64_t fr = __atomic_load_n(&houji_cached_vol_free, __ATOMIC_RELAXED);
++			uint64_t av = __atomic_load_n(&houji_cached_vol_avail, __ATOMIC_RELAXED);
++			if (fr > sz) fr = sz;
++			if (av > fr) av = fr;
++			*blocks_p = sz / bsize;
++			*bfree_p = fr / bsize;
++			*bavail_p = av / bsize;
++			return 1;
++		}
++	}
++	return 0;
++}
++
 +static void
 +houji_adjust_vol_space(mount_t mnt, attrgroup_t volattr,
 +    struct vfs_attr *vsp, uint64_t *size_p,
-+    uint64_t *free_p, uint64_t *avail_p)
++    uint64_t *free_p, uint64_t *avail_p, uint64_t *used_p)
 +{
 +	mount_t root_mnt;
 +
@@ -162,21 +223,36 @@ index baa051f..d1cb009 100644
 +		};
 +		vfs_iterate(0, houji_find_data_vol_cb, &info);
 +		if (info.found) {
++			houji_record_data_vol_space(info.size_bytes, info.free_bytes, info.avail_bytes);
 +			*size_p = info.size_bytes;
 +			*free_p = info.free_bytes;
 +			*avail_p = info.avail_bytes;
++			if (used_p != NULL) {
++				uint64_t max_used = info.size_bytes >= info.free_bytes ? (info.size_bytes - info.free_bytes) : 0;
++				if (*used_p > max_used) *used_p = max_used;
++			}
 +		}
 +		return;
 +	}
 +
-+	if ((volattr & ATTR_VOL_SIZE) != 0 &&
++	if ((volattr & (ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL | ATTR_VOL_SPACEUSED)) != 0 &&
 +	    strcmp(mnt->mnt_vfsstat.f_mntonname, "/private/var") == 0 &&
 +	    VFSATTR_IS_SUPPORTED(vsp, f_bsize) &&
 +	    VFSATTR_IS_SUPPORTED(vsp, f_blocks) &&
 +	    vsp->f_bsize > 0) {
 +		uint64_t actual = (uint64_t)vsp->f_bsize * (uint64_t)vsp->f_blocks;
 +		if (actual >= HOUJI_MIN_DATA_VOL_BYTES) {
-+			*size_p = houji_nominal_disk_bytes(actual);
++			uint64_t reported = houji_nominal_disk_bytes(actual);
++			uint64_t free_b = VFSATTR_IS_SUPPORTED(vsp, f_bfree) ? ((uint64_t)vsp->f_bsize * (uint64_t)vsp->f_bfree) : *free_p;
++			uint64_t avail_b = VFSATTR_IS_SUPPORTED(vsp, f_bavail) ? ((uint64_t)vsp->f_bsize * (uint64_t)vsp->f_bavail) : *avail_p;
++			houji_record_data_vol_space(actual, free_b, avail_b);
++			*size_p = reported;
++			if (*free_p > reported) *free_p = reported;
++			if (*avail_p > *free_p) *avail_p = *free_p;
++			if (used_p != NULL) {
++				uint64_t max_used = reported >= *free_p ? (reported - *free_p) : 0;
++				if (*used_p > max_used) *used_p = max_used;
++			}
 +		}
 +	}
 +}
@@ -184,7 +260,7 @@ index baa051f..d1cb009 100644
  static int
  getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
      user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
-@@ -1498,17 +1614,25 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1487,21 +1679,30 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  		ATTR_PACK_CAST(&ab, uint32_t, vs.f_signature);
  		ab.actual.volattr |= ATTR_VOL_SIGNATURE;
  	}
@@ -199,13 +275,18 @@ index baa051f..d1cb009 100644
 -	if (alp->volattr & ATTR_VOL_SPACEAVAIL) {
 -		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bavail);
 -		ab.actual.volattr |= ATTR_VOL_SPACEAVAIL;
-+	if (alp->volattr & (ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL)) {
+-	}
+-	if (alp->volattr & ATTR_VOL_SPACEUSED) {
+-		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bused);
+-		ab.actual.volattr |= ATTR_VOL_SPACEUSED;
++	if (alp->volattr & (ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL | ATTR_VOL_SPACEUSED)) {
 +		uint64_t houji_vol_size = (uint64_t)vs.f_bsize * (uint64_t)vs.f_blocks;
 +		uint64_t houji_vol_free = (uint64_t)vs.f_bsize * (uint64_t)vs.f_bfree;
 +		uint64_t houji_vol_avail = (uint64_t)vs.f_bsize * (uint64_t)vs.f_bavail;
++		uint64_t houji_vol_used = (uint64_t)vs.f_bsize * (uint64_t)vs.f_bused;
 +
 +		houji_adjust_vol_space(mnt, alp->volattr, &vs,
-+		    &houji_vol_size, &houji_vol_free, &houji_vol_avail);
++		    &houji_vol_size, &houji_vol_free, &houji_vol_avail, &houji_vol_used);
 +		if (alp->volattr & ATTR_VOL_SIZE) {
 +			ATTR_PACK_CAST(&ab, off_t, houji_vol_size);
 +			ab.actual.volattr |= ATTR_VOL_SIZE;
@@ -218,9 +299,53 @@ index baa051f..d1cb009 100644
 +			ATTR_PACK_CAST(&ab, off_t, houji_vol_avail);
 +			ab.actual.volattr |= ATTR_VOL_SPACEAVAIL;
 +		}
++		if (alp->volattr & ATTR_VOL_SPACEUSED) {
++			ATTR_PACK_CAST(&ab, off_t, houji_vol_used);
++			ab.actual.volattr |= ATTR_VOL_SPACEUSED;
++		}
  	}
- 	if (alp->volattr & ATTR_VOL_SPACEUSED) {
- 		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize * vs.f_bused);
+ 	if (alp->volattr & ATTR_VOL_MINALLOCATION) {
+ 		ATTR_PACK_CAST(&ab, off_t, vs.f_bsize);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index fe34d1b..f9c8143 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3667,9 +3667,14 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 
+ 	sfs->f_bsize = vsfs->f_bsize;
+ 	sfs->f_iosize = (int32_t)vsfs->f_iosize;
+-	sfs->f_blocks = vsfs->f_blocks;
+-	sfs->f_bfree = vsfs->f_bfree;
+-	sfs->f_bavail = vsfs->f_bavail;
++	{
++		extern int houji_adjust_statfs_blocks(mount_t mp, uint64_t bsize, uint64_t *blocks_p, uint64_t *bfree_p, uint64_t *bavail_p);
++		uint64_t hb = vsfs->f_blocks, hf = vsfs->f_bfree, ha = vsfs->f_bavail;
++		(void)houji_adjust_statfs_blocks(mp, (uint64_t)vsfs->f_bsize, &hb, &hf, &ha);
++		sfs->f_blocks = hb;
++		sfs->f_bfree = hf;
++		sfs->f_bavail = ha;
++	}
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+ 	sfs->f_fsid = vsfs->f_fsid;
+@@ -14024,9 +14029,14 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+ 		sfs.f_iosize = (user64_long_t)sfsp->f_iosize;
+-		sfs.f_blocks = (user64_long_t)sfsp->f_blocks;
+-		sfs.f_bfree = (user64_long_t)sfsp->f_bfree;
+-		sfs.f_bavail = (user64_long_t)sfsp->f_bavail;
++		{
++			extern int houji_adjust_statfs_blocks(mount_t mp, uint64_t bsize, uint64_t *blocks_p, uint64_t *bfree_p, uint64_t *bavail_p);
++			uint64_t hb = sfsp->f_blocks, hf = sfsp->f_bfree, ha = sfsp->f_bavail;
++			(void)houji_adjust_statfs_blocks(mp, (uint64_t)sfsp->f_bsize, &hb, &hf, &ha);
++			sfs.f_blocks = (user64_long_t)hb;
++			sfs.f_bfree = (user64_long_t)hf;
++			sfs.f_bavail = (user64_long_t)ha;
++		}
+ 		sfs.f_files = (user64_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
+ 		sfs.f_fsid = sfsp->f_fsid;
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 index d0149a6..831ba3e 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp

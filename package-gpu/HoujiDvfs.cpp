@@ -27,6 +27,7 @@ int houji_cpu_offline(int cpu);
 int houji_cpu_online(int cpu);
 int houji_cpu_state(int cpu);
 extern volatile uint32_t native_adreno_wptr_fence[4];
+extern volatile uint64_t native_adreno_fence_wake[8];
 }
 
 #include "GpuBridge.h"
@@ -1015,13 +1016,16 @@ worker(void *, wait_result_t)
 			(void)nx769j_gpu::gmuReadCore(0x50d0u, &gxSt);
 			(void)nx769j_gpu::gmuReadCore(0x50ecu, &pwrSt);
 			(void)nx769j_gpu::gmuReadCore(0x9315u, &rintSt);
+			uint32_t gpuIrqs = 0, gpuSw = 0, gpuIrqOn = 0;
+			nx769j_gpu::gpuIrqStats(&gpuIrqs, &gpuSw, &gpuIrqOn);
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-cnt=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u gx=%x pwr=%x ri=%x\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-cnt=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u irq=%u/%u sw=%u fw=%llu/%llu gx=%x pwr=%x ri=%x\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
 			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
 			    (unsigned long long)ifpcCount, (unsigned long long)(atMaxNs / 1000000ULL),
 			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
+			    gpuIrqOn, gpuIrqs, gpuSw, (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[3],
 			    gxSt, pwrSt, rintSt);
 		}
 		gpuSleepMs = (level == 1u && bwZeroed && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 20u;

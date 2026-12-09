@@ -30,11 +30,16 @@ bool commandStart(bool zap);
 } // namespace nx769j_gpu
 
 class NativeAdrenoRing;
+class NativeAdrenoSubmit;
 struct NativeAdrenoRingClock;
 namespace nx769j_gpu {
 // After commandStart: the ring CP_INIT ran on and the clock its fences are waited with (GpuPublish.cpp hands them on).
 NativeAdrenoRing *commandRing();
 NativeAdrenoRingClock commandClock();
+void openCpAperture();
+void configurePreemption(NativeAdrenoSubmit *submit);
+void gpuIrqStats(uint32_t *irqs, uint32_t *cpSw, uint32_t *attached);
+bool gpuWaitIrq(unsigned timeoutUs);
 // Mode 11: the user-client service (NativeAdrenoPublish) and the accelerator Metal and Turnip look up (IOAcceleratorES).
 bool publish();
 void publishReport();   // heartbeat line: connections opened and closed

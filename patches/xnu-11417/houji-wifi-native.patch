@@ -191,10 +191,10 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..aa7b16b
+index 0000000..9b0ecf7
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1495 @@
+@@ -0,0 +1,1527 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -349,7 +349,19 @@ index 0000000..aa7b16b
 +OSDefineMetaClassAndStructors(IONetworkController,IOService);
 +class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 +OSDefineMetaClassAndStructors(IONetworkInterface,IOService);
-+class IO80211Interface : public IONetworkInterface { OSDeclareDefaultStructors(IO80211Interface); };
++class IO80211Interface : public IONetworkInterface {
++    OSDeclareDefaultStructors(IO80211Interface);
++public:
++    IOReturn newUserClient(task_t task,void *security,UInt32 type,OSDictionary *props,IOUserClient **handler) APPLE_KEXT_OVERRIDE {
++        unsigned use_uc=0;PE_parse_boot_argn("houji-wifi-uc",&use_uc,sizeof(use_uc));
++        if(!use_uc) {
++            static unsigned logged;
++            if(++logged<=8)IOLog("HOUJI WIFI: IO80211Interface newUserClient type=%u -> ioctl path\n",(unsigned)type);
++            return kIOReturnUnsupported;
++        }
++        return IONetworkInterface::newUserClient(task,security,type,props,handler);
++    }
++};
 +OSDefineMetaClassAndStructors(IO80211Interface,IONetworkInterface);
 +class IONetworkStackUserClient : public IOUserClient {
 +    OSDeclareDefaultStructors(IONetworkStackUserClient);
@@ -891,7 +903,14 @@ index 0000000..aa7b16b
 +    r->last_scan_done_ms=gw_now(r);
 +    if(!status && r->wmi.bss_count>=5 && (r->scan_request.frequency_count>=10 || r->wmi.bss_count>=15))
 +        r->last_full_scan_ms=r->last_scan_done_ms;
-+    IOLog("HOUJI WIFI: scan id=%u status=%u BSS=%u kind=%u\n",id,status,r->wmi.bss_count,r->scan_kind);
++    unsigned n2g=0,n5g=0;
++    for(unsigned bi=0;bi<r->wmi.bss_count;bi++){if(r->wmi.bss[bi].frequency<3000)n2g++;else n5g++;}
++    IOLog("HOUJI WIFI: scan id=%u status=%u BSS=%u (2g=%u 5g=%u) kind=%u\n",id,status,r->wmi.bss_count,n2g,n5g,r->scan_kind);
++    for(unsigned bi=0;bi<r->wmi.bss_count && bi<5;bi++) {
++        char sname[33];unsigned sl=r->wmi.bss[bi].ssid_len;if(sl>32)sl=32;
++        memcpy(sname,r->wmi.bss[bi].ssid,sl);sname[sl]=0;
++        IOLog("HOUJI WIFI BSS[%u]: freq=%u rssi=%d cap=%#x ssid='%s'\n",bi,r->wmi.bss[bi].frequency,r->wmi.bss[bi].rssi,r->wmi.bss[bi].capability,sname);
++    }
 +}
 +static int gw_handoff(void) {
 +#if defined(GW_FIRMWARE_PACK_HOUJI)
@@ -1325,9 +1344,18 @@ index 0000000..aa7b16b
 +    if(!handoff){IOLog("HOUJI WIFI: no valid enumerated/prepared handoff; PCIe resource ownership unavailable\n");return false;}
 +    r=(houji_wifi_runtime *)IOMallocZero(sizeof(*r));if(!r)return false;r->owner=this;r->lock=IOLockAlloc();if(!r->lock)return false;
 +    r->handoff_mode=handoff;
-+    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(!chosen)return false;
-+    OSData *mac=OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0"));
-+    bool valid=mac&&mac->getLength()==6;if(valid)memcpy(r->mac,mac->getBytesNoCopy(),6);chosen->release();if(!valid)return false;
++    static const uint8_t fallback_mac[6]={0x02,0x48,0x4f,0x55,0x4a,0x49};
++    memcpy(r->mac,fallback_mac,6);
++    if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
++        OSData *mac=OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0"));
++        if(mac && mac->getLength()==6)memcpy(r->mac,mac->getBytesNoCopy(),6);
++        else chosen->setProperty("mac-address-wifi0",r->mac,6);
++        chosen->release();
++    }
++    if(IORegistryEntry *wlan=IORegistryEntry::fromPath("/arm-io/wlan",gIODTPlane)) {
++        if(!wlan->getProperty("local-mac-address"))wlan->setProperty("local-mac-address",r->mac,6);
++        wlan->release();
++    }
 +    retain();__atomic_store_n(&r->worker_running,1u,__ATOMIC_RELEASE);
 +    thread_t t; kern_return_t kr=kernel_thread_start_priority(gw_worker,r,31,&t);
 +    if(kr!=KERN_SUCCESS){__atomic_store_n(&r->worker_running,0u,__ATOMIC_RELEASE);release();return false;}
@@ -1458,13 +1486,17 @@ index 0000000..aa7b16b
 +        size_t used=is_set?0:(scalar_get?4u:kbuf_bytes);
 +        IOReturn kr=r->owner->query(q,out_ptr,&used,&r->ioctl_cursor);
 +        static unsigned ioctl_logged;
-+        if(++ioctl_logged<=64)printf("HOUJI IOCTL: set=%u type=%#x len=%u val=%#x -> kr=%#x used=%zu\n",
-+            is_set,req->req_type,req->req_len,req->req_val,(unsigned)kr,used);
++        if(++ioctl_logged<=128 || (kr!=kIOReturnSuccess && kr!=(IOReturn)0xe0820446u && ioctl_logged<=256))
++            printf("HOUJI IOCTL: set=%u type=%#x len=%u val=%#x -> kr=%#x used=%zu\n",
++                is_set,req->req_type,req->req_len,req->req_val,(unsigned)kr,used);
 +        errno_t err=0;
 +        if(kr==kIOReturnSuccess && !is_set) {
 +            if(scalar_get) {
 +                if(!kbuf_bytes || !req->req_data)req->req_val=gwq_u32(scalar_out);
-+                else if(kbuf_bytes>=4 && copyout(scalar_out,req->req_data,4)!=0)err=EFAULT;
++                else if(kbuf_bytes>=8) {
++                    uint32_t ver_val[2]={1u,gwq_u32(scalar_out)};
++                    if(copyout(ver_val,req->req_data,8)!=0)err=EFAULT;
++                } else if(kbuf_bytes>=4 && copyout(scalar_out,req->req_data,4)!=0)err=EFAULT;
 +            } else if(used && req->req_data) {
 +                size_t to_copy=used<kbuf_bytes?used:kbuf_bytes;
 +                if(copyout(kbuf,req->req_data,to_copy)!=0)err=EFAULT;
@@ -1506,7 +1538,7 @@ index 0000000..aa7b16b
 +            if(stack) {
 +                if(stack->init() && stack->attach(platform)) {
 +                    stack->setName("IONetworkStack");
-+                    stack->setProperty(kIOUserClientClassKey,"IONetworkStackUserClient");
++                    stack->setProperty(kIOUserClientClassKey,"IONetworkStackUserClient");stack->setProperty("NativeSandboxGrantProcess","*");
 +                    if(stack->start(platform)){
 +                        stack->registerService();gw_netstack_published=true;
 +                        IOLog("HOUJI WIFI: IONetworkStack service published\n");
@@ -1516,7 +1548,7 @@ index 0000000..aa7b16b
 +            }
 +        }
 +    }
-+    setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");setProperty("IOInterfaceName","en0");setProperty("IOBSDName","en0");
++    setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");setProperty("NativeSandboxGrantProcess","*");setProperty("IOInterfaceName","en0");setProperty("IOBSDName","en0");
 +    setProperty("BSD Name","en0");setProperty("IOInterfaceNamePrefix","en");
 +    setProperty("IOBuiltin",true);setProperty("IOPrimaryInterface",true);
 +    setProperty("IOMACAddress",r->mac,6);setProperty("IOInterfaceUnit",0ULL,32);setProperty("IOInterfaceType",IFT_ETHER,32);
@@ -1532,7 +1564,7 @@ index 0000000..aa7b16b
 +    interface->setProperty("IOInterfaceType",IFT_ETHER,32);interface->setProperty("IOInterfaceUnit",0ULL,32);
 +    interface->setProperty("IOBuiltin",true);interface->setProperty("IOPrimaryInterface",true);
 +    interface->setProperty("IOMACAddress",r->mac,6);interface->setProperty("IO80211InterfaceRole","Infrastructure");
-+    interface->setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");interface->registerService();registerService();return true;
++    interface->setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");interface->setProperty("NativeSandboxGrantProcess","*");interface->registerService();registerService();return true;
 +}
 +IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_t *bytes,struct gwi_cursor *cursor) {
 +    if(!bytes)return kIOReturnBadArgument;
@@ -1557,7 +1589,7 @@ index 0000000..aa7b16b
 +    }
 +    IOLockUnlock(r->lock);
 +    static uint32_t gw_qlog=0;
-+    if(gw_qlog<48 || (status!=GWI_OK && status!=GWI_END && gw_qlog<128)){
++    if(gw_qlog<128 || (status!=GWI_OK && status!=GWI_END && gw_qlog<256)){
 +        gw_qlog++;
 +        IOLog("HOUJI WIFI REQ #%u: set=%u type=%u len=%zu val=%u -> st=%d out=%zu\n",gw_qlog,q.set,q.type,q.bytes,q.value,status,*bytes);
 +    }
@@ -2450,10 +2482,10 @@ index 0000000..b0d6a18
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
 new file mode 100644
-index 0000000..e0c9853
+index 0000000..377fb11
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_apple.h
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,245 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * iOS 16.7.16 / 20H392 arm64 IO80211.framework proxy wire ABI, observed in
 + * Apple80211ScanAsync, Apple80211Scan and the IOConnectCallStructMethod calls.
@@ -2510,22 +2542,18 @@ index 0000000..e0c9853
 +    return 1;
 +}
 +static inline int gwi_scan_request(const struct gwi_request *r) {
-+    /* This verified iOS request is already expanded to its fixed-size ABI.
-+     * This is only envelope validation; gwn_scan_decode validates and
-+     * snapshots the SSID/BSSID/channel fields before the worker starts it. */
 +    return r && r->data && r->set==1 && r->type==GWI_SCAN_REQUEST &&
-+        r->bytes==GWI_SCAN_REQUEST_BYTES && gwq_u32(r->data)==1;
++        r->bytes>=0x48u && r->bytes<=0x2400u && gwq_u32(r->data)==1;
 +}
 +static inline int gwi_scan_request_multiple(const struct gwi_request *r) {
 +    return r && r->data && r->set==1 && r->type==GWI_SCAN_REQUEST_MULTIPLE &&
-+        (r->bytes==GWI_SCAN_REQUEST_MULTIPLE_BYTES || r->bytes==GWI_SCAN_REQUEST_MULTIPLE_BYTES_ALT) &&
-+        gwq_u32(r->data)==1;
++        r->bytes>=0x214u && r->bytes<=0x2400u && gwq_u32(r->data)==1;
 +}
 +static inline int gwi_channels(void *out,size_t bytes) {
 +    /* 20H392 request 27 allocates 0x12d8 bytes, reads count at +4, then
 +     * channel/flags at +12/+16 with a 12-byte stride. Advertise exactly the
 +     * bounded passive list accepted by the transport, with ACTIVE unset. */
-+    if(!out || bytes!=GWI_CHANNELS_BYTES)return 0;
++    if(!out || bytes<8u+GWW_SCAN_CHANNELS*12u || bytes>0x2000u)return 0;
 +    uint8_t *p=(uint8_t *)out;for(size_t i=0;i<bytes;i++)p[i]=0;
 +    gwq_w32(p,1);gwq_w32(p+4,GWW_SCAN_CHANNELS);
 +    for(unsigned i=0;i<GWW_SCAN_CHANNELS;i++) {
@@ -2537,18 +2565,27 @@ index 0000000..e0c9853
 +}
 +static inline int gwi_result(void *out,size_t bytes,const struct gww_bss *b,uint64_t now) {
 +    if(!out || bytes<GWI_SCAN_RESULT_BYTES || !b || b->ssid_len>32 || b->rate_count>16 || b->ie_bytes>1024 || !gww_channel(b->frequency))return 0;
-+    uint8_t *p=(uint8_t *)out;for(unsigned i=0;i<GWI_SCAN_RESULT_BYTES;i++)p[i]=0;
++    uint8_t *p=(uint8_t *)out;for(size_t i=0;i<bytes;i++)p[i]=0;
 +    gwq_w32(p,1);gwq_w32(p+4,1);gwq_w32(p+8,gww_channel(b->frequency));
 +    gwq_w32(p+12,2|(b->frequency<3000?8:16));
-+    gwq_w16(p+0x12,(uint16_t)b->noise);gwq_w16(p+0x14,0);gwq_w16(p+0x16,(uint16_t)b->rssi);
++    gwq_w16(p+0x10,1u); /* noise_known */
++    int16_t noise=b->noise?(int16_t)b->noise:(int16_t)-95;
++    int16_t snr=(int16_t)(b->rssi-noise);if(snr<0)snr=0;
++    gwq_w16(p+0x12,(uint16_t)noise);gwq_w16(p+0x14,(uint16_t)snr);gwq_w16(p+0x16,(uint16_t)b->rssi);
 +    gwq_w16(p+0x18,b->beacon);gwq_w16(p+0x1a,b->capability);gwq_copy(p+0x1c,b->bssid,6);
-+    /* 20H392's BSS consumer classifies these words as integer Mbps. Keep
-+     * on-air 500 kbps/basic-bit encoding in the BSS/IEs, convert only here. */
 +    p[0x22]=b->rate_count>15?15:b->rate_count;
 +    for(unsigned i=0;i<p[0x22];i++)gwq_w32(p+0x24+4*i,(b->rates[i]&0x7fu)/2u);
 +    p[0x60]=b->ssid_len;gwq_copy(p+0x61,b->ssid,b->ssid_len);
 +    uint64_t age=now>=b->timestamp?now-b->timestamp:0;gwq_w32(p+0x84,age>0xffffffffu?0xffffffffu:(uint32_t)age);
-+    gwq_w16(p+0x8a,b->ie_bytes);gwq_copy(p+0x8c,b->ie,b->ie_bytes);return 1;
++    size_t ie_room=bytes>0x8cu?bytes-0x8cu:0;if(ie_room>2048u)ie_room=2048u;
++    size_t ie_len=b->ie_bytes<ie_room?b->ie_bytes:ie_room;
++    gwq_w16(p+0x8a,(uint16_t)ie_len);gwq_copy(p+0x8c,b->ie,ie_len);
++    /* iOS 18+ CoreWiFi reads continuous-clock timestamp (ns) at 0x8d0 in 0x8e8-byte records. */
++    if(bytes>=0x8d8u) {
++        uint64_t ts_ns=(now>age?(now-age):0ULL)*1000000ULL;
++        gwq_w32(p+0x8d0,(uint32_t)ts_ns);gwq_w32(p+0x8d4,(uint32_t)(ts_ns>>32));
++    }
++    return 1;
 +}
 +
 +/* The framework passes STATE/OP_MODE in req_val, with req_len == 0;
@@ -2609,7 +2646,7 @@ index 0000000..e0c9853
 +            if(!s->powered)return GWI_NOT_READY;
 +            if(busy)return GWI_BUSY;
 +        } else if(q->type==GWI_POWER) {
-+            if(q->bytes!=GWI_POWER_BYTES || gwq_u32(q->data)!=1 ||
++            if(q->bytes<12u || q->bytes>64u || gwq_u32(q->data)!=1 ||
 +               !gwq_u32(q->data+4) || gwq_u32(q->data+4)>4)return GWI_ARGUMENT;
 +        } else if(q->type==GWI_SCANCACHE_CLEAR || q->type==GWI_LOCALE ||
 +                  q->type==GWI_COUNTRY || q->type==GWI_POWERSAVE ||
@@ -2633,10 +2670,16 @@ index 0000000..e0c9853
 +        return GWI_OK;
 +    }
 +    size_t required=gwi_get_bytes(q->type);
-+    /* Keep the original bounded device-name extension. It is not used by
-+     * Apple80211Get's table and does not imply an association capability. */
 +    if(q->type==GWI_DEVICE_NAME && q->bytes && q->bytes<=1024)required=q->bytes;
 +    if((q->type==GWI_SCAN_RESULT || q->type==GWI_CURRENT_NETWORK) && q->bytes>=GWI_SCAN_RESULT_BYTES && q->bytes<=0x900u)required=q->bytes;
++    if(q->type==GWI_CAPABILITIES && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
++    if((q->type==GWI_CHANNELS || q->type==GWI_HW_SUPPORTED_CHANNELS) && q->bytes>=8u+GWW_SCAN_CHANNELS*12u && q->bytes<=0x2000u)required=q->bytes;
++    if(q->type==GWI_POWER && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
++    if(q->type==GWI_COUNTRY && q->bytes>=2u && q->bytes<=16u)required=q->bytes;
++    if((q->type==GWI_DRIVER_VERSION || q->type==GWI_HARDWARE_VERSION) && q->bytes>=16u && q->bytes<=512u)required=q->bytes;
++    if(q->type==GWI_PHY_MODE && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
++    if((q->type==GWI_RSSI || q->type==GWI_NOISE) && q->bytes>=52u && q->bytes<=128u)required=q->bytes;
++    if(q->type==GWI_VIRTUAL_IF_PARENT && q->bytes>=4u && q->bytes<=64u)required=q->bytes;
 +    if(!required)return GWI_UNSUPPORTED;
 +    /* Apple80211Bind builds its first DRIVER_VERSION GET directly with an
 +     * empty payload and 256-byte output (20H392 0x1d3ed4ef8..0x1d3ed4f7c).
@@ -4144,7 +4187,7 @@ index 0000000..782a072
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_mhi.h b/iokit/Kernel/arm/houji_wifi_mhi.h
 new file mode 100644
-index 0000000..d148751
+index 0000000..1357ea3
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_mhi.h
 @@ -0,0 +1,387 @@
@@ -4537,10 +4580,10 @@ index 0000000..d148751
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_network.h b/iokit/Kernel/arm/houji_wifi_network.h
 new file mode 100644
-index 0000000..9b32c9a
+index 0000000..33cd3de
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network.h
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,345 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * 20H392 IO80211 station request ABI. Apple80211AssociateAsync at
 + * 0x1d3ebf830 passes 0x250 bytes; 0x1d3ec0ab0 stores the derived 32-byte
@@ -4671,13 +4714,16 @@ index 0000000..9b32c9a
 +            unsigned bcast=1;for(unsigned k=0;k<6;k++)bcast&=mac[k]==255;
 +            if(!bcast && gwn_nonzero(mac,6))gwn_scan_add_bssid(&scan,mac);
 +        }
++        size_t max_ch=(q->bytes>0x214u)?(q->bytes-0x214u)/12u:0u;
++        if(channels>max_ch)channels=(unsigned)max_ch;
 +        gwn_scan_add_channels(&scan,p+0x214,channels);
 +        *out=scan;return GWI_OK;
 +    }
 +    if(!gwi_scan_request(q))return GWI_ARGUMENT;
 +    const uint8_t *p=q->data;unsigned type=gwq_u32(p+0x34),ssid=gwq_u32(p+0x10);
-+    unsigned networks=gwq_u32(p+0x1314),channels=gwq_u32(p+0x44);
++    unsigned networks=(q->bytes>=0x1318u)?gwq_u32(p+0x1314):0u,channels=gwq_u32(p+0x44);
 +    if(type>4 || ssid>32 || networks>10 || channels>400 || (ssid && networks))return GWI_ARGUMENT;
++    if(networks && q->bytes<0x1318u+(size_t)networks*56u)networks=0;
 +    if(cached)*cached=(type==3);
 +    scan.active=(type==1 || type==4);
 +    if(ssid)gwn_scan_add_ssid(&scan,p+0x14,ssid);
@@ -4690,6 +4736,8 @@ index 0000000..9b32c9a
 +        unsigned broadcast=1;for(unsigned i=0;i<6;i++)broadcast&=p[8+i]==255;
 +        if(!broadcast){if(!gwn_mac(p+8))return GWI_ARGUMENT;gwn_scan_add_bssid(&scan,p+8);}
 +    }
++    size_t max_ch1=(q->bytes>0x48u)?(q->bytes-0x48u)/12u:0u;
++    if(channels>max_ch1)channels=(unsigned)max_ch1;
 +    gwn_scan_add_channels(&scan,p+0x48,channels);
 +    *out=scan;return GWI_OK;
 +}
@@ -4799,7 +4847,15 @@ index 0000000..9b32c9a
 +    }
 +    if(!s->available)return GWI_UNSUPPORTED;
 +    *handled=1;size_t capacity=*bytes;*bytes=0;
-+    size_t n=(q->type==GWN_AUTH_TYPE && q->bytes==12)?12:((q->type==GWI_CURRENT_NETWORK && q->bytes>=GWI_SCAN_RESULT_BYTES && q->bytes<=0x900u)?q->bytes:(q->type==GWN_AUTH_TYPE?16:gwi_get_bytes(q->type)));
++    size_t n=gwi_get_bytes(q->type);
++    if(q->type==GWN_AUTH_TYPE)n=(q->bytes>=12u && q->bytes<=32u)?q->bytes:16u;
++    else if(q->type==GWI_CAPABILITIES && q->bytes>=12u && q->bytes<=64u)n=q->bytes;
++    else if(q->type==GWI_CURRENT_NETWORK && q->bytes>=GWI_SCAN_RESULT_BYTES && q->bytes<=0x900u)n=q->bytes;
++    else if(q->type==GWI_PHY_MODE && q->bytes>=12u && q->bytes<=64u)n=q->bytes;
++    else if((q->type==GWI_RSSI || q->type==GWI_NOISE) && q->bytes>=52u && q->bytes<=128u)n=q->bytes;
++    else if(q->type==GWI_CHANNEL && q->bytes>=16u && q->bytes<=32u)n=q->bytes;
++    else if(q->type==GWI_SSID && q->bytes>=32u && q->bytes<=64u)n=q->bytes;
++    else if(q->type==GWI_BSSID && q->bytes>=6u && q->bytes<=16u)n=q->bytes;
 +    if(!output || (q->bytes && !q->data) || q->bytes!=(gwi_scalar(q->type)?0:n) || capacity<n || capacity>GWI_SET_CAPACITY)return GWI_ARGUMENT;
 +    /* MHI wakefulness alone is not an 802.11 powersave policy. The platform
 +     * marks this only after submitting firmware's explicit active-mode
@@ -4853,8 +4909,8 @@ index 0000000..9b32c9a
 +            gwq_w32(p+8,mode);
 +        }
 +        break;
-+    case GWI_SSID:gwq_copy(p,s->peer->ssid,s->peer->ssid_len);break;
-+    case GWI_BSSID:gwq_copy(p,s->peer->bssid,6);break;
++    case GWI_SSID:gwq_copy(p,s->peer->ssid,s->peer->ssid_len);*bytes=s->peer->ssid_len;return GWI_OK;
++    case GWI_BSSID:gwq_copy(p,s->peer->bssid,6);*bytes=6u;return GWI_OK;
 +    case GWI_CHANNEL:gwq_w32(p,1);gwq_w32(p+4,1);gwq_w32(p+8,gww_channel(s->peer->frequency));
 +        gwq_w32(p+12,2|(s->peer->frequency<3000?8:16));break;
 +    case GWI_RSSI:case GWI_NOISE: {
@@ -4875,7 +4931,7 @@ index 0000000..9b32c9a
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji_wifi_network_impl.h
 new file mode 100644
-index 0000000..4887a99
+index 0000000..fff30c8
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
 @@ -0,0 +1,452 @@
@@ -5333,7 +5389,7 @@ index 0000000..4887a99
 +}
 diff --git a/iokit/Kernel/arm/houji_wifi_pci.h b/iokit/Kernel/arm/houji_wifi_pci.h
 new file mode 100644
-index 0000000..1ca8688
+index 0000000..542e3a6
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_pci.h
 @@ -0,0 +1,410 @@
@@ -6547,7 +6603,7 @@ index 0000000..9de3b54
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_regulatory.h b/iokit/Kernel/arm/houji_wifi_regulatory.h
 new file mode 100644
-index 0000000..dd89a47
+index 0000000..0bba71d
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_regulatory.h
 @@ -0,0 +1,126 @@
@@ -7297,7 +7353,7 @@ index 0000000..64c9af9
 +}
 diff --git a/iokit/Kernel/arm/houji_wifi_session_impl.h b/iokit/Kernel/arm/houji_wifi_session_impl.h
 new file mode 100644
-index 0000000..656290c
+index 0000000..e414ccd
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
 @@ -0,0 +1,229 @@
@@ -7713,7 +7769,7 @@ index 0000000..ed20469
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_station.h b/iokit/Kernel/arm/houji_wifi_station.h
 new file mode 100644
-index 0000000..868a451
+index 0000000..bf2dbd9
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_station.h
 @@ -0,0 +1,564 @@
@@ -8283,7 +8339,7 @@ index 0000000..868a451
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_wmi.h b/iokit/Kernel/arm/houji_wifi_wmi.h
 new file mode 100644
-index 0000000..fca8ebd
+index 0000000..b7bab36
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_wmi.h
 @@ -0,0 +1,563 @@
@@ -29921,35 +29977,6 @@ index 0000000..a76535b
 +    static const uint8_t one[1]={1};uint8_t point[65];int result=-1;if(!gsa_crypto_scalar(rand)||!gsa_crypto_scalar(peer_scalar))return -1;
 +    memcpy(point,pwe,65);if(br_ec_p256_m31.muladd(point,peer_element,65,peer_scalar,32,one,1,23)&&br_ec_p256_m31.mul(point,65,rand,32,23)){memcpy(k,point+1,32);result=0;}sc_zero(point,65);if(result)sc_zero(k,32);return result;
 +}
-diff --git a/libkern/crypto/houji_wifi_sae_crypto.h b/libkern/crypto/houji_wifi_sae_crypto.h
-new file mode 100644
-index 0000000..dd96c10
---- /dev/null
-+++ b/libkern/crypto/houji_wifi_sae_crypto.h
-@@ -0,0 +1,23 @@
-+/* SPDX-License-Identifier: BSD-2-Clause-Patent
-+ * SAE group 19 over the pinned BearSSL constant-time P-256/i31 provider.
-+ * All scalar/coordinate encodings are 32-byte big endian; points are SEC1
-+ * uncompressed (04 || x || y). No allocator or g_crypto_funcs dependency. */
-+#ifndef HOUJI_WIFI_SAE_CRYPTO_H
-+#define HOUJI_WIFI_SAE_CRYPTO_H
-+#include <stddef.h>
-+#include <stdint.h>
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+int gsa_crypto_hmac(void *,const uint8_t *,size_t,const uint8_t *,size_t,uint8_t [32]);
-+int gsa_crypto_kdf(const uint8_t [32],const char *,const uint8_t *,size_t,uint8_t *,size_t);
-+int gsa_crypto_pwe(const uint8_t [6],const uint8_t [6],const uint8_t *,size_t,
-+                   const uint8_t *,size_t,unsigned,uint8_t [65]);
-+int gsa_crypto_scalar(const uint8_t [32]);
-+int gsa_crypto_add(const uint8_t [32],const uint8_t [32],uint8_t [32]);
-+int gsa_crypto_commit(const uint8_t [65],const uint8_t [32],const uint8_t [32],uint8_t [32],uint8_t [65]);
-+int gsa_crypto_shared(const uint8_t [65],const uint8_t [32],const uint8_t [32],const uint8_t [65],uint8_t [32]);
-+#ifdef __cplusplus
-+}
-+#endif
-+#endif
 diff --git a/libkern/crypto/houji_wifi_sae_dec32be.c b/libkern/crypto/houji_wifi_sae_dec32be.c
 new file mode 100644
 index 0000000..ffe3018

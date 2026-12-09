@@ -5,6 +5,15 @@
     model = "Xiaomi 14 (houji)";
     compatible = "xiaomi,houji", "qcom,sm8650", "qcom,pineapple";
 
+    // Export /arm-io/wlan before launchd evaluates com.apple.wifid's
+    // _LimitLoadToDeviceTree: ['wlan', 'marconi-wifi'] condition.
+    wlan {
+        compatible = "qcom,wcn7850";
+        device_type = "wlan";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
     memory@80000000 {
         device_type = "memory";
         reg = <0x0 0x80000000 0x2 0x0>;
