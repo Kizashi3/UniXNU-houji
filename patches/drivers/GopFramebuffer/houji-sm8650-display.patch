@@ -200,7 +200,7 @@ index a26472a..c66453b 100644
 +        IOMemoryMap *cm=directSlots[slot].cpuMap;
 +        if(!cm)return;
 +        const uintptr_t base=static_cast<uintptr_t>(cm->getVirtualAddress());
-+        uint64_t bytes=uint64_t(stride)*uint64_t(height?height:2670u);
++        uint64_t bytes=uint64_t(stride)*uint64_t(video.v_height?video.v_height:2670u);
 +        const uint64_t mapLen=cm->getLength();
 +        if(!bytes || bytes>mapLen)bytes=mapLen;
 +        if(!base || !bytes)return;
