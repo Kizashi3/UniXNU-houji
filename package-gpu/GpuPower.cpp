@@ -614,6 +614,20 @@ uint32_t gpuRead(uint32_t dword)
 	return v;
 }
 void gpuWrite(uint32_t dword, uint32_t value) { gpuWrite32(nullptr, dword, value); }
+uint32_t gpuReadRaw(uint32_t dword)
+{
+	uint32_t v = 0;
+	if (gColdDevice.io.read32) {
+		(void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, &v);
+	}
+	return v;
+}
+void gpuWriteRaw(uint32_t dword, uint32_t value)
+{
+	if (gColdDevice.io.write32) {
+		(void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(dword) * 4, value);
+	}
+}
 void gmuWrite(uint32_t gpuDword, uint32_t value)
 {
 	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(gpuDword), value);

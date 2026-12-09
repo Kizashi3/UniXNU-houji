@@ -245,9 +245,9 @@ void finishPreemption(thread_call_param_t, thread_call_param_t)
 
 void gpuIrq(void *)
 {
-	const uint32_t status = gpuRead(A740_RBBM_INT_0_STATUS);
+	const uint32_t status = gpuReadRaw(A740_RBBM_INT_0_STATUS);
 	if (status) {
-		gpuWrite(A740_RBBM_INT_CLEAR_CMD, status);
+		gpuWriteRaw(A740_RBBM_INT_CLEAR_CMD, status);
 		__builtin_arm_dsb(0xf);
 	}
 	gIrqLast = status;
@@ -255,7 +255,7 @@ void gpuIrq(void *)
 	gIrqCount = gIrqCount + 1;
 	gIrqEmpty = status ? 0 : gIrqEmpty + 1;
 	if (gIrqEmpty > 100000) {
-		gpuWrite(A740_RBBM_INT_0_MASK, 0);
+		gpuWriteRaw(A740_RBBM_INT_0_MASK, 0);
 	}
 	if (status & (1u << 8)) {
 		native_gpu_preempt[1] = native_gpu_preempt[1] + 1;

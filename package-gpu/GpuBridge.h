@@ -12,6 +12,8 @@ int gpuRead32(void *, uint32_t dword, uint32_t *value);   // GPU register window
 int gpuWrite32(void *, uint32_t dword, uint32_t value);
 uint32_t gpuRead(uint32_t dword);
 void gpuWrite(uint32_t dword, uint32_t value);
+uint32_t gpuReadRaw(uint32_t dword);                 // lock-free MMIO for ISR (GX guaranteed on when RBBM asserts SPI 300)
+void gpuWriteRaw(uint32_t dword, uint32_t value);
 void gmuWrite(uint32_t gpuDword, uint32_t value);    // a GMU register numbered from the GPU base (0x23b09 style)
 int gmuReadCore(uint32_t gmuDword, uint32_t *value); // GMU core window dword (a6xx_gmu.xml offset, e.g. 0x5040)
 int gmuWriteCore(uint32_t gmuDword, uint32_t value);
