@@ -122,7 +122,7 @@ index c3f9fca2..9969eb6f 100644
 +	native_owner_cache_readonly = readonly;
 +	native_owner_cache_actual_mount_flags = vfs_flags(cache_mount);
 +	native_owner_cache_current_root = (uintptr_t)rootvnode;
-+	int native_union = (vfs_flags(cache_mount) & MNT_UNION) &&
++	int native_union = (cache_mount->mnt_flag & MNT_UNION) &&
 +	    vnode_mountedhere(original_os_root) == cache_mount && rootvnode == mounted_root;
 +	native_owner_cache_native_union = native_union;
 +	cache_authorized = readonly && actual == selected &&

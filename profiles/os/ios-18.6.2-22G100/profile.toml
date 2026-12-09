@@ -124,6 +124,12 @@
 "amfi-only-platform-code" = 1
 
 
+["adt"."defaults"]
+
+["adt"."defaults"."u32"]
+"kern.maxvnodes" = 66560
+
+
 # Apple OSS macOS 15.6 (macos-156) release sources paired 1:1 with xnu-11417.140.69.
 [[source]]
 name = "IOStorageFamily"

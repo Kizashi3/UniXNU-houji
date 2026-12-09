@@ -177,6 +177,10 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 }
 
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
+    if (!gPanelBootUiNotified && bytes > 0) {
+        gPanelBootUiNotified = true;
+        houji_panel_boot_ui_ready();
+    }
     native_legacy_copy_bytes_last = bytes;
     native_legacy_copy_bytes_sum = native_legacy_copy_bytes_sum + bytes;
     native_legacy_copy_n = native_legacy_copy_n + 1;
@@ -207,7 +211,12 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
 
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                              uint32_t width, uint32_t height, uint32_t format) {
-    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+    const bool ok = gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+    if (ok && !gPanelBootUiNotified) {
+        gPanelBootUiNotified = true;
+        houji_panel_boot_ui_ready();
+    }
+    return ok;
 }
 
 void native_legacy_gpu_fallback_observed(int status) {
