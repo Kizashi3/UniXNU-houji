@@ -107,6 +107,24 @@
 "device-perf-memory-class" = 6
 "exclaves-enabled" = 0
 "has-exclaves" = 0
+"ui-background-quality" = 100
+"ui-pip" = 1
+
+["adt"."product"."bytes"]
+# Authentic D73AP (iPhone 14 Pro) 20-byte product-id + 55pt display corner radius
+"product-id" = "d3b5ffca33e4604460655adfd77fdfa4757e7e93"
+"display-corner-radius" = "3700000001000000"
+
+
+["adt"."buttons"."string"]
+"compatible" = "buttons"
+
+["adt"."buttons"."bytes"]
+# Null-separated button names without "menu" (Face ID / full-screen swipe gestures)
+"button-names" = "686f6c6400766f6c646f776e00766f6c757000"
+
+["adt"."buttons"."u32"]
+"home-button-type" = 2
 
 
 ["adt"."chosen"]
@@ -128,6 +146,7 @@
 
 ["adt"."defaults"."u32"]
 "kern.maxvnodes" = 66560
+"sleep-disabled" = 1
 
 
 # Apple OSS macOS 15.6 (macos-156) release sources paired 1:1 with xnu-11417.140.69.
