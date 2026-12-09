@@ -1,10 +1,10 @@
 iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..ca1b7eb 100644
+index 64cb18e..f316400 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7877,6 +7877,129 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7877,196 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -36,12 +36,15 @@ index 64cb18e..ca1b7eb 100644
 +	}
 +
 +	/* HOUJI-DAEMONS: disable broken/absent-hardware daemons before launchd starts
-+	 * (fairplayd.H2 Settings deadlock, cameracaptured 50MB corpse storm, bluetoothd, CommCenter, accessoryupdaterd). */
++	 * (fairplayd.H2 Settings deadlock, cameracaptured corpse storm, bluetoothd, CommCenter,
++	 * accessoryupdaterd, wifip2pd AWDL interference, spaceattributiond respawn loop,
++	 * voicemail.vmd, and softwareupdated MediaToolbox __stack_chk_fail on Settings -> About). */
 +	{
 +		uint32_t dis_daemons = 1;
 +		PE_parse_boot_argn("houji-disable-daemons", &dis_daemons, sizeof(dis_daemons));
 +		if (dis_daemons) {
 +			static const char disabled_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++			static const char disabled_501_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
 +			static const char disabled_xml[] =
 +			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 +			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
@@ -54,31 +57,95 @@ index 64cb18e..ca1b7eb 100644
 +			    "\t<key>com.apple.CommCenterMobileHelper</key><true/>\n"
 +			    "\t<key>com.apple.CommCenterRootHelper</key><true/>\n"
 +			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
++			    "\t<key>com.apple.wifip2pd</key><true/>\n"
++			    "\t<key>com.apple.spaceattributiond</key><true/>\n"
++			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
++			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
 +			    "</dict></plist>\n";
 +			vfs_context_t ctx = vfs_context_current();
 +			int perr = native_gpu_addon_parents(p, scratch, disabled_path);
 +			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)disabled_xml,
 +			    sizeof(disabled_xml) - 1, 0644, ctx);
-+			printf("HOUJI-DAEMONS: disabled.plist parents=%d write=%d\n", perr, werr);
++			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)disabled_xml,
++			    sizeof(disabled_xml) - 1, 0644, ctx);
++			printf("HOUJI-DAEMONS: disabled.plist parents=%d write=%d w501=%d\n", perr, werr, w501);
 +		}
 +	}
 +
-+	/* HOUJI-AIR-CACHE: pre-create Apple metal shader cache dir writable by backboardd inside its sandbox. */
++	/* HOUJI-IFNAMER: bound configd InterfaceNamer WaitStackTimeout (300s->5s) and WaitQuietTimeout (240s->2s)
++	 * via a read-only union bindfs overlay on InterfaceNamer.bundle so Settings -> General -> About never stalls. */
++	{
++		uint32_t fix_ifnamer = 1;
++		PE_parse_boot_argn("houji-fix-ifnamer", &fix_ifnamer, sizeof(fix_ifnamer));
++		if (fix_ifnamer) {
++			static const char ifn_src[] = "/private/var/db/houji-ifnamer";
++			static const char ifn_plist[] = "/private/var/db/houji-ifnamer/Info.plist";
++			static const char ifn_dst[] = "/System/Library/SystemConfiguration/InterfaceNamer.bundle";
++			static const char ifn_xml[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++			    "<plist version=\"1.0\"><dict>\n"
++			    "\t<key>BuildMachineOSBuild</key><string>23A344014</string>\n"
++			    "\t<key>Builtin</key><true/>\n"
++			    "\t<key>CFBundleDevelopmentRegion</key><string>English</string>\n"
++			    "\t<key>CFBundleExecutable</key><string>InterfaceNamer</string>\n"
++			    "\t<key>CFBundleIdentifier</key><string>com.apple.SystemConfiguration.InterfaceNamer</string>\n"
++			    "\t<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n"
++			    "\t<key>CFBundleName</key><string>com.apple.SystemConfiguration.InterfaceNamer</string>\n"
++			    "\t<key>CFBundlePackageType</key><string>BNDL</string>\n"
++			    "\t<key>CFBundleShortVersionString</key><string>1.21</string>\n"
++			    "\t<key>CFBundleSignature</key><string>????</string>\n"
++			    "\t<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>\n"
++			    "\t<key>CFBundleVersion</key><string>1.21</string>\n"
++			    "\t<key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>\n"
++			    "\t<key>DTPlatformBuild</key><string>22G79</string>\n"
++			    "\t<key>DTPlatformName</key><string>iphoneos</string>\n"
++			    "\t<key>DTPlatformVersion</key><string>18.6</string>\n"
++			    "\t<key>DTSDKBuild</key><string>22G79</string>\n"
++			    "\t<key>DTSDKName</key><string>iphoneos18.6.internal</string>\n"
++			    "\t<key>DTXcode</key><string>1630</string>\n"
++			    "\t<key>DTXcodeBuild</key><string>16E6052g</string>\n"
++			    "\t<key>MinimumOSVersion</key><string>18.6</string>\n"
++			    "\t<key>UIDeviceFamily</key><array><integer>1</integer></array>\n"
++			    "\t<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>\n"
++			    "\t<key>WaitQuietTimeout</key><real>2</real>\n"
++			    "\t<key>WaitStackTimeout</key><real>5</real>\n"
++			    "</dict></plist>\n";
++			vfs_context_t ctx = vfs_context_current();
++			int perr = native_gpu_addon_parents(p, scratch, ifn_plist);
++			int werr = perr ? perr : native_gpu_addon_write(ifn_plist, (const uint8_t *)ifn_xml,
++			    sizeof(ifn_xml) - 1, 0644, ctx);
++			volatile int ifn_stage = 0, ifn_err = -1;
++			if (!werr) {
++				native_gpu_addon_mount(p, scratch, 0x800, ifn_src, sizeof(ifn_src), ifn_dst, sizeof(ifn_dst),
++				    "/System/Library/SystemConfiguration/InterfaceNamer.bundle/_CodeSignature",
++				    "/System/Library/SystemConfiguration/InterfaceNamer.bundle/Info.plist",
++				    &ifn_stage, &ifn_err);
++			}
++			printf("HOUJI-IFNAMER: parents=%d write=%d stage=%d err=%d\n", perr, werr, ifn_stage, ifn_err);
++		}
++	}
++
++	/* HOUJI-AIR-CACHE: pre-create Apple metal and NativeAdrenoMetalV2 shader cache dirs writable inside sandboxes. */
 +	{
 +		uint32_t air_cache = 1;
 +		PE_parse_boot_argn("houji-air-cache", &air_cache, sizeof(air_cache));
 +		if (air_cache) {
-+			static const char *const dirs[3] = {
++			static const char *const dirs[4] = {
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd",
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal",
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air",
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache",
 +			};
 +			int perr = native_gpu_addon_parents(p, scratch,
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air/.keep");
-+			int aerr = perr;
-+			if (!perr) {
++			int perr2 = native_gpu_addon_parents(p, scratch,
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache/.keep");
++			int aerr = perr ? perr : perr2;
++			if (!aerr) {
 +				vfs_context_t ctx = vfs_context_current();
-+				for (int k = 0; k < 3 && !aerr; ++k) {
++				for (int k = 0; k < 4 && !aerr; ++k) {
 +					vnode_t dvp = NULLVP;
 +					aerr = vnode_lookup(dirs[k], VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
 +					if (!aerr) {
@@ -92,7 +159,7 @@ index 64cb18e..ca1b7eb 100644
 +					}
 +				}
 +			}
-+			printf("HOUJI-AIR-CACHE: parents=%d attr=%d\n", perr, aerr);
++			printf("HOUJI-AIR-CACHE: parents=%d/%d attr=%d\n", perr, perr2, aerr);
 +		}
 +	}
 +
@@ -134,7 +201,7 @@ index 64cb18e..ca1b7eb 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8186,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8253,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -171,7 +238,7 @@ index 64cb18e..ca1b7eb 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8342,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8409,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -249,7 +316,7 @@ index 64cb18e..ca1b7eb 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8449,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8516,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -267,7 +334,7 @@ index 64cb18e..ca1b7eb 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8482,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8549,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;

@@ -191,10 +191,10 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..7c5bf09
+index 0000000..a238134
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1537 @@
+@@ -0,0 +1,1552 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -245,6 +245,7 @@ index 0000000..7c5bf09
 +extern volatile uint32_t armcpu_gic_boot[8];
 +extern volatile uint64_t armcpu_spi_unhandled;
 +extern volatile uint32_t armcpu_spi_unhandled_id;
++extern void proc_selfname(char *buf, int size);
 +}
 +#include "houji_wifi_pci.h"
 +#include "houji_wifi_link.h"
@@ -1598,10 +1599,12 @@ index 0000000..7c5bf09
 +                }}}
 +    }
 +    IOLockUnlock(r->lock);
-+    static uint32_t gw_qlog=0;
-+    if(gw_qlog<128 || (status!=GWI_OK && status!=GWI_END && gw_qlog<256)){
-+        gw_qlog++;
-+        IOLog("HOUJI WIFI REQ #%u: set=%u type=%u len=%zu val=%u -> st=%d out=%zu\n",gw_qlog,q.set,q.type,q.bytes,q.value,status,*bytes);
++    static uint32_t gw_qlog=0,gw_setlog=0;
++    if(gw_qlog<128 || (q.set && gw_setlog<64) || (status!=GWI_OK && status!=GWI_END && gw_qlog<256)){
++        gw_qlog++;if(q.set)gw_setlog++;
++        char pname[32];pname[0]=0;proc_selfname(pname,(int)sizeof(pname));
++        IOLog("HOUJI WIFI REQ #%u (%s): set=%u type=%u len=%zu val=%u -> st=%d out=%zu\n",
++            gw_qlog,pname,q.set,q.type,q.bytes,q.value,status,*bytes);
 +    }
 +    switch(status) {
 +    case GWI_OK:return kIOReturnSuccess;
@@ -1651,10 +1654,15 @@ index 0000000..7c5bf09
 +    a->structureOutputSize=0;
 +    if(a->structureOutputDescriptor)a->structureOutputDescriptorSize=0;
 +    if(a->scalarInputCount || a->scalarOutputCount)return kIOReturnBadArgument;
-+    if(selector==1 || selector==5) {
++    if(selector==1 || selector==5 || selector==7) {
 +        if(a->structureInputSize || a->structureInputDescriptor || direct_capacity!=1 || !a->structureOutput || a->structureOutputDescriptor)return kIOReturnBadArgument;
-+        *(uint8_t *)a->structureOutput=selector==1?1:0;a->structureOutputSize=1;
-+        return kIOReturnSuccess; /* verified PF_SYSTEM notification fallback */
++        *(uint8_t *)a->structureOutput=(selector==1)?1:0;a->structureOutputSize=1;
++        static unsigned gw_caps_log;
++        if(++gw_caps_log<=24){
++            char pname[32];pname[0]=0;proc_selfname(pname,(int)sizeof(pname));
++            IOLog("HOUJI WIFI UC #%u (%s): sel=%u -> %u\n",gw_caps_log,pname,selector,(unsigned)*(uint8_t *)a->structureOutput);
++        }
++        return kIOReturnSuccess; /* sel 1: useIOUC=1, sel 5: PF_SYSTEM fallback=0, sel 7 (iOS 18): isDKSupported=0 */
 +    }
 +    size_t n=a->structureInputDescriptor?a->structureInputDescriptor->getLength():a->structureInputSize;
 +    size_t out=a->structureOutputDescriptor?a->structureOutputDescriptor->getLength():direct_capacity;
@@ -1662,7 +1670,14 @@ index 0000000..7c5bf09
 +    if(gw_uc_dbg<0){int on=0;PE_parse_boot_argn("houji_wifi_uc_debug",&on,sizeof(on));gw_uc_dbg=on?1:0;}
 +    unsigned trace=gw_uc_dbg?(unsigned)OSIncrementAtomic((volatile SInt32 *)&gw_uc_calls):999u;
 +    if(trace<=256)printf("HOUJI UC: enter selector=%u in=%zu out=%zu\n",selector,n,out);
-+    if(selector!=0 && selector!=6)return kIOReturnUnsupported;
++    if(selector!=0 && selector!=6){
++        static unsigned gw_unsup_log;
++        if(++gw_unsup_log<=16){
++            char pname[32];pname[0]=0;proc_selfname(pname,(int)sizeof(pname));
++            IOLog("HOUJI WIFI UC UNSUP #%u (%s): sel=%u in=%zu out=%zu\n",gw_unsup_log,pname,selector,n,out);
++        }
++        return kIOReturnUnsupported;
++    }
 +    size_t max_out=(n==GWI_GET_BYTES)?GWI_GET_CAPACITY:GWI_SET_CAPACITY;
 +    if((selector==0 && n!=GWI_GET_BYTES && n!=GWI_SET_BYTES) ||
 +       (selector==6 && n!=GWI_SET_BYTES) || out>max_out ||
@@ -2492,10 +2507,10 @@ index 0000000..b0d6a18
 +#endif
 diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
 new file mode 100644
-index 0000000..377fb11
+index 0000000..ba33597
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_apple.h
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,267 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * iOS 16.7.16 / 20H392 arm64 IO80211.framework proxy wire ABI, observed in
 + * Apple80211ScanAsync, Apple80211Scan and the IOConnectCallStructMethod calls.
@@ -2516,6 +2531,7 @@ index 0000000..377fb11
 +#define GWI_SCAN_REQUEST_MULTIPLE_BYTES_ALT 0x14e8u
 +#define GWI_SCAN_RESULT_BYTES 0x48cu
 +#define GWI_CHANNELS_BYTES 0x12d8u
++#define GWI_CHANNELINFO_BYTES 0x2720u
 +#define GWI_POWER_BYTES 24u
 +#define GWI_CAPABILITIES_BYTES 13u
 +#define GWI_VERSION_BYTES 256u
@@ -2527,9 +2543,9 @@ index 0000000..377fb11
 +    GWI_DEVICE_NAME=23,GWI_CHANNELS=27,GWI_LOCALE=28,GWI_DEAUTH=29,
 +    GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
 +    GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,
-+    GWI_SCAN_REQUEST_MULTIPLE=86,GWI_SCANCACHE_CLEAR=90,
++    GWI_WOW_ENABLED=70,GWI_SCAN_REQUEST_MULTIPLE=86,GWI_SCANCACHE_CLEAR=90,
 +    GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,
-+    GWI_HW_SUPPORTED_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
++    GWI_CHANNELINFO=207,GWI_HW_SUPPORTED_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
 +};
 +enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
 +struct gwi_cursor { unsigned index;uint32_t generation; };
@@ -2570,6 +2586,23 @@ index 0000000..377fb11
 +        unsigned frequency=gww_scan_frequencies[i];uint8_t *c=p+8+i*12;
 +        unsigned passive=(frequency>=5260 && frequency<=5720)?0x80u:0u;
 +        gwq_w32(c,1);gwq_w32(c+4,gww_channel(frequency));gwq_w32(c+8,2u|passive|(frequency<3000?8u:16u));
++    }
++    return 1;
++}
++static inline int gwi_channelinfo(void *out,size_t bytes) {
++    /* 22G100 IO80211 request 207 (0xcf) allocates 0x2720 bytes:
++     * +0x0c u16 count, +0x32e u8 ch[i], +0x4be u8 indoor[i], +0x64e u8 dfs[i],
++     * +0x12d0 u32 width_bitmap[i] (1=20MHz, 3=20+40MHz), +0x1aa0 u8 band_6g[i] (0=2.4/5G). */
++    if(!out || bytes<0x1c30u || bytes>0x3000u)return 0;
++    uint8_t *p=(uint8_t *)out;for(size_t i=0;i<bytes;i++)p[i]=0;
++    unsigned n=(unsigned)GWW_SCAN_CHANNELS;if(n>400u)n=400u;
++    gwq_w32(p,1);gwq_w16(p+0x0cu,(uint16_t)n);
++    for(unsigned i=0;i<n;i++) {
++        unsigned frequency=gww_scan_frequencies[i];
++        p[0x32eu+i]=(uint8_t)gww_channel(frequency);
++        p[0x64eu+i]=(frequency>=5260 && frequency<=5720)?1u:0u;
++        gwq_w32(p+0x12d0u+4u*i,frequency<3000?1u:3u);
++        p[0x1aa0u+i]=0u;
 +    }
 +    return 1;
 +}
@@ -2616,10 +2649,11 @@ index 0000000..377fb11
 +    case GWI_RSSI:case GWI_NOISE:return 52;
 +    case GWI_POWER:return GWI_POWER_BYTES;
 +    case GWI_CHANNELS:case GWI_HW_SUPPORTED_CHANNELS:return GWI_CHANNELS_BYTES;
++    case GWI_CHANNELINFO:return GWI_CHANNELINFO_BYTES;
 +    case GWI_DRIVER_VERSION:case GWI_HARDWARE_VERSION:return GWI_VERSION_BYTES;
 +    case GWI_COUNTRY:return 3;
 +    case GWI_RADIO_INFO:return 8;
-+    case GWI_VIRTUAL_IF_ROLE:return 4;
++    case GWI_WOW_ENABLED:case GWI_VIRTUAL_IF_ROLE:return 4;
 +    case GWI_VIRTUAL_IF_PARENT:return 16;
 +    default:return 0;
 +    }
@@ -2627,7 +2661,7 @@ index 0000000..377fb11
 +static inline int gwi_scalar(unsigned type) {
 +    return type==GWI_STATE || type==GWI_OP_MODE ||
 +        type==GWI_ASSOCIATE_RESULT || type==GWI_ASSOCIATION_STATUS || type==GWI_ASSOCIATE_RESULT_EXTENDED || type==GWI_POWERSAVE ||
-+        type==GWI_TXPOWER || type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS || type==GWI_VIRTUAL_IF_ROLE;
++        type==GWI_TXPOWER || type==GWI_RATE || type==GWI_INT_MIT || type==GWI_MCS || type==GWI_WOW_ENABLED || type==GWI_VIRTUAL_IF_ROLE;
 +}
 +static inline void gwi_string(uint8_t *out,size_t bytes,const char *text) {
 +    size_t i=0;while(i+1<bytes && text[i]){out[i]=(uint8_t)text[i];i++;}
@@ -2651,8 +2685,8 @@ index 0000000..377fb11
 +    unsigned busy=s->scan_pending || s->wmi->scanning;
 +    uint8_t *out=(uint8_t *)output;
 +    if(q->set) {
-+        if(q->type==GWI_SCAN_REQUEST) {
-+            if(!gwi_scan_request(q))return GWI_ARGUMENT;
++        if(q->type==GWI_SCAN_REQUEST || q->type==GWI_SCAN_REQUEST_MULTIPLE) {
++            if(q->type==GWI_SCAN_REQUEST ? !gwi_scan_request(q) : !gwi_scan_request_multiple(q))return GWI_ARGUMENT;
 +            if(!s->powered)return GWI_NOT_READY;
 +            if(busy)return GWI_BUSY;
 +        } else if(q->type==GWI_POWER) {
@@ -2671,7 +2705,7 @@ index 0000000..377fb11
 +            for(size_t i=q->bytes;i<capacity;i++)out[i]=0;
 +            *bytes=q->bytes;
 +        }
-+        if(q->type==GWI_SCAN_REQUEST) {
++        if(q->type==GWI_SCAN_REQUEST || q->type==GWI_SCAN_REQUEST_MULTIPLE) {
 +            s->scan_pending=1;cursor->index=0;cursor->generation=s->wmi->scan_id;
 +        } else if(q->type==GWI_POWER) {
 +            s->powered=gwq_u32(q->data+8)!=0;
@@ -2684,6 +2718,7 @@ index 0000000..377fb11
 +    if((q->type==GWI_SCAN_RESULT || q->type==GWI_CURRENT_NETWORK) && q->bytes>=GWI_SCAN_RESULT_BYTES && q->bytes<=0x900u)required=q->bytes;
 +    if(q->type==GWI_CAPABILITIES && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
 +    if((q->type==GWI_CHANNELS || q->type==GWI_HW_SUPPORTED_CHANNELS) && q->bytes>=8u+GWW_SCAN_CHANNELS*12u && q->bytes<=0x2000u)required=q->bytes;
++    if(q->type==GWI_CHANNELINFO && q->bytes>=0x1c30u && q->bytes<=0x3000u)required=q->bytes;
 +    if(q->type==GWI_POWER && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
 +    if(q->type==GWI_COUNTRY && q->bytes>=2u && q->bytes<=16u)required=q->bytes;
 +    if((q->type==GWI_DRIVER_VERSION || q->type==GWI_HARDWARE_VERSION) && q->bytes>=16u && q->bytes<=512u)required=q->bytes;
@@ -2727,10 +2762,12 @@ index 0000000..377fb11
 +    case GWI_DEVICE_NAME:gwi_string(out,required,"Xiaomi 14 Houji WCN7850");break;
 +    case GWI_TXPOWER:gwq_w32(out,15);break;
 +    case GWI_CHANNELS:case GWI_HW_SUPPORTED_CHANNELS:(void)gwi_channels(out,required);break;
-+    case GWI_DRIVER_VERSION:gwi_string(out,required,"Houji WCN7850 iOS16 1");break;
++    case GWI_CHANNELINFO:(void)gwi_channelinfo(out,required);break;
++    case GWI_DRIVER_VERSION:gwi_string(out,required,"Houji WCN7850 iOS18 1");break;
 +    case GWI_HARDWARE_VERSION:gwi_string(out,required,"Qualcomm WCN7850");break;
 +    case GWI_COUNTRY:out[0]='C';out[1]='N';break;
 +    case GWI_RADIO_INFO:gwq_w32(out,1);gwq_w32(out+4,s->wmi->chains);break;
++    case GWI_WOW_ENABLED:break; /* wake-on-WLAN disabled */
 +    /* en0 is the primary station interface, not a virtual interface. wifid
 +     * queries both descriptors while binding; success with an empty role and
 +     * parent tells IO80211 there is no virtual interface to enumerate. */

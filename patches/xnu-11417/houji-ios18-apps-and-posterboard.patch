@@ -6,7 +6,7 @@ Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers 
 5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index ca1b7eb..a7106ea 100644
+index f316400..37acd66 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -7773,30 +7773,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
@@ -71,7 +71,7 @@ index ca1b7eb..a7106ea 100644
  			}
  			at += entry->d_reclen;
  		}
-@@ -7826,22 +7822,61 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -7826,22 +7822,76 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -83,9 +83,30 @@ index ca1b7eb..a7106ea 100644
 +static void
 +native_ls_store_drop(proc_t p, user_addr_t scratch)
 +{
-+	/* LaunchServices keeps its database in Library/Caches of lsd's data container, whose UUID is generated per Data volume.
-+	 * Drop com.apple.LaunchServices-* on every boot before lsd starts so lsd rebuilds its cache from the /Applications union
-+	 * view (owner-staged-apps=1) and /System/Cryptexes/OS view. Status: removed * 1000 + data containers looked at. */
++	/* LaunchServices keeps its database in Library/Caches of lsd's data container. With persistent bindfs volume UUIDs
++	 * (bind_vfsops.c), the rebuilt database stays valid across reboots so we only drop once per marker (avoiding a ~145s
++	 * lsd cold rebuild on every boot). Pass houji-ls-drop=1 to force a fresh rebuild.
++	 * Status: -2 skipped (marker present), -errno on failure, or removed * 1000 + data containers looked at. */
++	static const char marker[] = "/private/var/db/.houji-ls-v3-binduuid";
++	vfs_context_t mctx = vfs_context_current();
++	uint32_t force_drop = 0;
++	PE_parse_boot_argn("houji-ls-drop", &force_drop, sizeof(force_drop));
++	if (!force_drop) {
++		vnode_t mvp = NULLVP;
++		if (!vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &mvp, mctx)) {
++			vnode_put(mvp);
++			native_ls_store_status = -2;
++			return;
++		}
+ 	}
+-	int removed = 0;
+-	char path[192];
+-	for (unsigned i = 0; i < found; ++i) {
+-		snprintf(path, sizeof(path), "%s/%s", caches, names[i]);
+-		struct unlink_args request = {.path = scratch + 0xc00};
+-		int32_t result = 0;
+-		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+-			removed++;
 +	static const char *const parents[] = {
 +		"/private/var/mobile/Containers/Data/InternalDaemon",
 +		"/private/var/containers/Data/InternalDaemon",
@@ -99,15 +120,7 @@ index ca1b7eb..a7106ea 100644
 +	if (!containers || !files || !path) {
 +		native_ls_store_status = -ENOMEM;
 +		goto done;
- 	}
--	int removed = 0;
--	char path[192];
--	for (unsigned i = 0; i < found; ++i) {
--		snprintf(path, sizeof(path), "%s/%s", caches, names[i]);
--		struct unlink_args request = {.path = scratch + 0xc00};
--		int32_t result = 0;
--		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
--			removed++;
++	}
 +	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
 +		unsigned count = 0;
 +		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
@@ -132,6 +145,8 @@ index ca1b7eb..a7106ea 100644
  	}
 -	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 -	native_ls_store_status = removed;
++	(void)native_gpu_addon_parents(p, scratch, marker);
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, mctx);
 +	native_ls_store_status = removed * 1000 + looked;
 +done:
 +	if (containers) {
@@ -146,7 +161,7 @@ index ca1b7eb..a7106ea 100644
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -7873,10 +7908,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7873,10 +7923,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
@@ -159,7 +174,7 @@ index ca1b7eb..a7106ea 100644
  
  	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
  	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
-@@ -8449,15 +8484,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8516,15 +8566,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -205,10 +220,20 @@ index 4d57bb5..c9a167a 100644
  		    namestring,
  		    name,
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
-index 4466a64..f37c973 100644
+index 4466a64..7b72237 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -225,6 +225,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+@@ -99,6 +99,9 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_create_time);
++	VFSATTR_WANTED(vfap, f_modify_time);
++	VFSATTR_WANTED(vfap, f_uuid);
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -225,6 +228,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
  	vfs_setfsprivate(mp, xmp);
  	vfs_getnewfsid(mp);
  	vfs_setlocklocal(mp);
@@ -217,8 +242,13 @@ index 4466a64..f37c973 100644
  
  	/* fill in the stat block */
  	sp = vfs_statfs(mp);
-@@ -416,13 +418,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
- 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
+@@ -413,16 +418,14 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 
+-	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
++	int lower_ok = (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0);
++	if (lower_ok) {
  		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
  			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
 -			/* don't support vget */
@@ -233,7 +263,69 @@ index 4466a64..f37c973 100644
  			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
  
  			/* dont' support interfaces that only make sense on a writable file system
-@@ -542,6 +541,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -436,11 +439,13 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_create_time)) {
+-		VFSATTR_RETURN(vfap, f_create_time, tzero);
++		VFSATTR_RETURN(vfap, f_create_time,
++		    (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_create_time)) ? vfa.f_create_time : tzero);
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_modify_time)) {
+-		VFSATTR_RETURN(vfap, f_modify_time, tzero);
++		VFSATTR_RETURN(vfap, f_modify_time,
++		    (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_modify_time)) ? vfa.f_modify_time : tzero);
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_access_time)) {
+@@ -493,17 +498,43 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 		VFSATTR_SET_SUPPORTED(vfap, f_capabilities);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid)) {
++		/* Deterministic cross-reboot volume UUID per bind mount point so LaunchServices matches
++		 * /Applications and /System/Cryptexes/OS union bundles across warm boots without rebuilding csstore. */
++		uint8_t buuid[16];
++		memset(buuid, 0, sizeof(buuid));
++		if (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++			memcpy(buuid, vfa.f_uuid, sizeof(buuid));
++		}
++		uint64_t h1 = 0xcbf29ce484222325ULL;
++		uint64_t h2 = 0x84222325cbf29ce4ULL;
++		const char *mnton = sp->f_mntonname;
++		for (size_t i = 0; mnton[i] != '\0' && i < MAXPATHLEN; ++i) {
++			uint8_t c = (uint8_t)mnton[i];
++			h1 = (h1 ^ c) * 0x100000001b3ULL;
++			h2 = (h2 ^ (uint8_t)(c ^ 0x5au)) * 0x100000001b3ULL;
++		}
++		for (size_t i = 0; i < 8; ++i) {
++			buuid[i] ^= (uint8_t)(h1 >> (i * 8));
++			buuid[8 + i] ^= (uint8_t)(h2 >> (i * 8));
++		}
++		buuid[6] = (uint8_t)((buuid[6] & 0x0fu) | 0x50u);
++		buuid[8] = (uint8_t)((buuid[8] & 0x3fu) | 0x80u);
++		memcpy(vfap->f_uuid, buuid, sizeof(vfap->f_uuid));
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++	}
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_attributes)) {
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+ 		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
+ 		volattr->validattr.dirattr    = 0;
+ 		volattr->validattr.fileattr   = 0;
+ 		volattr->validattr.forkattr   = 0;
+ 
+ 		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
+ 		volattr->nativeattr.dirattr    = 0;
+ 		volattr->nativeattr.fileattr   = 0;
+ 		volattr->nativeattr.forkattr   = 0;
+@@ -542,6 +573,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -298,7 +390,7 @@ index 4466a64..f37c973 100644
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -555,6 +612,7 @@ struct vfsops bindfs_vfsops = {
+@@ -555,6 +644,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
@@ -307,7 +399,7 @@ index 4466a64..f37c973 100644
  	.vfs_sysctl             = NULL,
  	.vfs_setattr            = NULL,
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 1b10c8a..091fddc 100644
+index 1b10c8a..c675019 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
 @@ -105,6 +105,7 @@
@@ -318,7 +410,21 @@ index 1b10c8a..091fddc 100644
  #include <sys/kdebug.h>
  
  #include <kern/assert.h>
-@@ -3820,6 +3821,81 @@ struct vnop_getattr_args {
+@@ -472,8 +473,11 @@ vfs_flags(mount_t mp)
+ 	 * Hide MNT_UNION from kexts (e.g. Sandbox file-attribute union-mounted-filesystem) on the
+ 	 * SystemOS union standing in for "/", while kernel mnt_flag and statfs keep MNT_UNION for libc opendir.
+ 	 */
+-	if ((flags & MNT_UNION) && covered != NULLVP && (covered->v_flag & VROOT) &&
+-	    covered->v_mount != NULL && (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
++	if ((flags & MNT_UNION) &&
++	    ((covered != NULLVP && (covered->v_flag & VROOT) &&
++	      covered->v_mount != NULL && (covered->v_mount->mnt_flag & MNT_ROOTFS)) ||
++	     ((flags & MNT_RDONLY) && mp->mnt_data != NULL &&
++	      strcmp(mp->mnt_vfsstat.f_fstypename, "bindfs") == 0))) {
+ 		flags &= ~(uint64_t)MNT_UNION;
+ 	}
+ 	return flags;
+@@ -3820,6 +3824,81 @@ struct vnop_getattr_args {
  	vfs_context_t a_context;
  };
  #endif /* 0*/
@@ -400,7 +506,7 @@ index 1b10c8a..091fddc 100644
  errno_t
  VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  {
-@@ -3833,6 +3909,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+@@ -3833,6 +3912,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  
  	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(getattr, vnode_t, vp);
@@ -410,7 +516,7 @@ index 1b10c8a..091fddc 100644
  
  	return _err;
  }
-@@ -3861,6 +3940,12 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+@@ -3861,6 +3943,12 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  	a.a_vap = vap;
  	a.a_context = ctx;
  

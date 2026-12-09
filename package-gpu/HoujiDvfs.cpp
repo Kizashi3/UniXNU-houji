@@ -347,6 +347,9 @@ worker(void *, wait_result_t)
 	uint32_t stMax[kDomains] = {};
 	unsigned prevChanges[kDomains] = {};
 
+	uint32_t bootBoost = 1u;
+	PE_parse_boot_argn("houji-boot-boost", &bootBoost, sizeof(bootBoost));
+	bool bootBoostPrev = false;
 	unsigned cpuSleepMs = 20u;
 	for (;;) {
 		IOSleep(cpuSleepMs);
@@ -394,6 +397,13 @@ worker(void *, wait_result_t)
 		const bool blank = (houji_panel_is_blank() != 0);
 		const bool boosted = !blank && (touchAgeNs < 200000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
+		const bool bootBoostActive = bootBoost && !blank && curNs < 120000000000ULL &&
+		    nextSubmits < 80ULL && pressure < 2u;
+		if (bootBoostPrev && !bootBoostActive) {
+			IOLog("HOUJI CPU DVFS: boot-boost ended t=%llus submits=%llu pressure=%u\n",
+			    (unsigned long long)(curNs / 1000000000ULL), (unsigned long long)nextSubmits, pressure);
+		}
+		bootBoostPrev = bootBoostActive;
 
 		const bool bigOff = (__atomic_load_n(&gBigCoresOffline, __ATOMIC_ACQUIRE) != 0u);
 		for (unsigned id = 0; id < kDomains; ++id) {
@@ -420,6 +430,13 @@ worker(void *, wait_result_t)
 				quiet[id] = 4u;
 			} else {
 				floor = houjiDvfsInteractiveFloorEx(w.khz, w.n, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
+				if (bootBoostActive && w.n > 2u) {
+					const unsigned pct = (id == 0u) ? 70u : ((id == 2u) ? 55u : 65u);
+					const unsigned bFloor = (w.n * pct) / 100u;
+					if (bFloor > floor) {
+						floor = bFloor;
+					}
+				}
 			}
 			unsigned at = houjiDvfsChoose(w.khz, w.n, w.cur, w.load, floor, &w.low);
 			unsigned thermal = Thermal::cpuCap(id);
