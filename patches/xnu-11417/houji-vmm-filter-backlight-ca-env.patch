@@ -96,7 +96,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 46676e2..77ef2c4 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6100,6 +6100,89 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6100,6 +6100,91 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -156,16 +156,18 @@ index 46676e2..77ef2c4 100644
 +		}
 +		/* Houji: inject NativeMetal diagnostic/fix env vars across Metal clients (default 0x1 = NATIVE_METAL_DISABLE_UBWC=1). */
 +		{
-+			static const char *const kNmEnvVars[5] = {
++			static const char *const kNmEnvVars[7] = {
 +				"NATIVE_METAL_DISABLE_UBWC=1",
 +				"NATIVE_METAL_DISABLE_HEAP_TILED=1",
 +				"NATIVE_METAL_DISABLE_FAST_SYNC=1",
 +				"NATIVE_METAL_PREFER_GMEM_1X=1",
 +				"NM_V2_COHERENT_CLIENT_IOSURFACE=0",
++				"NATIVE_METAL_IOSURFACE_ALLOW_RO=0",
++				"NM_V2_SKIP_WC_IMPORT_MAINT=0",
 +			};
 +			unsigned nm_flags = 1;
 +			PE_parse_boot_argn("houji-nm-flags", &nm_flags, sizeof(nm_flags));
-+			for (unsigned b = 0; b < 5 && nm_flags != 0; ++b) {
++			for (unsigned b = 0; b < 7 && nm_flags != 0; ++b) {
 +				if ((nm_flags & (1u << b)) == 0) {
 +					continue;
 +				}

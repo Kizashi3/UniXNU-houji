@@ -9,7 +9,7 @@ index 9a85dbf..a34e7d1 100644
              return kIOReturnBadArgument;
      }
 -    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
-+    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !entry->memory.ownerUncached()) || (!entry->memory.imported() && ownedCoherent());
++    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent) || (!entry->memory.imported() && ownedCoherent());
      const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
          coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
      if(status)return status;
