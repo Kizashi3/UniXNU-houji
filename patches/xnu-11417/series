@@ -87,3 +87,6 @@ houji-vmm-filter-backlight-ca-env.patch
 houji-p3x-power-sched-storage.patch
 houji-ios18-daemon-polish.patch
 houji-ios18-apps-and-posterboard.patch
+houji-wifi-native.patch
+houji-wifi-kern-event-mcl.patch
+houji-wifi-build-wiring.patch
