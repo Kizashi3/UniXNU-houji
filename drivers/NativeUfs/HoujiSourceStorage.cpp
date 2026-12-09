@@ -92,6 +92,18 @@ extern "C" void native_source_storage_start(void)
     if (OSObject *obj = OSMetaClass::allocClassWithName("NativeRamBlock")) {
         IOService *ram = OSDynamicCast(IOService, obj);
         if (ram && ram->init(nullptr)) {
+            if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
+                if (OSString *ic = OSString::withCString("Apple Fabric")) {
+                    proto->setObject("Physical Interconnect", ic);
+                    ic->release();
+                }
+                if (OSString *loc = OSString::withCString("Internal")) {
+                    proto->setObject("Physical Interconnect Location", loc);
+                    loc->release();
+                }
+                ram->setProperty("Protocol Characteristics", proto);
+                proto->release();
+            }
             if (ram->attach(rootDev)) {
                 bool ramOk = ram->start(rootDev);
                 IOLog("HoujiSourceStorage: NativeRamBlock start ok=%d ready=%u bytes=%llu\n",

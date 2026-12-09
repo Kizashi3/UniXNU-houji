@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 206fd50f..d0111c12 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4373,6 +4373,39 @@ is_io_service_set_authorization_id(
+@@ -4373,6 +4373,45 @@ is_io_service_set_authorization_id(
  }
  
  /* Routine io_service_open_ndr */
@@ -39,10 +39,16 @@ index 206fd50f..d0111c12 100644
 +	return false;
 +}
 +
++static bool
++native_sandbox_client_grant(IOUserClient * client)
++{
++	return client && client->getProperty("NativeSandboxGrant") == kOSBooleanTrue;
++}
++
  kern_return_t
  is_io_service_open_extended(
  	io_object_t _service,
-@@ -4401,7 +4434,7 @@ is_io_service_open_extended(
+@@ -4401,7 +4440,7 @@ is_io_service_open_extended(
  	}
  
  #if CONFIG_MACF
@@ -51,22 +57,22 @@ index 206fd50f..d0111c12 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -4560,7 +4593,9 @@ is_io_service_open_extended(
+@@ -4560,7 +4599,9 @@ is_io_service_open_extended(
  				res = kIOReturnNotPrivileged;
  			}
  #if CONFIG_MACF
 -			else if (0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
 +			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
-+			else if (!native_sandbox_grant(service)
++			else if (!(native_sandbox_grant(service) || native_sandbox_client_grant(client))
 +			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
  				IOLog("IOUC %s failed MACF in process %s\n",
  				    client->getMetaClass()->getClassName(), creatorNameCStr);
  				res = kIOReturnNotPermitted;
-@@ -4568,6 +4603,7 @@ is_io_service_open_extended(
+@@ -4568,6 +4609,7 @@ is_io_service_open_extended(
  #endif
  
  			if ((kIOReturnSuccess == res)
-+			    && !native_sandbox_grant(service)
++			    && !(native_sandbox_grant(service) || native_sandbox_client_grant(client))
  			    && gIOUCFilterCallbacks
  			    && gIOUCFilterCallbacks->io_filter_resolver) {
  				io_filter_policy_t filterPolicy;

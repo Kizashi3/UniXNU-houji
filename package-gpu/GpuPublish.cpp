@@ -271,7 +271,11 @@ publish()
 	accelerator->setProperty("NativeSandboxGrantProcess", "*");
 	accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 	IOService *attachParent = native_adreno_published_service();
-	if (!attachParent) attachParent = IOService::getPlatform();
+	if (attachParent) {
+		attachParent->setProperty("NativeSandboxGrantProcess", "*");
+	} else {
+		attachParent = IOService::getPlatform();
+	}
 	if (!accelerator->attach(attachParent)) {
 		accelerator->release();
 		say("accelerator: attach failed");

@@ -2615,6 +2615,26 @@ bool NativeUfsBlock::start (IOService *provider)
   if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {
     return false;
   }
+  if (OSDictionary *proto = OSDictionary::withCapacity (2)) {
+    if (OSString *ic = OSString::withCString ("Apple Fabric")) {
+      proto->setObject ("Physical Interconnect", ic);
+      ic->release ();
+    }
+    if (OSString *loc = OSString::withCString ("Internal")) {
+      proto->setObject ("Physical Interconnect Location", loc);
+      loc->release ();
+    }
+    setProperty ("Protocol Characteristics", proto);
+    proto->release ();
+  }
+  if (OSDictionary *dev = OSDictionary::withCapacity (1)) {
+    if (OSString *med = OSString::withCString ("Solid State")) {
+      dev->setObject ("Medium Type", med);
+      med->release ();
+    }
+    setProperty ("Device Characteristics", dev);
+    dev->release ();
+  }
   online = true;
   registerService ();
   return true;

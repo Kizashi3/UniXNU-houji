@@ -1,4 +1,4 @@
-iOS 18.6.2 (22G100) daemon/desktop polish for houji: pre-APFS MNT_CPROTECT strip, BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 default wallpaper 7600 PNG overlay, OS staged_system_apps union bindfs over /Applications, and PAC/exception telemetry.
+iOS 18.6.2 (22G100) daemon/desktop polish for houji: pre-APFS MNT_CPROTECT strip, BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps + one-shot migration reset + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
 diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
 index 91969eb..563851b 100644
@@ -20,7 +20,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 77ef2c4..0c2058a 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7875,6 +7875,109 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7875,6 +7875,129 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -127,10 +127,30 @@ index 77ef2c4..0c2058a 100644
 +		    &wp_stage, &wp_err);
 +		printf("HOUJI-WALLPAPER-7600: stage=%d err=%d\n", wp_stage, wp_err);
 +	}
++
++	/* HOUJI-WALLPAPER-7565: optional PNG overlay for iOS_17 default fallback wallpaper 7565 if present in gpuaddon. */
++	{
++		vnode_t p7565 = NULLVP;
++		if (!vnode_lookup("/private/var/ngpu/wallpaper7565/main.caml", VNODE_LOOKUP_NOFOLLOW, &p7565, vfs_context_current())) {
++			vnode_put(p7565);
++			static const char wp7565_src[] = "/private/var/ngpu/wallpaper7565";
++			static const char wp7565_dst[] =
++			    "/Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers/"
++			    "7565.iOS_17-393w-852h@3x~iphone.wallpaper/7565.iOS_17_Background-393w-852h@3x~iphone.ca";
++			volatile int wp2_stage = 0, wp2_err = -1;
++			native_gpu_addon_mount(p, scratch, 0x800, wp7565_src, sizeof(wp7565_src), wp7565_dst, sizeof(wp7565_dst),
++			    "/Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers/"
++			    "7565.iOS_17-393w-852h@3x~iphone.wallpaper/7565.iOS_17_Background-393w-852h@3x~iphone.ca/index.xml",
++			    "/Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers/"
++			    "7565.iOS_17-393w-852h@3x~iphone.wallpaper/7565.iOS_17_Background-393w-852h@3x~iphone.ca/BackgroundLight.png",
++			    &wp2_stage, &wp2_err);
++			printf("HOUJI-WALLPAPER-7565: stage=%d err=%d\n", wp2_stage, wp2_err);
++		}
++	}
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8059,6 +8162,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8059,6 +8182,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -167,24 +187,91 @@ index 77ef2c4..0c2058a 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8182,6 +8315,10 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8182,6 +8335,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  		kfree_data(path, MAXPATHLEN);
  	}
  	vnode_put(vp);
-+	printf("HOUJI-STAGED-APPS: stage=%d dirs=%d files=%d mib=%d failed=%d err=%d last=%s\n",
-+	    native_staged_apps_stage, native_staged_apps_dirs, native_staged_apps_files,
-+	    native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error,
-+	    native_staged_apps_path);
  }
++
++static int
++houji_unlink_path(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct unlink_args req = {.path = scratch + 0xa00};
++	int32_t res = 0;
++	int error = copyout(path, req.path, strlen(path) + 1);
++	if (!error) {
++		error = unlink(p, &req, &res);
++	}
++	return error;
++}
++
++static int
++houji_count_dir_entries(const char *dirpath, vfs_context_t ctx)
++{
++	vnode_t dvp = NULLVP;
++	int error = vnode_lookup(dirpath, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
++	if (error) {
++		return -error;
++	}
++	if (vnode_vtype(dvp) != VDIR) {
++		vnode_put(dvp);
++		return -ENOTDIR;
++	}
++	error = VNOP_OPEN(dvp, FREAD, ctx);
++	if (error) {
++		vnode_put(dvp);
++		return -error;
++	}
++	const uint32_t buf_sz = 4096;
++	uint8_t *buf = kalloc_data(buf_sz, Z_WAITOK);
++	int total = 0;
++	if (!buf) {
++		error = ENOMEM;
++	} else {
++		off_t offset = 0;
++		for (int eof = 0; !error && !eof;) {
++			uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++			if (!uio) {
++				error = ENOMEM;
++				break;
++			}
++			uio_addiov(uio, CAST_USER_ADDR_T(buf), buf_sz);
++			int cnt = 0;
++			error = vnode_readdir64(dvp, uio, VNODE_READDIR_EXTENDED, &eof, &cnt, ctx);
++			uint32_t filled = buf_sz - (uint32_t)uio_resid(uio);
++			offset = uio_offset(uio);
++			uio_free(uio);
++			if (error || !filled) {
++				break;
++			}
++			for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++				struct direntry *ent = (struct direntry *)(buf + at);
++				if (!ent->d_reclen || at + ent->d_reclen > filled) {
++					error = EINVAL;
++					break;
++				}
++				at += ent->d_reclen;
++				if (!ent->d_ino || !strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
++					continue;
++				}
++				total++;
++			}
++		}
++		kfree_data(buf, buf_sz);
++	}
++	VNOP_CLOSE(dvp, FREAD, ctx);
++	vnode_put(dvp);
++	return error ? -error : total;
++}
  
  static int
-@@ -8220,6 +8357,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8220,6 +8444,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
 +	/* HOUJI-APPS-UNION: union-mount OS /private/var/staged_system_apps over /Applications before Data covers /private/var. */
 +	volatile int houji_apps_stage = 0, houji_apps_err = -1;
-+	uint32_t houji_apps_union = 1;
++	uint32_t houji_apps_union = 0;
 +	PE_parse_boot_argn("houji-apps-union", &houji_apps_union, sizeof(houji_apps_union));
 +	if (houji_apps_union) {
 +		static const char apps_src[] = "/private/var/staged_system_apps";
@@ -196,7 +283,7 @@ index 77ef2c4..0c2058a 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8242,6 +8390,14 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8242,6 +8477,62 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -210,6 +297,54 @@ index 77ef2c4..0c2058a 100644
 +	}
  	if (!error) native_gpu_addon_prepare(p, scratch);
  	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) {
++		if (native_staged_apps_stage != 0) {
++			printf("HOUJI-STAGED-APPS: stage=%d dirs=%d files=%d mib=%d failed=%d err=%d last=%s\n",
++			    native_staged_apps_stage, native_staged_apps_dirs, native_staged_apps_files,
++			    native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error,
++			    native_staged_apps_path);
++		}
++		vfs_context_t hctx = vfs_context_current();
++		uint32_t rerun_mig = 0;
++		PE_parse_boot_argn("houji-rerun-migration", &rerun_mig, sizeof(rerun_mig));
++		static const char mig_mark[] = "/private/var/db/.houji-migration-reset";
++		int has_mark = 0;
++		{
++			vnode_t mvp = NULLVP;
++			if (!vnode_lookup(mig_mark, VNODE_LOOKUP_NOFOLLOW, &mvp, hctx)) {
++				vnode_put(mvp);
++				has_mark = 1;
++			}
++		}
++		int trig = (rerun_mig != 0) ? 2 : ((native_staged_apps_stage == 2 && !has_mark) ? 1 : 0);
++		if (trig) {
++			int e1 = houji_unlink_path(p, scratch, "/private/var/mobile/Library/Preferences/com.apple.migration.plist");
++			int e2 = houji_unlink_path(p, scratch, "/private/var/installd/Library/MobileInstallation/MigrationInfo.plist");
++			int em = 0;
++			if (!has_mark) {
++				vnode_t mvp = NULLVP;
++				em = vnode_open(mig_mark, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &mvp, hctx);
++				if (!em) {
++					(void)VNOP_FSYNC(mvp, MNT_WAIT, hctx);
++					em = vnode_close(mvp, FWRITE, hctx);
++				}
++			}
++			printf("HOUJI-MIGRATION-RESET: trig=%d mig=%d mi=%d mark=%d\n", trig, e1, e2, em);
++		}
++		{
++			int n_air = houji_count_dir_entries("/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air", hctx);
++			int n_apps = houji_count_dir_entries("/private/var/containers/Bundle/Application", hctx);
++			int n_staged = houji_count_dir_entries("/private/var/staged_system_apps", hctx);
++			vnode_t mp = NULLVP;
++			int has_mig = !vnode_lookup("/private/var/mobile/Library/Preferences/com.apple.migration.plist",
++			    VNODE_LOOKUP_NOFOLLOW, &mp, hctx);
++			if (has_mig) {
++				vnode_put(mp);
++			}
++			printf("HOUJI-DATA-STAT: air_cache=%d apps_installed=%d staged_apps=%d mig_plist=%d\n",
++			    n_air, n_apps, n_staged, has_mig);
++		}
++	}
  done:
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 index 1b10c8a..4058033 100644
@@ -249,22 +384,24 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index 7b3c26a..27ba088 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -89,6 +89,10 @@
+@@ -89,6 +89,12 @@
  
  #include <vm/vm_map_xnu.h>
  #include <vm/vm_map.h>
++#if DEVELOPMENT || DEBUG
 +#include <vm/vm_shared_region_xnu.h>
 +#if defined(__arm64__)
 +#include <arm/thread.h>
 +#endif
++#endif
  #include <sys/reason.h>
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -948,6 +952,48 @@ exception_triage(
+@@ -948,6 +954,53 @@ exception_triage(
  #endif /* MACH_BSD */
  #endif /* DEVELOPMENT || DEBUG */
  
-+#ifdef MACH_BSD
++#if (DEVELOPMENT || DEBUG) && defined(MACH_BSD)
 +	{
 +		void *hproc = get_bsdtask_info(task);
 +		if (hproc != NULL) {
@@ -274,7 +411,12 @@ index 7b3c26a..27ba088 100644
 +			     strcmp(hname, "Preferences") == 0 ||
 +			     strcmp(hname, "mobileassetd") == 0 ||
 +			     strcmp(hname, "SpringBoard") == 0 ||
-+			     strcmp(hname, "backboardd") == 0)) {
++			     strcmp(hname, "backboardd") == 0 ||
++			     strcmp(hname, "installd") == 0 ||
++			     strncmp(hname, "CollectionsPost", 15) == 0 ||
++			     strncmp(hname, "LegacyPoster", 12) == 0 ||
++			     strncmp(hname, "GradientPoster", 14) == 0 ||
++			     strncmp(hname, "com.apple.datami", 16) == 0)) {
 +				static uint32_t houji_exc_logs = 0;
 +				uint32_t seq = os_atomic_inc_orig(&houji_exc_logs, relaxed);
 +				if (seq < 48u) {
