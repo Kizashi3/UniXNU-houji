@@ -4,6 +4,8 @@
 Patches IOHIDEventDriver::createDigitizerTransducerEventForReport @ 0xfffffff009c6fd9c
 (`orr w2, w8, w9`, 0x2a090102) -> `b _houji_native_edge_hook`, and patches
 `_houji_native_edge_resume` (`nop`, 0xd503201f) -> `b 0xfffffff009c6fda0` (`mov x0, x24`).
+Computes the exact com.apple.kernel __TEXT_EXEC relocation delta inside the fileset kernelcache
+and verifies the prologue word, next instruction, and nop slot before modifying a single byte.
 """
 import argparse
 import struct
@@ -26,19 +28,20 @@ def encode_b(src_va: int, dst_va: int) -> int:
     return 0x14000000 | (imm26 & 0x03FFFFFF)
 
 
-def parse_macho(data: bytes):
-    magic, cpu, _, _, ncmds, _ = struct.unpack_from("<6I", data, 0)
+def parse_macho(data: bytes, off0: int = 0):
+    magic, cpu, _, _, ncmds, _ = struct.unpack_from("<6I", data, off0)
     if magic != 0xFEEDFACF or cpu != 0x0100000C:
-        raise RuntimeError(f"Not an arm64 Mach-O: magic={magic:#x} cpu={cpu:#x}")
-    off = 32
-    segments = []
+        raise RuntimeError(f"Not an arm64 Mach-O at {off0:#x}: magic={magic:#x} cpu={cpu:#x}")
+    off = off0 + 32
+    segments = {}
     symbols = {}
+    fileset_entries = {}
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<2I", data, off)
         if cmd == 0x19:  # LC_SEGMENT_64
             name = data[off + 8:off + 24].rstrip(b"\0").decode("latin1")
             vm, vs, fo, fs = struct.unpack_from("<4Q", data, off + 24)
-            segments.append((name, vm, vs, fo, fs))
+            segments[name] = (vm, vs, fo, fs)
         elif cmd == 2:  # LC_SYMTAB
             symoff, nsyms, stroff, _ = struct.unpack_from("<4I", data, off + 8)
             for i in range(nsyms):
@@ -47,12 +50,16 @@ def parse_macho(data: bytes):
                 nm = data[stroff + ix:end].decode("latin1", "ignore")
                 if nm in ("_houji_native_edge_hook", "_houji_native_edge_resume", "_houji_native_edge_owners"):
                     symbols[nm] = val
+        elif cmd == 0x80000035:  # LC_FILESET_ENTRY
+            vm, fo, so = struct.unpack_from("<QQI", data, off + 8)
+            eid = data[off + so:data.index(b"\0", off + so)].decode("latin1")
+            fileset_entries[eid] = (vm, fo)
         off += cmdsize
-    return segments, symbols
+    return segments, symbols, fileset_entries
 
 
-def va_to_foff(segments, va: int) -> int:
-    for _, vm, _, fo, fs in segments:
+def va_to_foff(segments: dict, va: int) -> int:
+    for _, (vm, _, fo, fs) in segments.items():
         if vm <= va < vm + fs:
             return fo + (va - vm)
     raise RuntimeError(f"VA {va:#x} not found in any Mach-O segment")
@@ -62,23 +69,40 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("input", type=Path)
     ap.add_argument("output", type=Path)
+    ap.add_argument("--sym-kernel", type=Path, default=None,
+                    help="Unstripped Mach-O kernel providing symbol VAs if prelinked output is stripped")
     args = ap.parse_args()
 
     buf = bytearray(args.input.read_bytes())
-    segments, symbols = parse_macho(bytes(buf))
+    segments, symbols, entries = parse_macho(bytes(buf))
+    kernel_delta = 0
+    if args.sym_kernel is not None and "_houji_native_edge_hook" not in symbols:
+        sym_segs, sym_k, _ = parse_macho(args.sym_kernel.read_bytes())
+        if "com.apple.kernel" in entries:
+            _, k_fo = entries["com.apple.kernel"]
+            k_segs, _, _ = parse_macho(bytes(buf), k_fo)
+            kernel_delta = k_segs["__TEXT_EXEC"][0] - sym_segs["__TEXT_EXEC"][0]
+        for k, v in sym_k.items():
+            symbols[k] = v + kernel_delta
+
     for req in ("_houji_native_edge_hook", "_houji_native_edge_resume"):
         if req not in symbols:
-            raise SystemExit(f"Missing required symbol {req} in {args.input}")
+            raise SystemExit(f"Missing required symbol {req} in {args.input} (pass --sym-kernel)")
 
     hook_va = symbols["_houji_native_edge_hook"]
     resume_va = symbols["_houji_native_edge_resume"]
     site_foff = va_to_foff(segments, EDGE_HOOK_VA)
     next_foff = va_to_foff(segments, EDGE_RESUME_TARGET_VA)
+    hook_foff = va_to_foff(segments, hook_va)
     resume_foff = va_to_foff(segments, resume_va)
 
     site_word = struct.unpack_from("<I", buf, site_foff)[0]
     next_word = struct.unpack_from("<I", buf, next_foff)[0]
+    hook_first_word = struct.unpack_from("<I", buf, hook_foff)[0]
     resume_word = struct.unpack_from("<I", buf, resume_foff)[0]
+
+    if hook_first_word != EXPECTED_HOOK_WORD:
+        raise SystemExit(f"Hook prologue at {hook_va:#x} (delta={kernel_delta:+#x}) mismatch: got {hook_first_word:#010x}, expected {EXPECTED_HOOK_WORD:#010x}")
 
     b_to_hook = encode_b(EDGE_HOOK_VA, hook_va)
     b_to_resume = encode_b(resume_va, EDGE_RESUME_TARGET_VA)
@@ -99,7 +123,8 @@ def main() -> int:
     struct.pack_into("<I", buf, site_foff, b_to_hook)
     struct.pack_into("<I", buf, resume_foff, b_to_resume)
     args.output.write_bytes(buf)
-    print(f"PASS: patched 22G100 edge latch: {EDGE_HOOK_VA:#x} ({b_to_hook:#010x}) -> {hook_va:#x}; "
+    print(f"PASS: patched 22G100 edge latch (kernel delta={kernel_delta:+#x}): "
+          f"{EDGE_HOOK_VA:#x} ({b_to_hook:#010x}) -> {hook_va:#x}; "
           f"{resume_va:#x} ({b_to_resume:#010x}) -> {EDGE_RESUME_TARGET_VA:#x}")
     return 0
 
