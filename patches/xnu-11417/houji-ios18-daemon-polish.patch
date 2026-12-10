@@ -64,10 +64,19 @@ index 0906700..fc6f495 100644
  	}
  #endif /* CONFIG_MACF */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..a303ca9 100644
+index 64cb18e..0f0d43d 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6100,9 +6100,54 @@ exec_extract_strings(struct image_params *imgp)
+@@ -192,7 +192,7 @@
+ 
+ 
+ extern boolean_t vm_darkwake_mode;
+-
++extern volatile int houji_kb_geom_ready;
+ /* enable crash reports on various exec failures */
+ static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
+ 
+@@ -6100,9 +6100,53 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -75,7 +84,6 @@ index 64cb18e..a303ca9 100644
 +	/* Houji: inject single-layer uncompressed QuartzCore env vars into backboardd before dyld/init_debug,
 +	 * and inject HoujiKeyboardGeometry.dylib into InputUI and UIKit apps when staged. */
  	if (imgp->ip_strings != NULL) {
-+		extern volatile int houji_kb_geom_ready;
  		size_t slen = strnlen(imgp->ip_strings, MAXPATHLEN + 32);
 +		if ((slen >= 8 && memcmp(imgp->ip_strings + slen - 8, "/configd", 8) == 0) ||
 +		    (slen >= 6 && memcmp(imgp->ip_strings + slen - 6, "/wifid", 6) == 0)) {
@@ -123,7 +131,7 @@ index 64cb18e..a303ca9 100644
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7922,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7921,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -356,7 +364,7 @@ index 64cb18e..a303ca9 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8334,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8333,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -393,7 +401,7 @@ index 64cb18e..a303ca9 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8490,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8489,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -573,7 +581,7 @@ index 64cb18e..a303ca9 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8699,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8698,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -591,7 +599,7 @@ index 64cb18e..a303ca9 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8732,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8731,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -969,15 +977,23 @@ index 7b3c26a..6f3e263 100644
  	if (exception & EXC_PTRAUTH_BIT) {
  		exception &= ~EXC_PTRAUTH_BIT;
 diff --git a/security/mac_base.c b/security/mac_base.c
-index 9f90247..92df560 100644
+index 9f90247..d688006 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1614,6 +1614,35 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -107,6 +107,8 @@
+ 
+ #include <libkern/section_keywords.h>
+ 
++extern volatile int houji_kb_geom_ready;
++
+ /*
+  * define MB_DEBUG to display run-time debugging information
+  * #define MB_DEBUG 1
+@@ -1614,6 +1616,34 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
 +	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0) {
-+		extern volatile int houji_kb_geom_ready;
 +		if (houji_kb_geom_ready && uap->arg != USER_ADDR_NULL) {
 +			struct {
 +				uint64_t input_flags;
