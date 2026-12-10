@@ -67,6 +67,9 @@
     "com.apple.security.sandbox",
     "com.apple.iokit.IOHIDFamily",
     "com.apple.iokit.IOHIDEventDriver",
+    "com.apple.iokit.IOUSBDeviceFamily",
+    "com.apple.driver.AppleUSBXDCI",
+    "com.apple.driver.AppleUSBDeviceMux",
 ]
 
 
@@ -135,6 +138,9 @@
 
 
 ["adt"."chosen"."u32"]
+"chip-id" = 0x8120
+"board-id" = 12
+"security-domain" = 1
 "certificate-production-status" = 0
 "effective-production-status-ap" = 0
 "certificate-security-mode" = 1

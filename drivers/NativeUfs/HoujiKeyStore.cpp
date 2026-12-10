@@ -21,7 +21,9 @@ bool native_aks_state_enabled(void)
 
 uint32_t native_aks_lock_state(void)
 {
-    return 0; // unlocked
+    uint32_t sls = 0;
+    PE_parse_boot_argn("aks-sls", &sls, sizeof(sls));
+    return sls;
 }
 
 void native_aks_call(uint32_t selector, int32_t result)

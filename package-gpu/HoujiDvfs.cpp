@@ -577,6 +577,11 @@ usb3PowerDownOnce()
 {
 	/* Phase 1b: Fastboot leaves SM8650 USB30_PRIM GDSC + branch clocks ON (~150-250 mW).
 	 * Gate with boot-arg houji-usb3-off=0 to disable. Uses exact Linux v6.12 gcc-sm8650.c offsets. */
+	uint32_t usbEn = 0u;
+	if (PE_parse_boot_argn("usb", &usbEn, sizeof(usbEn)) && usbEn != 0u) {
+		IOLog("HOUJI USB3 OFF: skipped because usb=%u\n", usbEn);
+		return;
+	}
 	uint32_t usbOff = 1u;
 	PE_parse_boot_argn("houji-usb3-off", &usbOff, sizeof(usbOff));
 	if (!usbOff) {

@@ -50,6 +50,7 @@ def main():
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     ap.add_argument("--donor", type=Path, default=Path("/home/yun/houji-ios18-work/donor"))
     ap.add_argument("--darwinboot", type=Path, default=Path("/home/yun/houji-ios18-work/darwinboot-build"))
+    ap.add_argument("--adt", type=Path, default=None)
     ap.add_argument("--gpu-addon", type=Path, default=None)
     ap.add_argument("--trust-cache", type=Path, default=None)
     ap.add_argument("--variant", action="append", default=[],
@@ -69,7 +70,7 @@ def main():
         if p.exists():
             p.unlink()
 
-    print(f"=== [1/5] XnuPrelink 31-root emit ({args.tag}) ===", flush=True)
+    print(f"=== [1/5] XnuPrelink prelink emit ({args.tag}) ===", flush=True)
     prof = tomllib.load((args.repo / "profiles/os/ios-18.6.2-22G100/profile.toml").open("rb"))
     roots = prof.get("prelink", {}).get("roots") or prof["kernel"]["prelink"]["roots"]
     cmd1 = [
@@ -132,10 +133,10 @@ def main():
             "--fd", str(args.darwinboot / "SILICIUM_UEFI-arm64e.fd"),
             "--dtb", str(args.darwinboot / "houji.dtb"),
             "--kernel", str(k_final),
-            "--adt", str(args.work / "houji-ios18-run57.adt"),
-            "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-pr71.bundle")),
+            "--adt", str(args.adt or (args.work / "houji-ios18-run57.adt")),
+            "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-pr71-kb18v9.bundle")),
             "--data-ramdisk", str(args.work / "data-22G100-100g.dbr"),
-            "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-nativemetal-pr71-wp7600-7565.gpuaddon")),
+            "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-nativemetal-pr71-wp7600-7565-kb18v9.gpuaddon")),
             "--args", boot_args,
             "--timeout", "5",
             "-o", str(out_img),

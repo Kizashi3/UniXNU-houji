@@ -19,6 +19,7 @@ static int32_t gHoujiBatteryTempMc = (int32_t)(-2147483647 - 1);
 extern "C" {
 volatile int32_t houji_battery_stats[16];
 int32_t houji_battery_temperature_mc(void) { return __atomic_load_n(&gHoujiBatteryTempMc, __ATOMIC_ACQUIRE); }
+void houji_dwc3_vbus(int online);
 }
 namespace {
 uint64_t nowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
@@ -90,7 +91,7 @@ class HoujiBatteryManager:public OSObject {
     bool up=false,wasUp=false,faulted=false,loggedOnce=false;
     unsigned disabled=0;
     uint64_t deadline=0,nextRefresh=0,lastLogMs=0;
-    int32_t lastLogPct=-1,lastLogStatus=-1,lastLogUsb=-1;
+    int32_t lastLogPct=-1,lastLogStatus=-1,lastLogUsb=-1,lastUsbVbus=-1;
     int32_t wantBlank=0,sentBlank=-1;
     static void state(void *ctx,int online) {
         auto self=static_cast<HoujiBatteryManager *>(ctx);
@@ -138,6 +139,10 @@ class HoujiBatteryManager:public OSObject {
         const int32_t pct=(int32_t)st.current_capacity;
         const int32_t status=bm.value[HoujiBmStatus];
         const int32_t usb=bm.value[HoujiBmUsbOnline];
+        if((bm.valid&(1u<<HoujiBmUsbOnline)) && usb!=lastUsbVbus) {
+            lastUsbVbus=usb;
+            houji_dwc3_vbus(usb!=0);
+        }
         if(!loggedOnce || pct!=lastLogPct || status!=lastLogStatus || usb!=lastLogUsb ||
            (now>=lastLogMs && now-lastLogMs>=30000)) {
             loggedOnce=true;lastLogMs=now;lastLogPct=pct;lastLogStatus=status;lastLogUsb=usb;

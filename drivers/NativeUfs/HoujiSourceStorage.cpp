@@ -12,6 +12,7 @@ void houji_native_ufs_static_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp")
 void houji_native_ramblock_static_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 bool houji_native_ufs_start(IOService *provider);
 IOService *native_keyevents_allocate(void);
+void houji_usb_probe(void);
 extern volatile uint32_t native_ufs_blocks_published;
 extern volatile uint32_t native_ram_block_ready;
 extern volatile uint64_t native_ram_block_bytes;
@@ -128,6 +129,9 @@ extern "C" void native_source_storage_start(void)
         }
         aks->release();
     }
+
+    // Launch SM8650 USB DWC3 device bring-up thread (gated by boot-arg usb=1|2|3)
+    houji_usb_probe();
 
     if (ok && rootMode && !probe) {
         IOSleep(2000);
