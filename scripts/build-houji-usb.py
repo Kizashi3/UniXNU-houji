@@ -262,16 +262,24 @@ static_assert(sizeof(AppleUSBXDCI) == {abi['instance_size']}, "22G100 AppleUSBXD
          '--globalize-symbol=__GLOBAL__sub_I_HoujiUsbDwc3.cpp',
          dwc3_obj, dwc3_late])
 
-    # 4. Compile HoujiUsbProbe.cpp and archive libHoujiUsb.a
+    # 4. Compile HoujiUsbProbe.cpp + HoujiUsbRemote.c (BSD kpi_socket server) and archive libHoujiUsb.a
     probe_obj = OUT / 'HoujiUsbProbe.o'
     compile_cpp(record, usb_dir / 'HoujiUsbProbe.cpp', probe_obj, extra=('-I', str(usb_dir)))
 
+    c_record = json.loads(
+        (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json')
+        .read_text().strip().rstrip(',')
+    )
+    remote_obj = OUT / 'HoujiUsbRemote.o'
+    compile_cpp(c_record, usb_dir / 'HoujiUsbRemote.c', remote_obj,
+                extra=('-Wno-deprecated-declarations', '-I', str(usb_dir)))
+
     archive = OUT / 'libHoujiUsb.a'
     archive.unlink(missing_ok=True)
-    objs = [dwc3_late, OUT / 'usb-original-bindings.o', OUT / 'usb-original-addresses.o', probe_obj]
+    objs = [dwc3_late, OUT / 'usb-original-bindings.o', OUT / 'usb-original-addresses.o', probe_obj, remote_obj]
     run(['xcrun', 'ar', 'rcs', archive, *objs])
 
-    sources = [usb_dir / 'HoujiUsbDwc3.cpp', usb_dir / 'HoujiUsbProbe.cpp',
+    sources = [usb_dir / 'HoujiUsbDwc3.cpp', usb_dir / 'HoujiUsbProbe.cpp', usb_dir / 'HoujiUsbRemote.c',
                usb_dir / 'QcomEusb2Phy.h', usb_dir / 'QcomQmpUsb3.h', abi_path]
     (OUT / 'build-report.json').write_text(json.dumps({
         'source_sha256': {str(p.resolve()): sha(p) for p in sources},

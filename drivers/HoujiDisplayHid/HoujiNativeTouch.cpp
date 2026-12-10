@@ -6,6 +6,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSDictionary.h>
@@ -370,6 +371,7 @@ static void houjiDigitizerPairGuard(void *context, wait_result_t)
 }
 
 static HoujiNativeTouch *touchDevice;
+static IOLock *gTouchSubmitLock;
 
 extern "C" int houji_native_touch_start(IOService *provider)
 {
@@ -378,6 +380,9 @@ extern "C" int houji_native_touch_start(IOService *provider)
     }
     if (touchDevice) {
         return kIOReturnSuccess;
+    }
+    if (!gTouchSubmitLock) {
+        gTouchSubmitLock = IOLockAlloc();
     }
     const kern_return_t hidRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     const kern_return_t drvRc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver");
@@ -462,20 +467,43 @@ extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size)
         if (count > 0 && houji_dvfs_touch) {
             houji_dvfs_touch();
         }
+        if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
         touchDevice->submitFrame(contacts, count);
+        if (gTouchSubmitLock) IOLockUnlock(gTouchSubmitLock);
     }
+}
+
+extern "C" IOReturn houji_native_touch_inject(const HoujiTouchContact *contacts, unsigned count)
+{
+    if (!touchDevice) {
+        return kIOReturnNotReady;
+    }
+    if (count > kHoujiTouchContacts || (count > 0 && !contacts)) {
+        return kIOReturnBadArgument;
+    }
+    if (count > 0 && houji_dvfs_touch) {
+        houji_dvfs_touch();
+    }
+    if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
+    touchDevice->submitFrame(contacts, count);
+    if (gTouchSubmitLock) IOLockUnlock(gTouchSubmitLock);
+    return kIOReturnSuccess;
 }
 
 extern "C" void houji_native_touch_heartbeat(void)
 {
     if (touchDevice) {
+        if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
         touchDevice->submitHeartbeat();
+        if (gTouchSubmitLock) IOLockUnlock(gTouchSubmitLock);
     }
 }
 
 extern "C" void houji_native_touch_release()
 {
     if (touchDevice) {
+        if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
         touchDevice->submitFrame(nullptr, 0);
+        if (gTouchSubmitLock) IOLockUnlock(gTouchSubmitLock);
     }
 }

@@ -18,6 +18,9 @@ void houji_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_HoujiUsbDwc3.cpp");
 bool houji_dwc3_bring_up(void);
 void houji_dwc3_publish(void);
 void houji_dwc3_diag(bool cycle);
+void houji_usb_remote_start(void);
+void *houji_remote_alloc(size_t bytes);
+void houji_remote_free(void *ptr, size_t bytes);
 extern volatile uint32_t native_usb_stats[54];
 }
 
@@ -86,8 +89,11 @@ void usbProbeWorker(void *arg, wait_result_t) {
     IOLog("HOUJI USB: publish finished stage=%d start=%u pm=%#x\n",
           static_cast<int>(native_usb_stats[0]), native_usb_stats[19], native_usb_stats[20]);
 
-    if (static_cast<int>(native_usb_stats[0]) == 12 && usbMode >= 2u) {
-        houji_dwc3_diag(usbMode == 3u);
+    if (static_cast<int>(native_usb_stats[0]) == 12) {
+        houji_usb_remote_start();
+        if (usbMode >= 2u) {
+            houji_dwc3_diag(usbMode == 3u);
+        }
     }
 
     thread_terminate(current_thread());
@@ -110,4 +116,12 @@ extern "C" void houji_usb_probe(void) {
     } else {
         IOLog("HOUJI USB: failed to spawn probe thread\n");
     }
+}
+
+extern "C" void *houji_remote_alloc(size_t bytes) {
+    return IOMallocData(bytes);
+}
+
+extern "C" void houji_remote_free(void *ptr, size_t bytes) {
+    if (ptr) IOFreeData(ptr, bytes);
 }
