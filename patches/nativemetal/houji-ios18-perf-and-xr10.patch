@@ -1605,10 +1605,10 @@ index bf60308..b3d0ea4 100644
      rp: &RenderPassDescriptor,
      ds_desc: &NmRenderPassAttachmentDesc,
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 962f3dd..2a089a6 100644
+index 962f3dd..c52caa7 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -2809,6 +2809,86 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+@@ -2809,6 +2809,90 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
      })
  }
  
@@ -1635,7 +1635,7 @@ index 962f3dd..2a089a6 100644
 +        };
 +        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
 +        let root_tok = g.root_bo_token(tok);
-+        match g.backend.reset_ubwc_flag_plane_flags_only(
++        if let Err(e) = g.backend.reset_ubwc_flag_plane_flags_only(
 +            root_tok,
 +            width,
 +            height,
@@ -1643,12 +1643,14 @@ index 962f3dd..2a089a6 100644
 +            sample_count,
 +            stride_bytes,
 +        ) {
-+            Ok(()) => NM_V2_OK,
-+            Err(e) => {
-+                g.last_error = format!("reset_ubwc_flags_only failed: {:?}", e);
-+                map_backend_err(e)
-+            }
++            g.last_error = format!("reset_ubwc_flags_only(tok={}) failed: {:?}", root_tok.id, e);
++            return NM_V2_ERR_BACKEND;
 +        }
++        g.cache.mark_cpu_written(tok);
++        if root_tok != tok {
++            g.cache.mark_cpu_written(root_tok);
++        }
++        NM_V2_OK
 +    })
 +}
 +
@@ -1666,7 +1668,7 @@ index 962f3dd..2a089a6 100644
 +    stride_bytes: u32,
 +) -> i32 {
 +    guard_ffi(|| {
-+        if dev.is_null() || token_id == 0 {
++        if dev.is_null() || token_id == 0 || width == 0 || height == 0 {
 +            return NM_V2_ERR_INVALID_ARG;
 +        }
 +        let d = unsafe { &*dev };
@@ -1675,7 +1677,7 @@ index 962f3dd..2a089a6 100644
 +        };
 +        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
 +        let root_tok = g.root_bo_token(tok);
-+        match g.backend.zero_ubwc_pixel_plane(
++        if let Err(e) = g.backend.zero_ubwc_pixel_plane(
 +            root_tok,
 +            width,
 +            height,
@@ -1683,19 +1685,21 @@ index 962f3dd..2a089a6 100644
 +            sample_count,
 +            stride_bytes,
 +        ) {
-+            Ok(()) => NM_V2_OK,
-+            Err(e) => {
-+                g.last_error = format!("zero_ubwc_pixels failed: {:?}", e);
-+                map_backend_err(e)
-+            }
++            g.last_error = format!("zero_ubwc_pixels(tok={}) failed: {:?}", root_tok.id, e);
++            return NM_V2_ERR_BACKEND;
 +        }
++        g.cache.mark_cpu_written(tok);
++        if root_tok != tok {
++            g.cache.mark_cpu_written(root_tok);
++        }
++        NM_V2_OK
 +    })
 +}
 +
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_resource_mark_cpu_written(
      dev: *mut NmV2Device,
-@@ -9106,6 +9186,13 @@ pub extern "C" fn nm_v2_block_height(pixel_format: u16) -> u32 {
+@@ -9106,6 +9190,13 @@ pub extern "C" fn nm_v2_block_height(pixel_format: u16) -> u32 {
      metal_plan::block_height(pixel_format)
  }
  
@@ -1709,7 +1713,7 @@ index 962f3dd..2a089a6 100644
  /// Maps Apple `MTLPixelFormat` numeric code -> `PixelFormat` schema code.
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
-@@ -9158,6 +9245,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+@@ -9158,6 +9249,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
          113 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGBA16Uint
          114 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGBA16Sint
          115 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGBA16Float
