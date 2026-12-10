@@ -25,7 +25,7 @@ on:
       runner:
         description: "GitHub macOS runner label"
         type: string
-        default: "macos-15-intel"
+        default: "macos-15"
       xcode:
         description: "Preferred Xcode version (auto-falls back if absent)"
         type: string
@@ -53,7 +53,7 @@ defaults:
 
 jobs:
   build-kernel:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 300
     steps:
       - name: Check out houji-ios18 device repository
@@ -114,10 +114,7 @@ jobs:
           echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
           echo "Selected DEVELOPER_DIR=$DEV_DIR"
           ls -d /Applications/Xcode*.app || true
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --ignore-dependencies dtc || brew install dtc
-          if ! dtc --version >/dev/null 2>&1; then
-            brew install dtc
-          fi
+          brew install llvm dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
@@ -131,6 +128,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --find mig
           clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/llvm-objcopy" --version | head -n 1
           dtc --version | head -n 1
           python3 --version
           df -h "$GITHUB_WORKSPACE"
