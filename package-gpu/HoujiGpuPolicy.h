@@ -138,7 +138,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->reason = 2u;
 	} else if (active && busy >= 220u) {
 		/* Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations. */
-		floor = houjiGpuAtLeast(500000ULL, cap);
+		floor = houjiGpuAtLeast(busy >= 350u ? 578000ULL : 500000ULL, cap);
 		p->reason = 5u;
 	}
 	if (wake & 2u) {

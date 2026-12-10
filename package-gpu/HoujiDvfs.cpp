@@ -847,7 +847,24 @@ start()
 // ---- Runtime GPU GMU HFI Dynamic Governor ----
 namespace GpuDvfs {
 uint32_t gStarted = 0;
+uint32_t gWakeEvent = 0;
 unsigned gBootLevel = HOUJI_GPU_BOOT_LEVEL;
+
+bool
+waitMs(uint32_t ms)
+{
+	if (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return true;
+	}
+	assert_wait_timeout((event_t)&gWakeEvent, THREAD_UNINT, ms, kMillisecondScale);
+	if (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return true;
+	}
+	const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+	const bool early = (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) || (wr == THREAD_AWAKENED);
+	return early;
+}
 
 bool
 readXoPair(uint32_t loReg, uint32_t hiReg, uint64_t *out)
@@ -907,9 +924,14 @@ worker(void *, wait_result_t)
 	PE_parse_boot_argn("houji_gpu_bw0", &bw0Arg, sizeof(bw0Arg));
 	bool bwZeroAllowed = (bw0Arg != 0u);
 	bool bwZeroed = false;
-	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u ifpc=%u; GMU HFI + XO + TSENS p3x-12\n",
+	unsigned ifpcHoldArg = 1u;
+	PE_parse_boot_argn("houji_gpu_ifpc_hold", &ifpcHoldArg, sizeof(ifpcHoldArg));
+	const bool ifpcHoldAllowed = (ifpcHoldArg != 0u) && nx769j_gpu::gpuIfpcArmed();
+	bool ifpcHeld = false;
+	IOLog("HOUJI GPU DVFS INIT: levels=1..%u (231..%u MHz) boot=%u (%u MHz) cap=%u (%u MHz) bw0=%u ifpc=%u hold=%u; GMU HFI + XO + TSENS p3x-12\n",
 	    HOUJI_GPU_OPP_COUNT, houjiGpuOppFreqKhz(HOUJI_GPU_OPP_COUNT) / 1000u, level, houjiGpuOppFreqKhz(level) / 1000u,
-	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u, nx769j_gpu::gpuIfpcArmed() ? 1u : 0u);
+	    userCap, houjiGpuOppFreqKhz(userCap) / 1000u, bwZeroAllowed ? 1u : 0u, nx769j_gpu::gpuIfpcArmed() ? 1u : 0u,
+	    ifpcHoldAllowed ? 1u : 0u);
 
 	HoujiGpuGovernorPolicy policy = {};
 	uint64_t lastUs = nowUs();
@@ -917,36 +939,52 @@ worker(void *, wait_result_t)
 	uint64_t idleAt = lastUs;
 	uint64_t wakeUntil = 0, touchWakeUntil = 0, lastTouchBurst = 0;
 	uint64_t lastSubmits = houji_gpu_submit_activity();
-	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0, ifpcCount = 0;
+	uint64_t winNs = 0, busyTotalNs = 0, atMinNs = 0, atMaxNs = 0, bwZeroNs = 0, ifpcHoldNs = 0, ifpcCount = 0;
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
+	auto releaseIfpcHold = [&]() {
+		if (ifpcHeld) {
+			nx769j_gpu::gpuIfpcHoldRelease();
+			ifpcHeld = false;
+		}
+	};
+
 	unsigned gpuSleepMs = 10u;
 	for (;;) {
-		IOSleep(gpuSleepMs);
+		const bool wokeEarly = waitMs(gpuSleepMs);
 		const uint64_t now = nowUs();
 		const uint64_t us = now - lastUs;
-		if (us < 8000ULL) {
+		if (us < 8000ULL && !wokeEarly) {
 			continue;
 		}
-		uint64_t busy = 0;
-		if (!readBusyXo(&busy)) {
-			IOLog("HOUJI GPU DVFS FAIL: XO read error; isolating runtime votes\n");
-			return;
+		uint64_t ns = us * 1000ULL;
+		uint64_t busyNs = 0;
+		if (us >= 1000ULL) {
+			uint64_t busy = 0;
+			if (!readBusyXo(&busy)) {
+				releaseIfpcHold();
+				IOLog("HOUJI GPU DVFS FAIL: XO read error; isolating runtime votes\n");
+				return;
+			}
+			const uint64_t delta = busy - lastBusy;
+			lastBusy = busy;
+			lastUs = now;
+			if (delta > us * 192ULL / 10ULL + 19200ULL) {
+				++invalid;
+				continue;
+			}
+			busyNs = delta * 625ULL / 12ULL;
+			if (busyNs > ns) {
+				busyNs = ns;
+			}
+			busyPermille = (unsigned)(busyNs * 1000ULL / ns);
+		} else {
+			lastUs = now;
 		}
-		const uint64_t delta = busy - lastBusy;
-		lastBusy = busy;
-		lastUs = now;
-		if (delta > us * 192ULL / 10ULL + 19200ULL) {
-			++invalid;
-			continue;
+		if (ifpcHeld) {
+			ifpcHoldNs += ns;
 		}
-		const uint64_t ns = us * 1000ULL;
-		uint64_t busyNs = delta * 625ULL / 12ULL;
-		if (busyNs > ns) {
-			busyNs = ns;
-		}
-		busyPermille = (unsigned)(busyNs * 1000ULL / ns);
 		uint64_t curIfpc = 0;
 		if (haveIfpcCtr && readIfpcXo(&curIfpc)) {
 			const uint64_t dIfpc = curIfpc - lastIfpc;
@@ -983,7 +1021,7 @@ worker(void *, wait_result_t)
 		const bool active = (busyNs != 0) || hadSubmit || (queued != 0);
 		/* A750 XOCLK0 has ~0.12% idle background noise even with 0 submits; gate bw=0 on <1% busy + 0 submits. */
 		const bool gpuIdleForBw = !hadSubmit && (queued == 0u) && (busyPermille < 10u);
-		if (nx769j_gpu::gpuIfpcArmed() && !hadSubmit && queued == 0u) {
+		if (nx769j_gpu::gpuIfpcArmed() && !ifpcHeld && !hadSubmit && queued == 0u) {
 			uint32_t rbbmInt = 0;
 			if (!nx769j_gpu::gmuReadCore(0x9315u, &rbbmInt) && (rbbmInt & 0x00120000u) != 0u) {
 				/* Clear latched CP_CACHE_FLUSH_TS / CP_RB_DONE_TS so idle GX can enter IFPC. */
@@ -1026,10 +1064,23 @@ worker(void *, wait_result_t)
 		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, realWork ? 1u : 0u,
 		    touchActive ? 1u : 0u, wake, queued);
 		if (!houjiGpuOppFreqKhz(want)) {
+			releaseIfpcHold();
 			IOLog("HOUJI GPU DVFS FAIL: invalid policy output %u; isolating\n", want);
 			return;
 		}
-		bool wantZeroBw = bwZeroAllowed && (want == 1u) && gpuIdleForBw && !wake && (blank || policy.quiet >= 8u);
+		if (ifpcHoldAllowed) {
+			/* Hold GMU OOB GPU_SET during active 120 Hz framing/touch to eliminate inter-frame
+			 * 300 us IFPC GX power-collapse + 74-reg pwrup replay; release after ~60 ms quiet so
+			 * idle drops cleanly back to 231 MHz + bw=0 + IFPC with zero idle power penalty. */
+			const bool wantIfpcHold = !blank &&
+			    (hadSubmit || queued != 0u || touchActive || busyPermille >= 30u || wake != 0u || policy.quiet < 6u);
+			if (wantIfpcHold && !ifpcHeld) {
+				ifpcHeld = nx769j_gpu::gpuIfpcHoldAcquire();
+			} else if (!wantIfpcHold && ifpcHeld) {
+				releaseIfpcHold();
+			}
+		}
+		bool wantZeroBw = bwZeroAllowed && (want == 1u) && gpuIdleForBw && !wake && !ifpcHeld && (blank || policy.quiet >= 8u);
 		if (want != level || wantZeroBw != bwZeroed) {
 			unsigned perf = 0, bw = 0, err = 0;
 			int rc = nx769j_gpu::gpuVotePerfBw(want, wantZeroBw, &perf, &bw, &err);
@@ -1041,6 +1092,7 @@ worker(void *, wait_result_t)
 			}
 			if (rc != 0) {
 				++failed;
+				releaseIfpcHold();
 				IOLog("HOUJI GPU DVFS FAIL: want=%u rc=%d perf=%u bw=%u fw-err=%x; isolating\n",
 				    want, rc, perf, bw, err);
 				return;
@@ -1059,16 +1111,17 @@ worker(void *, wait_result_t)
 			uint32_t gpuIrqs = 0, gpuSw = 0, gpuIrqOn = 0;
 			nx769j_gpu::gpuIrqStats(&gpuIrqs, &gpuSw, &gpuIrqOn);
 			IOLog("HOUJI GPU DVFS: lvl=%u MHz=%u cap=%u therm=%u busy=%u chg=%u fail=%u inv=%u "
-			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu ifpc-cnt=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u irq=%u/%u sw=%u fw=%llu/%llu gx=%x pwr=%x ri=%x\n",
+			      "win-ms=%llu busy-ms=%llu at231-ms=%llu bw0-ms=%llu hold-ms=%llu ifpc-cnt=%llu atMax-ms=%llu rsn=%u wptr-f=%u/%u/%u irq=%u/%u sw=%u fw=%llu/%llu gx=%x pwr=%x ri=%x\n",
 			    level, houjiGpuOppFreqKhz(level) / 1000u, cap, thermal, busyPermille, changes, failed, invalid,
 			    (unsigned long long)(winNs / 1000000ULL), (unsigned long long)(busyTotalNs / 1000000ULL),
 			    (unsigned long long)(atMinNs / 1000000ULL), (unsigned long long)(bwZeroNs / 1000000ULL),
+			    (unsigned long long)(ifpcHoldNs / 1000000ULL),
 			    (unsigned long long)ifpcCount, (unsigned long long)(atMaxNs / 1000000ULL),
 			    policy.reason, (unsigned)native_adreno_wptr_fence[1], (unsigned)native_adreno_wptr_fence[2], (unsigned)native_adreno_wptr_fence[3],
 			    gpuIrqOn, gpuIrqs, gpuSw, (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[3],
 			    gxSt, pwrSt, rintSt);
 		}
-		gpuSleepMs = (level == 1u && bwZeroed && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 10u;
+		gpuSleepMs = (level == 1u && bwZeroed && !ifpcHeld && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 10u;
 	}
 }
 
@@ -1122,6 +1175,10 @@ houji_dvfs_touch(void)
 		uint64_t old = __atomic_load_n(&gTouchBurstTime, __ATOMIC_RELAXED);
 		while (now > old &&
 		    !__atomic_compare_exchange_n(&gTouchBurstTime, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
+			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
 		}
 	}
 }

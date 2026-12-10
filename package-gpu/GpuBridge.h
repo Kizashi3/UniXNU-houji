@@ -22,6 +22,8 @@ bool gpuIfpcWanted();
 bool gpuIfpcArmed();
 void gpuRegisterRptrShadow(const volatile uint32_t *shadow);
 bool gpuArmIfpc();
+bool gpuIfpcHoldAcquire();
+void gpuIfpcHoldRelease();
 int gpuVotePerf(unsigned level, unsigned *outPerf, unsigned *outBw, unsigned *outError);
 int gpuVotePerfBw(unsigned level, bool zeroBw, unsigned *outPerf, unsigned *outBw, unsigned *outError);
 volatile uint8_t *smmu();                            // the whole adreno SMMU window, mapped by stage 4

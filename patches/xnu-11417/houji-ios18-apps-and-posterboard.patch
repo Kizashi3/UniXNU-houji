@@ -687,20 +687,39 @@ index 7e94031..ef76ea4 100644
  iokit_lookup_ident_port(
  	ipc_port_t      port)
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
-index f91e128..6b1af16 100644
+index f91e128..c6f48d9 100644
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -129,6 +129,9 @@
+@@ -129,6 +129,28 @@
  #include <ipc/ipc_kmsg.h>
  #include <ipc/ipc_policy.h>
  #include <ipc/ipc_port.h>
 +
 +#include <string.h>
 +extern boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++
++/* Read-only self-task VM region queries (mach_vm_page_query 4814, mach_vm_region_recurse 4815,
++ * mach_vm_region 4816) on the caller's OWN task port ONLY: NativeAdrenoMetalV2 queries
++ * vm_object_id_t / RW mapping state on IOSurface & NoCopy buffers inside sandboxed Metal
++ * clients (com.apple.WebKit.GPU hits kobjidx 320 128+ times per page load). */
++static inline boolean_t
++native_kobj_self_vm_grant(ipc_port_t port, task_t curtask, mach_msg_id_t msgh_id)
++{
++	if ((msgh_id != 4814 && msgh_id != 4815 && msgh_id != 4816) ||
++	    !IP_VALID(port) || curtask == TASK_NULL) {
++		return FALSE;
++	}
++	ipc_kobject_type_t kt = ip_kotype(port);
++	if (kt != IKOT_TASK_CONTROL && kt != IKOT_TASK_READ &&
++	    kt != IKOT_TASK_INSPECT && kt != IKOT_TASK_NAME) {
++		return FALSE;
++	}
++	return ipc_kobject_get_locked(port, kt) == (ipc_kobject_t)curtask;
++}
  #include <ipc/ipc_voucher.h>
  #include <kern/sync_sema.h>
  #include <kern/work_interval.h>
-@@ -588,14 +591,31 @@ ipc_kobject_server_internal(
+@@ -588,14 +610,33 @@ ipc_kobject_server_internal(
  	int idx = ptr->kobjidx;
  	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
  
@@ -712,7 +731,8 @@ index f91e128..6b1af16 100644
  	    (idx == KOBJ_IDX_NOT_SET || !bitstr_test(filter_mask, idx)) &&
 -	    mac_task_kobj_msg_evaluate != NULL) {
 +	    mac_task_kobj_msg_evaluate != NULL &&
-+	    !native_kobj_map_grant(port, request_msgh_id)) {
++	    !native_kobj_map_grant(port, request_msgh_id) &&
++	    !native_kobj_self_vm_grant(port, curtask, request_msgh_id)) {
  		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
  		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
  		    request_msgh_id, idx);
@@ -725,7 +745,8 @@ index f91e128..6b1af16 100644
 +				proc_selfname(kname, (int)sizeof(kname));
 +				if (strcmp(kname, "configd") == 0 || strcmp(kname, "wifid") == 0 ||
 +				    strcmp(kname, "Preferences") == 0 || strcmp(kname, "InputUI") == 0 ||
-+				    strcmp(kname, "kbd") == 0 || strncmp(kname, "SBRenderer", 10) == 0) {
++				    strcmp(kname, "kbd") == 0 || strncmp(kname, "SBRenderer", 10) == 0 ||
++				    strncmp(kname, "com.apple.WebKit", 16) == 0 || strcmp(kname, "MobileSafari") == 0) {
 +					uint32_t seq = os_atomic_inc_orig(&houji_kobj_deny, relaxed) + 1u;
 +					printf("HOUJI-KOBJ-DENY #%u (%s): msgh=%d idx=%d kr=0x%x\n",
 +					    seq, kname, (int)request_msgh_id, idx, (unsigned)kr);

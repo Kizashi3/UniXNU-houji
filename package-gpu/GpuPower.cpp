@@ -660,6 +660,8 @@ int gmuFenceStatus(void *, int clear, uint32_t *status)
 }
 bool gpuIfpcWanted() { return gIfpcWanted; }
 bool gpuIfpcArmed() { return __atomic_load_n(&gIfpcArmed, __ATOMIC_ACQUIRE) != 0u; }
+bool gpuIfpcHoldAcquire() { return gpuOobAcquire(); }
+void gpuIfpcHoldRelease() { gpuOobRelease(); }
 void gpuRegisterRptrShadow(const volatile uint32_t *shadow)
 {
 	__atomic_store_n(&gRptrShadow, shadow, __ATOMIC_RELEASE);
