@@ -111,45 +111,49 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Piecewise GPU target (p3x-12): below 70% load, target ~70% util so normal
-	 * 120 Hz Safari/UI scrolling settles in 366-680 MHz (SVS/NOM) without trapping
-	 * at 903 MHz TURBO_L1; reserve instant 903 MHz jump for true saturation
-	 * (busy >= 90% or queued >= 2 & busy >= 80%) and 680 MHz burst at >= 78%. */
-	uint64_t need = (load >= 700u) ? (curKhz * load / 560ULL) : (curKhz * load / 700ULL);
-	if (busy >= 900u || (queued >= 2u && busy >= 800u)) {
+	/* Responsive 120 Hz GPU target (boot61): target ~50% util during sustained UI/scroll
+	 * so CPU+DPU-interleaved 120 Hz frames (50-65% GPU busy) immediately climb into
+	 * 680-903 MHz instead of getting frequency-trapped at 422 MHz (70 FPS); still
+	 * drops promptly to 231 MHz + bw=0 + IFPC when idle. */
+	uint64_t need = (load >= 420u) ? (curKhz * load / 480ULL) : (curKhz * load / 580ULL);
+	if (busy >= 800u || (queued >= 2u && busy >= 650u)) {
 		need = houjiGpuOppFreqKhz(cap);
-	} else if (busy >= 780u) {
-		uint64_t burst = curKhz * 5ULL / 4ULL;
-		if (burst < 680000ULL) {
-			burst = 680000ULL;
+	} else if (busy >= 600u) {
+		uint64_t burst = curKhz * 4ULL / 3ULL;
+		if (burst < 720000ULL) {
+			burst = 720000ULL;
 		}
 		if (need < burst) {
 			need = burst;
 		}
 	}
-	if (queued >= 2u && busy >= 550u) {
-		need = need * 9ULL / 8ULL;
+	if (queued >= 2u && busy >= 400u) {
+		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		floor = houjiGpuAtLeast(422000ULL, cap);
+		floor = houjiGpuAtLeast(578000ULL, cap);
 		p->reason = 2u;
+	} else if (active && busy >= 220u) {
+		/* Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations. */
+		floor = houjiGpuAtLeast(500000ULL, cap);
+		p->reason = 5u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast(422000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(578000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
 		p->reason = 7u;
 	}
 	if (wake & 1u) {
-		uint64_t khz = curKhz * 4ULL / 3ULL;
-		if (khz < 422000ULL) {
-			khz = 422000ULL;
-		} else if (khz > 500000ULL) {
-			khz = 500000ULL;
+		uint64_t khz = curKhz * 3ULL / 2ULL;
+		if (khz < 578000ULL) {
+			khz = 578000ULL;
+		} else if (khz > 680000ULL) {
+			khz = 680000ULL;
 		}
 		const unsigned f = houjiGpuAtLeast(khz, cap);
 		if (f > floor) {
@@ -158,7 +162,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->reason = 3u;
 	}
 	if (queued) {
-		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 500000ULL : 366000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(queued >= 2u ? 629000ULL : 500000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}

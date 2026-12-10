@@ -128,7 +128,22 @@ def find_llvm_objcopy() -> str:
     raise SystemExit("llvm-objcopy not found")
 
 
+def apply_nativemetal_patches(nm_dir: Path) -> None:
+    patch_dir = Path(__file__).resolve().parent.parent / 'patches' / 'nativemetal'
+    if not patch_dir.is_dir():
+        return
+    for pf in sorted(patch_dir.glob('*.patch')):
+        chk = subprocess.run(['git', '-C', str(nm_dir), 'apply', '--reverse', '--check', str(pf)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if chk.returncode == 0:
+            print(f'Patch already applied: {pf.name}')
+            continue
+        run(['git', '-C', str(nm_dir), 'apply', str(pf)])
+        print(f'Applied NativeMetal patch: {pf.name}')
+
+
 def patch_nativemetal_for_ios18(nm_dir: Path) -> None:
+    apply_nativemetal_patches(nm_dir)
     # 1. Enable real XNU IOKit transport on target_os = "ios" (same AGXAccelerator ABI as macOS)
     for rel in (
         "rust/backend-xnu-adreno/src/transport.rs",

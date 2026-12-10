@@ -920,12 +920,12 @@ worker(void *, wait_result_t)
 	bool isIdle = false;
 	unsigned changes = 0, failed = 0, invalid = 0, busyPermille = 0;
 
-	unsigned gpuSleepMs = 20u;
+	unsigned gpuSleepMs = 10u;
 	for (;;) {
 		IOSleep(gpuSleepMs);
 		const uint64_t now = nowUs();
 		const uint64_t us = now - lastUs;
-		if (us < 16000ULL) {
+		if (us < 8000ULL) {
 			continue;
 		}
 		uint64_t busy = 0;
@@ -1067,7 +1067,7 @@ worker(void *, wait_result_t)
 			    gpuIrqOn, gpuIrqs, gpuSw, (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[3],
 			    gxSt, pwrSt, rintSt);
 		}
-		gpuSleepMs = (level == 1u && bwZeroed && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 20u;
+		gpuSleepMs = (level == 1u && bwZeroed && gpuIdleForBw && !touchActive) ? (blank ? 500u : 40u) : 10u;
 	}
 }
 

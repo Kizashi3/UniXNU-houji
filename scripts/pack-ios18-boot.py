@@ -26,7 +26,7 @@ COMMON_ARGS = (
     "vsync=120 fb-gpu=1 dpu-scanout=2 houji-dpu-scanout=1 houji-native-touch=1 "
     "houji-touchprobe=1 houji-panel-power=1 houji-pmic-buttons=1 houji-battery-mode=2 "
     "nx769j-gpu=11 nx769j-gpu-zap=1 gpu-addon=1 pgz=0 -no_vnode_jetsam houji-bootui=1 "
-    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=1 usb=1 houji-usb3-off=0 aks-sls=3"
+    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=0 usb=1 houji-usb3-off=0 aks-sls=3"
 )
 
 
