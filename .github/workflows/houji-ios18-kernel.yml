@@ -130,53 +130,7 @@ jobs:
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
           if [ "$(uname -m)" = "x86_64" ]; then
-            if [ ! -x "$HOME/llvm-tools/bin/llvm-objcopy" ]; then
-              mkdir -p "$HOME/llvm-tools/bin" "$HOME/llvm-tools/lib"
-              echo "Fetching prebuilt LLVM 23.1.0 + z3 + zstd sonoma x86_64 bottles from GHCR..."
-              curl -fSL --retry 3 -H "Authorization: Bearer QQ==" \
-                "https://ghcr.io/v2/homebrew/core/llvm/blobs/sha256:0b0168dc611a9d77aaa62d094178297f8a861d647cc59c43a5dc3f76bd6eb7b2" | \
-                tar -xzf - --strip-components=2 -C "$HOME/llvm-tools" \
-                  --include='llvm/*/bin/llvm-objcopy' --include='llvm/*/bin/llvm-nm' \
-                  --include='llvm/*/bin/llvm-ar' --include='llvm/*/bin/llvm-strip' \
-                  --include='llvm/*/bin/llvm-mc' --include='llvm/*/bin/llvm-readobj' \
-                  --include='llvm/*/lib/libLLVM*.dylib' --include='llvm/*/lib/c++/*.dylib' || true
-              curl -fSL --retry 3 -H "Authorization: Bearer QQ==" \
-                "https://ghcr.io/v2/homebrew/core/z3/blobs/sha256:c425f32bab80691b5f38e709fbe2c66de6cec21c393128829eab1b80bd0d98c1" | \
-                tar -xzf - --strip-components=2 -C "$HOME/llvm-tools" --include='z3/*/lib/libz3*.dylib' || true
-              curl -fSL --retry 3 -H "Authorization: Bearer QQ==" \
-                "https://ghcr.io/v2/homebrew/core/zstd/blobs/sha256:8b8656acd6f30bcbbb9a033ae840afea299c9f0852f71b7540492b0fe7a36742" | \
-                tar -xzf - --strip-components=2 -C "$HOME/llvm-tools" --include='zstd/*/lib/libzstd*.dylib' || true
-              if [ -d "$HOME/llvm-tools/lib/c++" ]; then
-                cp -a "$HOME/llvm-tools/lib/c++/"*.dylib "$HOME/llvm-tools/lib/" 2>/dev/null || true
-              fi
-              python3 - "$HOME/llvm-tools" <<'PYFIX'
-import os, subprocess, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-lib_dir = root / "lib"
-libs = {p.name: p for p in lib_dir.glob("*.dylib")}
-targets = [p for p in list((root / "bin").glob("*")) + list(lib_dir.glob("*.dylib")) if p.is_file() and not p.is_symlink()]
-for t in targets:
-    os.chmod(t, t.stat().st_mode | 0o200)
-    is_bin = (t.parent.name == "bin")
-    out = subprocess.check_output(["otool", "-L", str(t)], text=True)
-    for line in out.splitlines()[1:]:
-        dep = line.strip().split(" ", 1)[0]
-        base = os.path.basename(dep)
-        if ("@@HOMEBREW_" in dep or dep.startswith("@rpath/")) and base in libs:
-            new_dep = ("@loader_path/../lib/" if is_bin else "@loader_path/") + base
-            if dep != new_dep:
-                subprocess.run(["install_name_tool", "-change", dep, new_dep, str(t)], check=True)
-    if not is_bin:
-        subprocess.run(["install_name_tool", "-id", "@loader_path/" + t.name, str(t)], check=True)
-PYFIX
-              # Smoke-test Mach-O --remove-section + --globalize-symbol immediately!
-              printf 'static int foo(void){return 1;}\n' > /tmp/oc_test.c
-              xcrun --sdk iphoneos clang -target arm64e-apple-ios18.0 -c /tmp/oc_test.c -o /tmp/oc_test.o
-              "$HOME/llvm-tools/bin/llvm-objcopy" --remove-section=__DATA,__mod_init_func --globalize-symbol=_foo /tmp/oc_test.o /tmp/oc_test2.o
-              "$HOME/llvm-tools/bin/llvm-objcopy" --version | head -n 1
-              rm -f /tmp/oc_test.c /tmp/oc_test.o /tmp/oc_test2.o
-            fi
+            python3 device/scripts/ci-install-llvm-x64.py "$HOME/llvm-tools"
             echo "$HOME/llvm-tools/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/llvm-tools/bin:$PATH"
           else
