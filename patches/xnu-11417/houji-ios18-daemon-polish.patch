@@ -1,76 +1,66 @@
 iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 0906700..607d7d7 100644
+index 0906700..96815c3 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -29,6 +29,9 @@
+@@ -29,6 +29,7 @@
  #include <sys/sysproto.h>
  #include <sys/kauth.h>
  #include <sys/bitstring.h>
 +#include <string.h>
-+
-+extern uint32_t houji_cfgd_sc_armed;
  
  #include <security/audit/audit.h>
  
-@@ -157,10 +160,20 @@ unix_syscall(
- 	unix_syscall_kprintf("code %d (pid %d - %s, tid %lld)\n", code,
- 	    pid, proc->p_comm, thread_tid(current_thread()));
+@@ -159,9 +160,45 @@ unix_syscall(
  
-+	int houji_mac_denied = 0;
  #if CONFIG_MACF
  	if (__improbable(proc_syscall_filter_mask(proc) != NULL && !bitstr_test(proc_syscall_filter_mask(proc), syscode))) {
- 		error = mac_proc_check_syscall_unix(proc, syscode);
- 		if (error) {
-+			houji_mac_denied = 1;
-+			if (proc != NULL && (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0)) {
-+				static uint32_t houji_mac_sc_logs = 0;
-+				uint32_t mseq = __atomic_fetch_add(&houji_mac_sc_logs, 1u, __ATOMIC_RELAXED);
-+				if (mseq < 16u) {
-+					printf("HOUJI-MAC-SC #%u (%s): sc=%u err=%d\n",
-+					    mseq + 1u, proc->p_comm, (unsigned)syscode, error);
-+				}
+-		error = mac_proc_check_syscall_unix(proc, syscode);
+-		if (error) {
+-			goto skip_syscall;
++		/* Houji: iOS 18.6.2 Protobox/Autobox syscall-unix filters reject openat_nocancel(464)
++		 * and open_dprotected_np(216) before open1() runs, breaking configd's
++		 * CFBundleCreateBundlesFromDirectory("/System/Library/SystemConfiguration") (0 plugins ->
++		 * no InterfaceNamer -> no en0/Wi-Fi) and spamming thousands of denials in PerfPowerServices,
++		 * spotlightknowledged, and com.apple.datamigrator. Letting these VFS open/at syscalls proceed
++		 * preserves proc_syscall_filter_mask (avoiding Sandbox.kext mask-mismatch panic) while still
++		 * enforcing full Seatbelt mac_vnode_check_* path authorization inside VFS/open1(). */
++		bool houji_is_net = (proc != NULL &&
++		    (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0));
++		if (syscode == SYS_openat_nocancel || syscode == SYS_openat ||
++		    syscode == SYS_open_dprotected_np || syscode == SYS_openat_dprotected_np) {
++			static uint32_t houji_open_exempt = 0;
++			uint32_t eseq = __atomic_fetch_add(&houji_open_exempt, 1u, __ATOMIC_RELAXED);
++			if (eseq < 8u || (houji_is_net && eseq < 64u)) {
++				printf("HOUJI-PROTOBOX-OPEN #%u (%s): sc=%u -> open1\n",
++				    eseq + 1u, proc != NULL ? proc->p_comm : "?", (unsigned)syscode);
 +			}
- 			goto skip_syscall;
++		} else if (houji_is_net &&
++		    (syscode == SYS_getattrlistbulk || syscode == SYS_faccessat ||
++		     syscode == SYS_fstatat || syscode == SYS_fstatat64 || syscode == SYS_readlinkat)) {
++			static uint32_t houji_at_exempt = 0;
++			uint32_t aseq = __atomic_fetch_add(&houji_at_exempt, 1u, __ATOMIC_RELAXED);
++			if (aseq < 16u) {
++				printf("HOUJI-PROTOBOX-AT #%u (%s): sc=%u -> vfs\n",
++				    aseq + 1u, proc->p_comm, (unsigned)syscode);
++			}
++		} else {
++			error = mac_proc_check_syscall_unix(proc, syscode);
++			if (error) {
++				if (houji_is_net) {
++					static uint32_t houji_mac_sc_logs = 0;
++					uint32_t mseq = __atomic_fetch_add(&houji_mac_sc_logs, 1u, __ATOMIC_RELAXED);
++					if (mseq < 24u) {
++						printf("HOUJI-MAC-SC #%u (%s): sc=%u err=%d\n",
++						    mseq + 1u, proc->p_comm, (unsigned)syscode, error);
++					}
++				}
++				goto skip_syscall;
++			}
  		}
  	}
-@@ -184,6 +197,35 @@ unix_syscall(
- #if CONFIG_MACF
- skip_syscall:
  #endif /* CONFIG_MACF */
-+	{
-+		if (__improbable(__atomic_load_n(&houji_cfgd_sc_armed, __ATOMIC_RELAXED) &&
-+		    proc != NULL && strcmp(proc->p_comm, "configd") == 0)) {
-+			static uint32_t houji_cfgd_sc_logs = 0;
-+			uint32_t scseq = __atomic_fetch_add(&houji_cfgd_sc_logs, 1u, __ATOMIC_RELAXED);
-+			if (scseq < 80u) {
-+				char spath[80];
-+				spath[0] = '\0';
-+				user_addr_t paddr = 0;
-+				if (syscode == 33 || syscode == 58 || syscode == 220 || syscode == 338 || syscode == 340) {
-+					paddr = (user_addr_t)uthread->uu_arg[0];
-+				} else if (syscode == 463 || syscode == 464 || syscode == 466 || syscode == 469) {
-+					paddr = (user_addr_t)uthread->uu_arg[1];
-+				}
-+				if (paddr != 0) {
-+					size_t cpy = 0;
-+					(void)copyinstr(paddr, spath, sizeof(spath), &cpy);
-+					spath[sizeof(spath) - 1] = '\0';
-+				}
-+				if (spath[0] != '\0') {
-+					printf("HOUJI-CFGD-SC #%u: sc=%u err=%d rv=0x%x mac=%d path=%s\n",
-+					    scseq + 1u, (unsigned)syscode, error, (unsigned)uthread->uu_rval[0], houji_mac_denied, spath);
-+				} else {
-+					printf("HOUJI-CFGD-SC #%u: sc=%u err=%d rv=0x%x mac=%d\n",
-+					    scseq + 1u, (unsigned)syscode, error, (unsigned)uthread->uu_rval[0], houji_mac_denied);
-+				}
-+			}
-+		}
-+	}
- 
- 	unix_syscall_kprintf("code %d, error %d, results %x, %x (pid %d - %s, tid %lld)\n", code, error,
- 	    uthread->uu_rval[0], uthread->uu_rval[1],
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 64cb18e..ff29335 100644
 --- a/bsd/kern/kern_exec.c
@@ -581,20 +571,10 @@ index d5d5b16..3e59924 100644
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
  	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 33c60ea..7eac102 100644
+index 33c60ea..cdd3f23 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4688,6 +4688,9 @@ fg_vn_data_free(void *fgvndata)
-  *
-  * XXX Need to implement uid, gid
-  */
-+extern uint32_t houji_cfgd_sc_armed;
-+uint32_t houji_cfgd_sc_armed = 0;
-+
- int
- open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
-     struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval, int authfd)
-@@ -4750,7 +4753,28 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4750,7 +4750,28 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  		}
  	}
  
@@ -623,16 +603,13 @@ index 33c60ea..7eac102 100644
  		if (authvp != NULLVP) {
  			vnode_put(authvp);
  		}
-@@ -4766,6 +4790,13 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4766,6 +4787,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  		fp_free(p, indx, fp);
  		return error;
  	}
 +	if (houji_cfgd_seq > 0 && houji_cfgd_seq <= 48u) {
 +		printf("HOUJI-CFGD-OPEN #%u: err=0 flags=0x%x path=%s\n",
 +		    houji_cfgd_seq, uflags, houji_cfgd_path);
-+		if (strcmp(houji_cfgd_path, "/System/Library/SystemConfiguration") == 0) {
-+			__atomic_store_n(&houji_cfgd_sc_armed, 1u, __ATOMIC_RELEASE);
-+		}
 +	}
  
  	if (authvp != NULLVP) {
