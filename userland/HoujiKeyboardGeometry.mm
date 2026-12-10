@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + UIKitCore/TextInput de-redactor & Dictation benchmark.
+// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + 16-frame ObjC de-redacted stall & notif tracer.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CGGeometry.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -12,7 +13,11 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach/arm/thread_status.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
+#include <unistd.h>
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
 #endif
@@ -24,15 +29,11 @@ MacSyscallFn gMacSyscall = nullptr;
 constexpr int kHoujiKbDiagCall = 0x484b4231;
 
 void initMacSyscall() {
-    if (!gMacSyscall) {
-        gMacSyscall = (MacSyscallFn)dlsym(RTLD_DEFAULT, "__mac_syscall");
-    }
+    if (!gMacSyscall) gMacSyscall = (MacSyscallFn)dlsym(RTLD_DEFAULT, "__mac_syscall");
 }
 
 void kbLogC(const char *msg) {
-    if (gMacSyscall && msg && msg[0]) {
-        (void)gMacSyscall("HOUJI_KB", kHoujiKbDiagCall, (void *)msg);
-    }
+    if (gMacSyscall && msg && msg[0]) (void)gMacSyscall("HOUJI_KB", kHoujiKbDiagCall, (void *)msg);
 }
 
 void report(NSString *format, ...) {
@@ -40,8 +41,7 @@ void report(NSString *format, ...) {
     va_start(arguments, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
-    const char *utf8 = line.UTF8String;
-    if (utf8) kbLogC(utf8);
+    if (line.UTF8String) kbLogC(line.UTF8String);
 }
 
 struct Insets { CGFloat top, left, bottom, right; };
@@ -61,6 +61,13 @@ WidthMethod gTraitsWidthOriginal = nullptr;
 SEL gTraitsWidthSelector = nullptr;
 thread_local bool gInGeometry = false;
 mach_timebase_info_data_t gTimebase = {1, 1};
+
+std::atomic<uint32_t> gPingSeq{0};
+std::atomic<uint32_t> gPongSeq{0};
+std::atomic<uint32_t> gNotifTotal{0};
+std::atomic<uint32_t> gImcCalls{0};
+thread_act_t gMainMachThread = MACH_PORT_NULL;
+bool gWatchdogStarted = false;
 
 uint64_t ticksToMs(uint64_t ticks) {
     return gTimebase.denom ? (ticks * gTimebase.numer) / ((uint64_t)gTimebase.denom * 1000000ULL) : 0;
@@ -140,6 +147,18 @@ CGFloat traitsWidthReplacement(id receiver, SEL selector) {
     return result;
 }
 
+// Fast ObjC method table for de-redacting keyboard/text/dictation frames at runtime
+struct ObjCSym {
+    uintptr_t addr;
+    const char *cls;
+    const char *sel;
+    bool isMeta;
+};
+
+ObjCSym *gObjCSyms = nullptr;
+size_t gObjCSymCount = 0;
+std::atomic<bool> gObjCSymReady{false};
+
 uintptr_t stripImp(IMP imp) {
     uintptr_t p = (uintptr_t)imp;
 #if __has_feature(ptrauth_calls)
@@ -148,151 +167,235 @@ uintptr_t stripImp(IMP imp) {
     return p;
 }
 
-void resolveObjCOffset(const char *imageSuffix, uintptr_t relOff) {
-    const char *fullPath = nullptr;
-    uintptr_t base = 0;
-    const uint32_t nImg = _dyld_image_count();
-    for (uint32_t i = 0; i < nImg; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        const size_t nlen = strlen(name), slen = strlen(imageSuffix);
-        if (nlen >= slen && strcmp(name + nlen - slen, imageSuffix) == 0) {
-            fullPath = name;
-            base = (uintptr_t)_dyld_get_image_header(i);
-            break;
-        }
-    }
-    if (!fullPath || !base) {
-        report(@"KB-DERED %s+0x%lx image-not-found", imageSuffix, (unsigned long)relOff);
-        return;
-    }
-    const uintptr_t target = base + relOff;
-    uintptr_t bestAddr = 0;
-    char bestName[160] = "<none>";
+bool wantClassForDeredact(const char *name) {
+    if (!name) return false;
+    return strncmp(name, "UIKeyboard", 10) == 0 ||
+           strncmp(name, "_UIKeyboard", 11) == 0 ||
+           strncmp(name, "UIInput", 7) == 0 ||
+           strncmp(name, "_UIInput", 8) == 0 ||
+           strncmp(name, "UIDictation", 11) == 0 ||
+           strncmp(name, "UIText", 6) == 0 ||
+           strncmp(name, "_UIText", 7) == 0 ||
+           strncmp(name, "UIKB", 4) == 0 ||
+           strncmp(name, "UIApplication", 13) == 0 ||
+           strncmp(name, "UIResponder", 11) == 0 ||
+           strncmp(name, "UIView", 6) == 0 ||
+           strncmp(name, "UIWindow", 8) == 0 ||
+           strncmp(name, "TI", 2) == 0 ||
+           strncmp(name, "AF", 2) == 0 ||
+           strncmp(name, "RTI", 3) == 0;
+}
 
-    unsigned int clsCount = 0;
-    const char **classes = objc_copyClassNamesForImage(fullPath, &clsCount);
-    if (classes) {
-        for (unsigned int i = 0; i < clsCount; i++) {
-            Class cls = objc_getClass(classes[i]);
-            if (!cls) continue;
-            for (int meta = 0; meta < 2; meta++) {
-                Class c = meta ? object_getClass(cls) : cls;
-                unsigned int mCount = 0;
-                Method *methods = class_copyMethodList(c, &mCount);
-                if (!methods) continue;
-                for (unsigned int j = 0; j < mCount; j++) {
-                    uintptr_t addr = stripImp(method_getImplementation(methods[j]));
-                    if (addr <= target && addr > bestAddr) {
-                        bestAddr = addr;
-                        snprintf(bestName, sizeof(bestName), "%c[%s %s]",
-                            meta ? '+' : '-', classes[i], sel_getName(method_getName(methods[j])));
+int cmpObjCSym(const void *a, const void *b) {
+    uintptr_t aa = ((const ObjCSym *)a)->addr;
+    uintptr_t bb = ((const ObjCSym *)b)->addr;
+    return (aa < bb) ? -1 : (aa > bb ? 1 : 0);
+}
+
+void buildObjCSymTable() {
+    const size_t cap = 65536;
+    ObjCSym *buf = (ObjCSym *)malloc(cap * sizeof(ObjCSym));
+    if (!buf) return;
+    size_t n = 0;
+
+    int numClasses = objc_getClassList(nullptr, 0);
+    if (numClasses > 0) {
+        Class *classes = (Class *)malloc((size_t)numClasses * sizeof(Class));
+        if (classes) {
+            numClasses = objc_getClassList(classes, numClasses);
+            for (int i = 0; i < numClasses && n < cap; i++) {
+                const char *cname = class_getName(classes[i]);
+                if (!wantClassForDeredact(cname)) continue;
+                for (int meta = 0; meta < 2 && n < cap; meta++) {
+                    Class c = meta ? object_getClass(classes[i]) : classes[i];
+                    unsigned int mc = 0;
+                    Method *ms = class_copyMethodList(c, &mc);
+                    if (!ms) continue;
+                    for (unsigned int j = 0; j < mc && n < cap; j++) {
+                        uintptr_t a = stripImp(method_getImplementation(ms[j]));
+                        if (a) {
+                            buf[n++] = {a, cname, sel_getName(method_getName(ms[j])), meta != 0};
+                        }
                     }
+                    free(ms);
                 }
-                free(methods);
+            }
+            free(classes);
+        }
+    }
+    qsort(buf, n, sizeof(ObjCSym), cmpObjCSym);
+    gObjCSyms = buf;
+    gObjCSymCount = n;
+    gObjCSymReady.store(true, std::memory_order_release);
+}
+
+bool lookupObjCSym(uintptr_t addr, char *out, size_t outsz) {
+    if (!gObjCSymReady.load(std::memory_order_acquire) || !gObjCSyms || gObjCSymCount == 0) return false;
+    size_t lo = 0, hi = gObjCSymCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (gObjCSyms[mid].addr <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return false;
+    const ObjCSym &s = gObjCSyms[lo - 1];
+    if (addr - s.addr > 0x8000) return false; // 32KB max method size
+    snprintf(out, outsz, "%c[%s %s]+0x%lx",
+        s.isMeta ? '+' : '-', s.cls, s.sel, (unsigned long)(addr - s.addr));
+    return true;
+}
+
+void formatSymDeredact(uintptr_t addr, char *out, size_t outsz) {
+    if (!addr) { snprintf(out, outsz, "0"); return; }
+    Dl_info info = {};
+    if (dladdr((const void *)addr, &info) && info.dli_fname) {
+        const char *slash = strrchr(info.dli_fname, '/');
+        const char *img = slash ? (slash + 1) : info.dli_fname;
+        if (info.dli_sname && strcmp(info.dli_sname, "<redacted>") != 0) {
+            snprintf(out, outsz, "%s:%s+0x%lx", img, info.dli_sname, (unsigned long)(addr - (uintptr_t)info.dli_saddr));
+            return;
+        }
+        char obuf[96];
+        if (lookupObjCSym(addr, obuf, sizeof(obuf))) {
+            snprintf(out, outsz, "%s", obuf);
+            return;
+        }
+        snprintf(out, outsz, "%s+0x%lx", img, (unsigned long)(addr - (uintptr_t)info.dli_fbase));
+    } else {
+        snprintf(out, outsz, "0x%lx", (unsigned long)addr);
+    }
+}
+
+void sampleMain16(uint64_t stallMs) {
+    if (gMainMachThread == MACH_PORT_NULL) return;
+    uintptr_t frames[16] = {};
+    unsigned nframes = 0;
+
+    if (thread_suspend(gMainMachThread) == KERN_SUCCESS) {
+        arm_thread_state64_t st = {};
+        mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(gMainMachThread, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
+            uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
+            uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
+            frames[nframes++] = pc;
+            if (lr && lr != pc) frames[nframes++] = lr;
+            while (nframes < 16 && fp >= 0x100000000ULL && (fp & 7) == 0) {
+                uintptr_t pair[2] = {0, 0};
+                vm_size_t outSz = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(pair),
+                                      (vm_address_t)pair, &outSz) != KERN_SUCCESS ||
+                    outSz != sizeof(pair)) break;
+                uintptr_t nextFp = pair[0];
+                uintptr_t ret = pair[1];
+#if __has_feature(ptrauth_calls)
+                ret = (uintptr_t)ptrauth_strip((void *)ret, ptrauth_key_return_address);
+#endif
+                if (!ret) break;
+                frames[nframes++] = ret;
+                if (nextFp <= fp || (nextFp - fp) > (1ULL << 20)) break;
+                fp = nextFp;
             }
         }
-        free(classes);
+        (void)thread_resume(gMainMachThread);
     }
-    report(@"KB-DERED %s+0x%lx -> %s +0x%lx (nCls=%u)",
-        imageSuffix, (unsigned long)relOff, bestName,
-        bestAddr ? (unsigned long)(target - bestAddr) : 0UL, clsCount);
-}
 
-NSString *descShort(id obj) {
-    if (!obj) return @"<nil>";
-    NSString *s = [obj description];
-    s = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    if (s.length > 140) s = [s substringToIndex:140];
-    return s;
-}
+    char buf[236];
+    snprintf(buf, sizeof(buf), "KB-S16 %s(%d) %llums n=%u imc=%u notifs=%u",
+        getprogname(), getpid(), (unsigned long long)stallMs, nframes,
+        gImcCalls.load(std::memory_order_relaxed),
+        gNotifTotal.load(std::memory_order_relaxed));
+    kbLogC(buf);
 
-void runSpringBoardDiagnostics() {
-    mach_timebase_info(&gTimebase);
-    @try {
-        // 1. De-redact exact hot/stall addresses from boot58b-live & boot58d-live!
-        resolveObjCOffset("/UIKitCore", 0x1dbc0e4);
-        resolveObjCOffset("/UIKitCore", 0x1e4c0e0);
-        resolveObjCOffset("/TextInput", 0xccd60);
-
-        // 2. Benchmark TIGetSuggestedDictationLanguagesForDeviceLanguage & AFOfflineDictationLanguageForKeyboardLanguage!
-        using SugFn = CFTypeRef (*)(CFStringRef);
-        SugFn sugFn = (SugFn)dlsym(RTLD_DEFAULT, "TIGetSuggestedDictationLanguagesForDeviceLanguage");
-        if (sugFn) {
-            uint64_t t0 = mach_continuous_time();
-            CFTypeRef r = sugFn(CFSTR("zh-Hans-US"));
-            uint64_t t1 = mach_continuous_time();
-            report(@"KB-BENCH TIGetSuggestedDictation(zh-Hans-US) = %llums res=%@",
-                (unsigned long long)ticksToMs(t1 - t0), descShort((__bridge id)r));
+    for (unsigned i = 0; i < nframes; i += 2) {
+        char a[104] = "-", b[104] = "";
+        formatSymDeredact(frames[i], a, sizeof(a));
+        if (i + 1 < nframes) {
+            formatSymDeredact(frames[i + 1], b, sizeof(b));
+            snprintf(buf, sizeof(buf), "  [%u]%s | [%u]%s", i, a, i + 1, b);
         } else {
-            report(@"KB-BENCH TIGetSuggestedDictation not found");
+            snprintf(buf, sizeof(buf), "  [%u]%s", i, a);
         }
-
-        // Load AssistantServices if needed and benchmark AFOfflineDictationLanguageForKeyboardLanguage
-        dlopen("/System/Library/PrivateFrameworks/AssistantServices.framework/AssistantServices", RTLD_LAZY);
-        using AfOffFn = CFTypeRef (*)(CFStringRef, CFTypeRef);
-        AfOffFn afFn = (AfOffFn)dlsym(RTLD_DEFAULT, "AFOfflineDictationLanguageForKeyboardLanguage");
-        if (afFn) {
-            uint64_t t0 = mach_continuous_time();
-            CFTypeRef r1 = afFn(CFSTR("zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic"), nullptr);
-            uint64_t t1 = mach_continuous_time();
-            CFTypeRef r2 = afFn(CFSTR("en_US"), nullptr);
-            uint64_t t2 = mach_continuous_time();
-            report(@"KB-BENCH AFOfflineDictation zh=%llums(%@) en=%llums(%@)",
-                (unsigned long long)ticksToMs(t1 - t0), descShort((__bridge id)r1),
-                (unsigned long long)ticksToMs(t2 - t1), descShort((__bridge id)r2));
-        }
-
-        // 3. Benchmark UIKeyboardInputModeController dictation & active/suggested methods!
-        Class ctrlCls = NSClassFromString(@"UIKeyboardInputModeController");
-        if (ctrlCls) {
-            id ctrl = ((id (*)(id, SEL))objc_msgSend)(ctrlCls, sel_registerName("sharedInputModeController"));
-            const char *sels[] = {
-                "enabledDictationLanguages",
-                "suggestedDictationLanguagesForDeviceLanguage",
-                "defaultDictationLanguages:",
-                "normalizedEnabledInputModeIdentifiers",
-                "activeDictationSupportedInputModeIdentifiers",
-                "activeDictationLanguages",
-                "updateEnabledDictationAndDynamicDictionariesForInputModes:",
-                "keyboardInputModes",
-            };
-            for (const char *sn : sels) {
-                SEL s = sel_registerName(sn);
-                if (![ctrl respondsToSelector:s]) continue;
-                if (strchr(sn, ':') == nullptr) {
-                    uint64_t t0 = mach_continuous_time();
-                    id res = ((id (*)(id, SEL))objc_msgSend)(ctrl, s);
-                    uint64_t t1 = mach_continuous_time();
-                    report(@"KB-BENCH IMC.%s = %llums res=%@",
-                        sn, (unsigned long long)ticksToMs(t1 - t0), descShort(res));
-                } else {
-                    report(@"KB-BENCH IMC.%s responds=1", sn);
-                }
-            }
-            // Dump all Dictation-related selectors on UIKeyboardInputModeController
-            unsigned int mc = 0;
-            Method *ms = class_copyMethodList(ctrlCls, &mc);
-            NSMutableArray *dsels = [NSMutableArray array];
-            for (unsigned int i = 0; i < mc; i++) {
-                const char *n = sel_getName(method_getName(ms[i]));
-                if (strstr(n, "Dictation") || strstr(n, "dictation") || strstr(n, "Multilingual")) {
-                    [dsels addObject:[NSString stringWithUTF8String:n]];
-                }
-            }
-            free(ms);
-            report(@"KB-IMC-SELS n=%lu: %@", (unsigned long)dsels.count, descShort([dsels componentsJoinedByString:@","]));
-        }
-
-        // 4. Inspect com.apple.assistant.support & com.apple.Preferences dictation/keyboard keys
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        NSDictionary *asDom = [ud persistentDomainForName:@"com.apple.assistant.support"];
-        NSDictionary *prDom = [ud persistentDomainForName:@"com.apple.Preferences"];
-        report(@"KB-DOM as=%@", descShort(asDom));
-        report(@"KB-DOM prefs=%@", descShort(prDom));
-    } @catch (NSException *ex) {
-        report(@"KB-DIAG-EXC %@ %@", ex.name, ex.reason);
+        kbLogC(buf);
     }
+}
+
+void *tracerThread(void *) {
+    buildObjCSymTable();
+    uint32_t dumps = 0;
+    uint64_t lastDump = 0;
+    uint64_t pendingSince = 0;
+    uint32_t pendingSeq = 0;
+
+    for (int iter = 0; iter < 500; iter++) {
+        usleep(250000);
+        const uint64_t now = mach_continuous_time();
+        const uint32_t pong = gPongSeq.load(std::memory_order_acquire);
+        if (pendingSeq == 0 || pong >= pendingSeq) {
+            pendingSeq = gPingSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+            pendingSince = now;
+            const uint32_t seq = pendingSeq;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                gPongSeq.store(seq, std::memory_order_release);
+            });
+        } else {
+            const uint64_t stallMs = ticksToMs(now - pendingSince);
+            if (stallMs >= 500 && dumps < 4 &&
+                (lastDump == 0 || ticksToMs(now - lastDump) >= 2500)) {
+                lastDump = now;
+                dumps++;
+                sampleMain16(stallMs);
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Count calls to -[UIKeyboardInputModeController enabledInputModeIdentifiers] & notifications
+using IdNoArg = id (*)(id, SEL);
+IdNoArg gOrigEnabledIds = nullptr;
+id countedEnabledIds(id self, SEL _cmd) {
+    gImcCalls.fetch_add(1, std::memory_order_relaxed);
+    return gOrigEnabledIds ? gOrigEnabledIds(self, _cmd) : nil;
+}
+
+void installTracer() {
+    if (gWatchdogStarted) return;
+    gWatchdogStarted = true;
+    mach_timebase_info(&gTimebase);
+
+    Class ctrlCls = NSClassFromString(@"UIKeyboardInputModeController");
+    if (ctrlCls) {
+        SEL s = sel_registerName("enabledInputModeIdentifiers");
+        Method m = class_getInstanceMethod(ctrlCls, s);
+        if (m) {
+            gOrigEnabledIds = (IdNoArg)method_getImplementation(m);
+            class_replaceMethod(ctrlCls, s, (IMP)countedEnabledIds, method_getTypeEncoding(m));
+        }
+    }
+
+    // Track bursty NSNotifications
+    static NSMutableDictionary<NSString *, NSNumber *> *gNotifCounts = nil;
+    gNotifCounts = [NSMutableDictionary dictionary];
+    [[NSNotificationCenter defaultCenter] addObserverForName:nil object:nil queue:nil usingBlock:^(NSNotification *n) {
+        uint32_t tot = gNotifTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (tot <= 2000 && NSThread.isMainThread) {
+            NSString *name = n.name ?: @"?";
+            NSUInteger c = [gNotifCounts[name] unsignedIntegerValue] + 1;
+            gNotifCounts[name] = @(c);
+            if (c == 25 || c == 100 || c == 500) {
+                report(@"KB-NOTIF %s(%d) %@ x%lu", getprogname(), getpid(), name, (unsigned long)c);
+            }
+        }
+    }];
+
+    gMainMachThread = pthread_mach_thread_np(pthread_self());
+    pthread_t th = nullptr;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, tracerThread, nullptr);
+    pthread_attr_destroy(&attr);
 }
 
 void installHooks() {
@@ -326,10 +429,8 @@ void installHooks() {
         }
     }
     const char *proc = getprogname();
-    if (proc && strcmp(proc, "SpringBoard") == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            runSpringBoardDiagnostics();
-        });
+    if (proc && (strcmp(proc, "Preferences") == 0 || strcmp(proc, "MobileNotes") == 0)) {
+        installTracer();
     }
 }
 
