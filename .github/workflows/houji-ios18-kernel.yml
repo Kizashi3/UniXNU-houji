@@ -252,10 +252,11 @@ jobs:
           f = Path('scripts/build-fileset-release-reference.py')
           s = f.read_text()
           o = "    for filename in ('Private.exports', 'Private.arm64.exports'):"
+          nl = chr(10)
           n = (
-              "    stubs = output / 'source/bsd/kern/bsd_stubs.c'\n"
-              "    if stubs.is_file() and 'houji_panel_is_blank' not in stubs.read_text():\n"
-              "        stubs.write_text(stubs.read_text() + '\nvolatile int houji_kb_geom_ready = 0;\nint houji_panel_is_blank(void) { return 0; }\n')\n"
+              "    stubs = output / 'source/bsd/kern/bsd_stubs.c'" + nl +
+              "    if stubs.is_file() and 'houji_panel_is_blank' not in stubs.read_text():" + nl +
+              "        stubs.write_text(stubs.read_text() + chr(10) + 'volatile int houji_kb_geom_ready = 0;' + chr(10) + 'int houji_panel_is_blank(void) { return 0; }' + chr(10))" + nl +
               "    for filename in sorted(p.name for p in (output / 'source/config').glob('*.exports')):"
           )
           assert o in s, 'expected exports loop not found'
