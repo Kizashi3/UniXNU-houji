@@ -277,6 +277,23 @@ jobs:
               print('stubbed owners:', len(stubbed), 'total targets:', sum(len(v) for v in stubbed.values()))
           PY
 
+      - name: Build HoujiKeyboardGeometry.dylib (arm64e iOS 18)
+        if: always()
+        run: |
+          if [ -f device/userland/HoujiKeyboardGeometry.mm ]; then
+            OUT_KB="UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/userland"
+            mkdir -p "$OUT_KB"
+            IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+            xcrun --sdk iphoneos clang++               -target arm64e-apple-ios18.0 -isysroot "$IOS_SDK"               -dynamiclib -O2 -fobjc-arc -Wall               -install_name /System/Library/Extensions/HoujiKeyboardGeometry.dylib               device/userland/HoujiKeyboardGeometry.mm               -lobjc -framework Foundation -framework CoreGraphics               -o "$OUT_KB/HoujiKeyboardGeometry.dylib"
+            strip -x "$OUT_KB/HoujiKeyboardGeometry.dylib"
+            codesign --force --sign - --pagesize 4096 --identifier org.unixnu.HoujiKeyboardGeometry "$OUT_KB/HoujiKeyboardGeometry.dylib"
+            codesign --verify --strict "$OUT_KB/HoujiKeyboardGeometry.dylib"
+            CDHASH="$(codesign --display --verbose=4 "$OUT_KB/HoujiKeyboardGeometry.dylib" 2>&1 | awk -F= '/^CDHash=/{print $2}')"
+            printf '{"cdhash": "%s", "name": "HoujiKeyboardGeometry.dylib"}\n' "$CDHASH" > "$OUT_KB/HoujiKeyboardGeometry.trust.json"
+            ls -lh "$OUT_KB/HoujiKeyboardGeometry.dylib"
+            cat "$OUT_KB/HoujiKeyboardGeometry.trust.json"
+          fi
+
       - name: Upload ephemeral CI kernel artifacts and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -292,6 +309,7 @@ jobs:
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/hardware.dtb
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/houji-ios18.adt
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/status.json
+            UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/userland/**
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/logs/**
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
             UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf

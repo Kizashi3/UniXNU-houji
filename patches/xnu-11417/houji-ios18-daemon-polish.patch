@@ -64,12 +64,18 @@ index 0906700..fc6f495 100644
  	}
  #endif /* CONFIG_MACF */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..38e4623 100644
+index 64cb18e..a303ca9 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6103,6 +6103,14 @@ exec_extract_strings(struct image_params *imgp)
- 	/* Houji: inject single-layer uncompressed QuartzCore env vars into backboardd before dyld/init_debug. */
+@@ -6100,9 +6100,54 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
+-	/* Houji: inject single-layer uncompressed QuartzCore env vars into backboardd before dyld/init_debug. */
++	/* Houji: inject single-layer uncompressed QuartzCore env vars into backboardd before dyld/init_debug,
++	 * and inject HoujiKeyboardGeometry.dylib into InputUI and UIKit apps when staged. */
  	if (imgp->ip_strings != NULL) {
++		extern volatile int houji_kb_geom_ready;
  		size_t slen = strnlen(imgp->ip_strings, MAXPATHLEN + 32);
 +		if ((slen >= 8 && memcmp(imgp->ip_strings + slen - 8, "/configd", 8) == 0) ||
 +		    (slen >= 6 && memcmp(imgp->ip_strings + slen - 6, "/wifid", 6) == 0)) {
@@ -79,10 +85,45 @@ index 64cb18e..38e4623 100644
 +				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
 +			}
 +		}
++		if (houji_kb_geom_ready) {
++			const char *ep = imgp->ip_strings;
++			bool want_kb = false;
++			if ((slen >= 8 && memcmp(ep + slen - 8, "/InputUI", 8) == 0) ||
++			    (slen >= 12 && memcmp(ep + slen - 12, "/Preferences", 12) == 0) ||
++			    (slen >= 10 && memcmp(ep + slen - 10, "/Spotlight", 10) == 0) ||
++			    (slen >= 12 && memcmp(ep + slen - 12, "/SpringBoard", 12) == 0)) {
++				want_kb = true;
++			} else if ((strncmp(ep, "/Applications/", 14) == 0 ||
++			            strncmp(ep, "/private/var/containers/Bundle/Application/", 43) == 0) &&
++			           strnstr(ep, ".app/", slen) != NULL &&
++			           strnstr(ep, ".appex/", slen) == NULL &&
++			           strnstr(ep, ".xpc/", slen) == NULL) {
++				want_kb = true;
++			}
++			if (want_kb) {
++				static const char kKbInsert[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiKeyboardGeometry.dylib";
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kKbInsert), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				static uint32_t houji_kb_inj_logs = 0;
++				uint32_t kseq = os_atomic_inc_orig(&houji_kb_inj_logs, relaxed);
++				if (kseq < 16u) {
++					printf("HOUJI-KB-INJECT #%u: %.*s\n", kseq + 1u, (int)slen, ep);
++				}
++			}
++		}
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7885,218 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7922,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -263,6 +304,20 @@ index 64cb18e..38e4623 100644
 +		}
 +	}
 +
++	{
++		uint32_t kb_geom = 1;
++		PE_parse_boot_argn("houji-kb-geom", &kb_geom, sizeof(kb_geom));
++		if (kb_geom) {
++			vnode_t kvp = NULLVP;
++			if (!vnode_lookup("/System/Library/Extensions/HoujiKeyboardGeometry.dylib",
++			    VNODE_LOOKUP_NOFOLLOW, &kvp, vfs_context_current())) {
++				vnode_put(kvp);
++				houji_kb_geom_ready = 1;
++			}
++		}
++		printf("HOUJI-KB-GEOM: ready=%d\n", houji_kb_geom_ready);
++	}
++
 +	/* HOUJI-WALLPAPER-7600: overlay iPhone15,2 (D73) default wallpaper 7600 with PNG in place of Background.HEIC. */
 +	{
 +		static const char wp7600_src[] = "/private/var/ngpu/wallpaper";
@@ -301,7 +356,7 @@ index 64cb18e..38e4623 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8283,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8334,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -338,7 +393,7 @@ index 64cb18e..38e4623 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8439,145 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8490,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -367,6 +422,40 @@ index 64cb18e..38e4623 100644
 +		}
 +	}
 +	return 0;
++}
++
++volatile int houji_kb_geom_ready = 0;
++
++static void
++houji_dump_kb_log(vfs_context_t ctx)
++{
++	static const char kb_log[] =
++	    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache/houji-kb-geom.log";
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(kb_log, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return;
++	}
++	char *buf = kalloc_data(2049, Z_WAITOK);
++	if (buf != NULL) {
++		int resid = 0;
++		int err = vn_rdwr(UIO_READ, vp, buf, 2048, 0, UIO_SYSSPACE, IO_NODELOCKED,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err == 0 && resid < 2048) {
++			int got = 2048 - resid;
++			buf[got] = '\0';
++			int lines = 0;
++			char *cur = buf;
++			while (*cur && lines < 16) {
++				char *nl = cur;
++				while (*nl && *nl != '\n') nl++;
++				printf("HOUJI-KB-LOG: %.*s\n", (int)(nl - cur), cur);
++				lines++;
++				cur = (*nl == '\n') ? (nl + 1) : nl;
++			}
++		}
++		kfree_data(buf, 2049);
++	}
++	vnode_put(vp);
 +}
 +
 +static void
@@ -484,7 +573,7 @@ index 64cb18e..38e4623 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8614,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8699,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -502,7 +591,7 @@ index 64cb18e..38e4623 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8647,65 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8732,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -563,27 +652,60 @@ index 64cb18e..38e4623 100644
 +			printf("HOUJI-DATA-STAT: air_cache=%d apps_installed=%d staged_apps=%d mig_plist=%d\n",
 +			    n_air, n_apps, n_staged, has_mig);
 +			houji_inspect_csstore(hctx);
++			houji_dump_kb_log(hctx);
 +		}
 +	}
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index d5d5b16..c6a8036 100644
+index d5d5b16..c59c6e8 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1503,6 +1503,11 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1503,6 +1503,18 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	bool proc_exiting = false;
  
  #if DEVELOPMENT || DEBUG
 +	if (strcmp(p->p_comm, "configd") == 0 || strcmp(p->p_comm, "wifid") == 0 ||
 +	    strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "kbd") == 0 ||
++	    strcmp(p->p_comm, "textinputd") == 0 || strcmp(p->p_comm, "Preferences") == 0 ||
 +	    strncmp(p->p_comm, "SBRenderer", 10) == 0 || strcmp(p->p_comm, "Spotlight") == 0) {
-+		printf("HOUJI-NET-EXIT: %s pid=%d rv=0x%x\n", p->p_comm, proc_pid(p), rv);
++		os_reason_t er = exit_reason ? exit_reason : p->p_exit_reason;
++		char *edesc = er ? exit_reason_get_string_desc(er) : NULL;
++		printf("HOUJI-NET-EXIT: %s pid=%d rv=0x%x ns=%u code=0x%llx desc=%s\n",
++		    p->p_comm, proc_pid(p), rv,
++		    er ? er->osr_namespace : 0u,
++		    er ? (unsigned long long)er->osr_code : 0ULL,
++		    edesc ? edesc : "none");
 +	}
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
  	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index d32c03c..01e6604 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -2068,6 +2068,20 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 	}
+ #endif /* SIGNAL_DEBUG */
+ 
++	if (signum == SIGKILL && p != PROC_NULL &&
++	    (strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "kbd") == 0 ||
++	     strcmp(p->p_comm, "textinputd") == 0 || strcmp(p->p_comm, "Preferences") == 0 ||
++	     strncmp(p->p_comm, "SBRenderer", 10) == 0 || strcmp(p->p_comm, "Spotlight") == 0)) {
++		proc_t curp = current_proc();
++		char *hdesc = signal_reason ? exit_reason_get_string_desc(signal_reason) : NULL;
++		printf("HOUJI-SIGKILL: target=%s(%d) cs=0x%x by=%s(%d) ns=%u code=0x%llx desc=%s\n",
++		    p->p_comm, proc_getpid(p), proc_getcsflags(p),
++		    curp ? curp->p_comm : "kern", curp ? proc_getpid(curp) : 0,
++		    signal_reason ? signal_reason->osr_namespace : 0u,
++		    signal_reason ? (unsigned long long)signal_reason->osr_code : 0ULL,
++		    hdesc ? hdesc : "none");
++	}
++
+ 	/* catch unexpected initproc kills early for easier debuggging */
+ 	if (signum == SIGKILL && p == initproc) {
+ 		if (signal_reason == NULL) {
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 index 33c60ea..cdd3f23 100644
 --- a/bsd/vfs/vfs_syscalls.c
@@ -846,3 +968,43 @@ index 7b3c26a..6f3e263 100644
  #if __has_feature(ptrauth_calls)
  	if (exception & EXC_PTRAUTH_BIT) {
  		exception &= ~EXC_PTRAUTH_BIT;
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 9f90247..92df560 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1614,6 +1614,35 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0) {
++		extern volatile int houji_kb_geom_ready;
++		if (houji_kb_geom_ready && uap->arg != USER_ADDR_NULL) {
++			struct {
++				uint64_t input_flags;
++				user_addr_t output_flags_ptr;
++			} darg;
++			uint64_t oflags = 0;
++			if (copyin(uap->arg, &darg, sizeof(darg)) == 0 &&
++			    darg.output_flags_ptr != USER_ADDR_NULL &&
++			    copyin(darg.output_flags_ptr, &oflags, sizeof(oflags)) == 0) {
++				uint64_t nflags = oflags | 0x03ULL;
++				if (nflags != oflags) {
++					(void)copyout(&nflags, darg.output_flags_ptr, sizeof(nflags));
++				}
++				if (p != PROC_NULL &&
++				    (strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "Preferences") == 0 ||
++				     strcmp(p->p_comm, "SpringBoard") == 0 || strcmp(p->p_comm, "Spotlight") == 0)) {
++					static uint32_t houji_amfi_dyld_logs = 0;
++					uint32_t seq = __atomic_fetch_add(&houji_amfi_dyld_logs, 1u, __ATOMIC_RELAXED);
++					if (seq < 12u) {
++						printf("HOUJI-AMFI-DYLD #%u (%s): old=0x%llx new=0x%llx\n",
++						    seq + 1u, p->p_comm,
++						    (unsigned long long)oflags, (unsigned long long)nflags);
++					}
++				}
++			}
++		}
++	}
+ 	return error;
+ }
+ 
