@@ -6,10 +6,10 @@ Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers 
 5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index f316400..37acd66 100644
+index b67a570..34291b0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7773,30 +7773,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
+@@ -7781,30 +7781,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
   * Status for the boot log: files removed, or -2 done before, or -errno. */
  #include <sys/dirent.h>
  volatile int native_ls_store_status = -1;
@@ -51,7 +51,7 @@ index f316400..37acd66 100644
  		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
  		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
  		int entries = 0;
-@@ -7807,14 +7802,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -7815,14 +7810,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		if (!used) {
  			break;
  		}
@@ -71,7 +71,7 @@ index f316400..37acd66 100644
  			}
  			at += entry->d_reclen;
  		}
-@@ -7826,22 +7822,76 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -7834,22 +7830,76 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -161,7 +161,7 @@ index f316400..37acd66 100644
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -7873,10 +7923,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7881,10 +7931,10 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
@@ -174,7 +174,7 @@ index f316400..37acd66 100644
  
  	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
  	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
-@@ -8516,15 +8566,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8525,15 +8575,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -572,10 +572,10 @@ index 9c57d59..372f8a6 100644
  		int     update_flags = 0;
  
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 6101a44..a93dae5 100644
+index e4c5eb7..661043b 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4388,6 +4388,15 @@ native_sandbox_client_grant(IOUserClient * client)
+@@ -4399,6 +4399,15 @@ native_sandbox_client_grant(IOUserClient * client)
  	return client && client->getProperty("NativeSandboxGrant") == kOSBooleanTrue;
  }
  

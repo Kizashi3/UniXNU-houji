@@ -191,10 +191,10 @@ index 0000000..a9998a8
 +#endif
 diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
 new file mode 100644
-index 0000000..a238134
+index 0000000..49b90ec
 --- /dev/null
 +++ b/iokit/Kernel/arm/HoujiWiFi.cpp
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1554 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Xiaomi 14 Houji WCN7850 station transport and iOS16 IO80211 compatibility service.
 + * Ownership starts after a checked enumerated or prepared UEFI handoff.
@@ -354,7 +354,7 @@ index 0000000..a238134
 +    OSDeclareDefaultStructors(IO80211Interface);
 +public:
 +    IOReturn newUserClient(task_t task,void *security,UInt32 type,OSDictionary *props,IOUserClient **handler) APPLE_KEXT_OVERRIDE {
-+        unsigned use_uc=0;PE_parse_boot_argn("houji-wifi-uc",&use_uc,sizeof(use_uc));
++        unsigned use_uc=1;PE_parse_boot_argn("houji-wifi-uc",&use_uc,sizeof(use_uc));
 +        if(!use_uc) {
 +            static unsigned logged;
 +            if(++logged<=8)IOLog("HOUJI WIFI: IO80211Interface newUserClient type=%u -> ioctl path\n",(unsigned)type);
@@ -369,6 +369,8 @@ index 0000000..a238134
 +public:
 +    bool initWithTask(task_t t,void *security,UInt32 type) APPLE_KEXT_OVERRIDE {
 +        if(!IOUserClient::initWithTask(t,security,type))return false;
++        setProperty("NativeSandboxGrant",kOSBooleanTrue);
++        setProperty("NativeSandboxGrantProcess","*");
 +        IOLog("HOUJI WIFI: IONetworkStack opened type=%u\n",(unsigned)type);
 +        return true;
 +    }

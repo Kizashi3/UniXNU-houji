@@ -350,6 +350,7 @@ worker(void *, wait_result_t)
 	uint32_t bootBoost = 1u;
 	PE_parse_boot_argn("houji-boot-boost", &bootBoost, sizeof(bootBoost));
 	bool bootBoostPrev = false;
+	bool bootBoostDone = false;
 	unsigned cpuSleepMs = 20u;
 	for (;;) {
 		IOSleep(cpuSleepMs);
@@ -397,9 +398,10 @@ worker(void *, wait_result_t)
 		const bool blank = (houji_panel_is_blank() != 0);
 		const bool boosted = !blank && (touchAgeNs < 200000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
-		const bool bootBoostActive = bootBoost && !blank && curNs < 120000000000ULL &&
+		const bool bootBoostActive = bootBoost && !bootBoostDone && !blank && curNs < 120000000000ULL &&
 		    nextSubmits < 80ULL && pressure < 2u;
 		if (bootBoostPrev && !bootBoostActive) {
+			bootBoostDone = true;
 			IOLog("HOUJI CPU DVFS: boot-boost ended t=%llus submits=%llu pressure=%u\n",
 			    (unsigned long long)(curNs / 1000000000ULL), (unsigned long long)nextSubmits, pressure);
 		}
