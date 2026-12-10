@@ -4,6 +4,7 @@
 //   houji_dvfs=<bitmask>  default 3 (bit 0 = CPU EPSS DVFS, bit 1 = GPU GMU HFI DVFS; 0 = static fix19 rollback)
 //   gpu_max_mhz=<MHz>     default 0 (full verified ShengGmuVotesSource table up to 834 MHz)
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
@@ -22,6 +23,7 @@ uint64_t houji_cpu_idle_mach(int cpu);
 uint64_t houji_gpu_submit_activity(void);
 uint32_t houji_gpu_outstanding(void);
 void houji_thermal_probe_start(void);
+IOLock *houji_rpmh_tcs2_lock(void);
 unsigned houji_thermal_pressure_level(void);
 int houji_cpu_hotplug_set_enabled(int en);
 int houji_cpu_offline(int cpu);
@@ -399,8 +401,17 @@ bool initCpuDdrVoter() {
 	return gDdr.ready;
 }
 
+struct Tcs2LockGuard {
+	IOLock *lock;
+	explicit Tcs2LockGuard(IOLock *l) : lock(l) { if (lock) IOLockLock(lock); }
+	~Tcs2LockGuard() { if (lock) IOLockUnlock(lock); }
+};
+
 bool sendCpuDdrVote(unsigned level) {
 	if (!gDdr.ready || gDdr.disabled || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+	IOLock *tcs2Lock = houji_rpmh_tcs2_lock();
+	if (!tcs2Lock) { ++gDdr.fail; return false; }
+	Tcs2LockGuard tcs2Guard(tcs2Lock);
 	const uint32_t drvId = rscRd(gDdr.rscVa, 0u);
 	if (drvId == kU32Max) { ++gDdr.fail; return false; }
 	const HoujiRscLayout layout = qcom_rsc_layout(drvId);
@@ -1700,4 +1711,19 @@ houji_gpu_dvfs_start(unsigned bootLevel)
 {
 	GpuDvfs::start(bootLevel);
 }
+}
+
+static IOLock *gHoujiRpmhTcs2Lock = nullptr;
+
+extern "C" IOLock *houji_rpmh_tcs2_lock(void) {
+	IOLock *cur = __atomic_load_n(&gHoujiRpmhTcs2Lock, __ATOMIC_ACQUIRE);
+	if (cur) return cur;
+	IOLock *fresh = IOLockAlloc();
+	if (!fresh) return nullptr;
+	IOLock *expected = nullptr;
+	if (__atomic_compare_exchange_n(&gHoujiRpmhTcs2Lock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return fresh;
+	}
+	IOLockFree(fresh);
+	return expected;
 }

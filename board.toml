@@ -25,6 +25,7 @@ archives = [
   "build-houji-display-hid.py",
   "build-houji-gpu.py",
   "build-houji-usb.py",
+  "build-houji-iris.py",
 ]
 
 [device_tree]

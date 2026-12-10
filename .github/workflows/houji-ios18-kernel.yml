@@ -210,6 +210,39 @@ jobs:
           path: device/.cache/firmware/gpu
           key: houji-gpu-fw-v1-${{ hashFiles('device/scripts/data/houji-adreno-inputs.json') }}
 
+      - name: Restore Xiaomi 14 Iris33 video firmware cache (~2.3 MB)
+        id: video-fw-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: device/.cache/firmware/video
+          key: houji-video-fw-v1
+
+      - name: Stage Xiaomi 14 Iris33 video firmware (vpu33_4v.mbn)
+        env:
+          HOUJI_FIRMWARE_URL: ${{ secrets.HOUJI_FIRMWARE_URL }}
+        run: |
+          set -euo pipefail
+          DEVICE_DIR="$GITHUB_WORKSPACE/device"
+          VID_DIR="$DEVICE_DIR/.cache/firmware/video"
+          mkdir -p "$VID_DIR"
+          if [ ! -s "$VID_DIR/vpu33_4v.mbn" ]; then
+            echo "Iris33 video firmware not cached; extracting vpu33_4v.mbn from pinned official Xiaomi 14 ROM..."
+            brew install erofs-utils
+            export PATH="$(brew --prefix)/sbin:$(brew --prefix)/bin:$PATH"
+            python3 "$DEVICE_DIR/scripts/download-houji-firmware.py" --device "$DEVICE_DIR" --connections 32
+            python3 "$DEVICE_DIR/scripts/extract-houji-firmware.py" --device "$DEVICE_DIR" --video-only --delete-archive
+          fi
+          ls -lh "$VID_DIR"
+          shasum -a 256 "$VID_DIR/vpu33_4v.mbn"
+          echo "UNIXNU_VIDEO_FIRMWARE_DIR=$VID_DIR" >> "$GITHUB_ENV"
+
+      - name: Save Xiaomi 14 Iris33 video firmware cache (~2.3 MB)
+        if: steps.video-fw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: device/.cache/firmware/video
+          key: houji-video-fw-v1
+
       - name: Build xnu-11417.140.69 arm64e kernel and archives
         working-directory: UniXNU
         env:

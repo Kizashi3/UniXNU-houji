@@ -356,6 +356,90 @@ def extract_gpu_from_super(super_path: Path, gpu_out_dir: Path) -> list[dict]:
                     extracted.append({"file": dst.name, "bytes": dst.stat().st_size, "sha256": digest, "status": status})
     return extracted
 
+def extract_video_from_super(super_path: Path, video_out_dir: Path) -> list[dict]:
+    """Extract Xiaomi 14 OEM-signed Iris33 VPU3.3 firmware (vpu33_4v.mbn) from super.img."""
+    video_out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = video_out_dir / "vpu33_4v.mbn"
+    with SparseImage(super_path) as simg:
+        parts = parse_lp_partitions(simg)
+        cand_parts = [n for n in ("vendor_a", "vendor", "odm_a", "odm") if n in parts]
+        if not cand_parts:
+            raise SystemExit(f"super.img missing vendor/odm partitions; found: {sorted(parts)}")
+
+        dump_tool = shutil.which("dump.erofs")
+        if not dump_tool:
+            for d in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/usr/sbin"):
+                if (Path(d) / "dump.erofs").is_file():
+                    dump_tool = str(Path(d) / "dump.erofs")
+                    break
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            found_rel = None
+            found_part = None
+            for pname in cand_parts:
+                pimg = td_path / f"{pname}.img"
+                with pimg.open("wb") as out_fp:
+                    for off, length in parts[pname]:
+                        if off < 0:
+                            rem = length
+                            zero = b"\x00" * (1024 * 1024)
+                            while rem > 0:
+                                step = min(rem, len(zero))
+                                out_fp.write(zero[:step])
+                                rem -= step
+                        else:
+                            simg.copy_range_to(off, length, out_fp)
+
+                # Fast path: dump.erofs --cat on known Qualcomm SM8650 VPU3.3 paths
+                if dump_tool:
+                    for rel in (
+                        "firmware/vpu33_4v.mbn",
+                        "firmware/vpu33_p4.mbn",
+                        "firmware/qcom/sm8650/vpu33_4v.mbn",
+                        "firmware/qcom/sm8650/vpu33_p4.mbn",
+                    ):
+                        r = subprocess.run(
+                            [dump_tool, "--cat", "--path", f"/{rel}", str(pimg)],
+                            capture_output=True,
+                        )
+                        if r.returncode == 0 and len(r.stdout) >= 65536 and r.stdout[:4] == b"\x7fELF":
+                            out_path.write_bytes(r.stdout)
+                            found_rel = rel
+                            found_part = pname
+                            break
+                if not found_rel:
+                    # Fallback: fsck.erofs extract and glob for *vpu33*.mbn
+                    fsck = shutil.which("fsck.erofs")
+                    if not fsck:
+                        for d in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/usr/sbin"):
+                            if (Path(d) / "fsck.erofs").is_file():
+                                fsck = str(Path(d) / "fsck.erofs")
+                                break
+                    if fsck:
+                        ex_dir = td_path / f"ex_{pname}"
+                        ex_dir.mkdir(parents=True, exist_ok=True)
+                        subprocess.run([fsck, f"--extract={ex_dir}", "--no-preserve", str(pimg)], check=False)
+                        hits = sorted(ex_dir.rglob("*vpu33*.mbn")) + sorted(ex_dir.rglob("*vpu*.mbn"))
+                        for h in hits:
+                            if h.is_file() and h.stat().st_size >= 65536 and h.read_bytes()[:4] == b"\x7fELF":
+                                shutil.copy2(h, out_path)
+                                found_rel = str(h.relative_to(ex_dir))
+                                found_part = pname
+                                break
+                        shutil.rmtree(ex_dir, ignore_errors=True)
+                pimg.unlink(missing_ok=True)
+                if found_rel:
+                    break
+
+            if not found_rel:
+                raise SystemExit(f"Xiaomi 14 vpu33*.mbn firmware not found in {cand_parts} of {super_path.name}")
+
+    digest = sha256_file(out_path)
+    sz = out_path.stat().st_size
+    print(f"[OK] Video {out_path.name} (from {found_part}/{found_rel}): {sz} B sha256={digest[:16]}...", flush=True)
+    return [{"file": out_path.name, "partition": found_part, "source": found_rel, "bytes": sz, "sha256": digest}]
+
 
 # ---------------------------------------------------------------------------
 # 3. WCN7850 Wi-Fi firmware extraction from modem.img via mtools (zero root)
@@ -542,6 +626,7 @@ def main() -> int:
     ap.add_argument("--device", type=Path, default=Path(os.environ.get("UNIXNU_DEVICE") or ROOT))
     ap.add_argument("--delete-archive", action="store_true", help="Delete the source .tgz after extraction")
     ap.add_argument("--selftest", action="store_true", help="Run offline unit tests for sparse/LP/DTB parsers")
+    ap.add_argument("--video-only", action="store_true", help="Extract only Iris33 vpu33_4v.mbn from super.img")
     args = ap.parse_args()
 
     if args.selftest:
@@ -553,6 +638,12 @@ def main() -> int:
     fw_root = device / ".cache/firmware/houji"
     record_path = fw_root / "porting-inputs.json"
     out_dtb = device / board.get("bootimg", {}).get("dtb", "build/houji/houji.dtb")
+
+    if args.video_only:
+        vid_file = device / ".cache/firmware/video/vpu33_4v.mbn"
+        if vid_file.is_file() and vid_file.stat().st_size >= 65536 and vid_file.read_bytes()[:4] == b"\x7fELF":
+            print(f"[OK] Xiaomi 14 video firmware already extracted ({vid_file.stat().st_size} B); skipping")
+            return 0
 
     if record_path.is_file():
         rec = json.loads(record_path.read_text(encoding="utf-8"))
@@ -595,7 +686,7 @@ def main() -> int:
                         continue
                     base = Path(member.name).name
                     low = base.lower()
-                    if not WANTED_TAR_RE.fullmatch(low):
+                    if (low != "super.img") if args.video_only else (not WANTED_TAR_RE.fullmatch(low)):
                         if time.monotonic() - last >= 15:
                             print(f"  scanning {base} ({member.size / 1024**2:.0f} MiB, skipped)", flush=True)
                             last = time.monotonic()
@@ -622,6 +713,16 @@ def main() -> int:
             while inflated.read(4 * 1024 * 1024):
                 pass
 
+        if args.video_only:
+            if "super.img" not in kept:
+                raise SystemExit(f"Required stock image 'super.img' not found in {archive.name}")
+            video_meta = extract_video_from_super(kept["super.img"], device / ".cache/firmware/video")
+            kept["super.img"].unlink(missing_ok=True)
+            if args.delete_archive:
+                archive.unlink(missing_ok=True)
+            print(f"[OK] Video-only extraction complete in {round(time.monotonic() - started, 2)}s", flush=True)
+            return 0
+
         for req_key in ("uefi", "vendor_boot.img", "dtbo.img", "modem", "super.img"):
             if req_key not in kept:
                 raise SystemExit(f"Required stock image {req_key!r} not found in {archive.name}")
@@ -630,6 +731,7 @@ def main() -> int:
         wifi_meta = extract_wifi_from_modem(kept["modem"], device / ".cache/firmware/wifi")
         kept["modem"].unlink(missing_ok=True)
         gpu_meta = extract_gpu_from_super(kept["super.img"], device / ".cache/firmware/gpu")
+        video_meta = extract_video_from_super(kept["super.img"], device / ".cache/firmware/video")
         kept["super.img"].unlink(missing_ok=True)
 
     manifest = {
@@ -641,6 +743,7 @@ def main() -> int:
         "selected": selected_meta,
         "dtb": dtb_meta,
         "gpu": gpu_meta,
+        "video": video_meta,
         "wifi": wifi_meta,
         "seconds": round(time.monotonic() - started, 2),
         "archive_deleted": False,
