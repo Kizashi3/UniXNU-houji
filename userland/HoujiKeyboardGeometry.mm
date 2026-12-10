@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + 16-frame ObjC de-redacted stall & notif tracer.
+// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry + AFNetworkAvailability / dictation storm probe.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CGGeometry.h>
 #import <objc/message.h>
@@ -12,36 +12,48 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <mach-o/dyld.h>
-#include <mach/arm/thread_status.h>
-#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <notify.h>
 #include <pthread.h>
 #include <unistd.h>
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
 #endif
 
-namespace {
+@interface HoujiAvailProbe : NSObject
+@property (nonatomic, assign) int hits;
+@property (nonatomic, assign) int lastAvail;
+- (void)networkAvailability:(id)na isAvailable:(BOOL)avail;
+- (void)dictationConnnectionDidChangeAvailability:(id)conn;
+@end
 
 using MacSyscallFn = int (*)(const char *, int, void *);
-MacSyscallFn gMacSyscall = nullptr;
-constexpr int kHoujiKbDiagCall = 0x484b4231;
+static MacSyscallFn gMacSyscall = nullptr;
+static constexpr int kHoujiKbDiagCall = 0x484b4231;
 
-void initMacSyscall() {
+static void initMacSyscall() {
     if (!gMacSyscall) gMacSyscall = (MacSyscallFn)dlsym(RTLD_DEFAULT, "__mac_syscall");
 }
 
-void kbLogC(const char *msg) {
+static void kbLogC(const char *msg) {
     if (gMacSyscall && msg && msg[0]) (void)gMacSyscall("HOUJI_KB", kHoujiKbDiagCall, (void *)msg);
 }
 
-void report(NSString *format, ...) {
+static void report(NSString *format, ...) {
     va_list arguments;
     va_start(arguments, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
     if (line.UTF8String) kbLogC(line.UTF8String);
+}
+
+namespace {
+
+uintptr_t stripPtr(void *p) {
+#if __has_feature(ptrauth_calls)
+    p = ptrauth_strip(p, ptrauth_key_function_pointer);
+#endif
+    return (uintptr_t)p;
 }
 
 struct Insets { CGFloat top, left, bottom, right; };
@@ -60,18 +72,6 @@ SEL gPaddingSelector = nullptr;
 WidthMethod gTraitsWidthOriginal = nullptr;
 SEL gTraitsWidthSelector = nullptr;
 thread_local bool gInGeometry = false;
-mach_timebase_info_data_t gTimebase = {1, 1};
-
-std::atomic<uint32_t> gPingSeq{0};
-std::atomic<uint32_t> gPongSeq{0};
-std::atomic<uint32_t> gNotifTotal{0};
-std::atomic<uint32_t> gImcCalls{0};
-thread_act_t gMainMachThread = MACH_PORT_NULL;
-bool gWatchdogStarted = false;
-
-uint64_t ticksToMs(uint64_t ticks) {
-    return gTimebase.denom ? (ticks * gTimebase.numer) / ((uint64_t)gTimebase.denom * 1000000ULL) : 0;
-}
 
 bool exactType(Method method, unsigned argument, const char *expected) {
     char *type = (argument == UINT_MAX) ? method_copyReturnType(method) : method_copyArgumentType(method, argument);
@@ -147,255 +147,182 @@ CGFloat traitsWidthReplacement(id receiver, SEL selector) {
     return result;
 }
 
-// Fast ObjC method table for de-redacting keyboard/text/dictation frames at runtime
-struct ObjCSym {
-    uintptr_t addr;
-    const char *cls;
-    const char *sel;
-    bool isMeta;
-};
+void dumpClassInfo(const char *name, const char *filter) {
+    Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
+    if (!cls) { report(@"AF-CLS %s=<nil>", name); return; }
+    unsigned int ic = 0;
+    Ivar *ivs = class_copyIvarList(cls, &ic);
+    NSMutableString *is = [NSMutableString string];
+    for (unsigned int i = 0; i < ic; i++) {
+        [is appendFormat:@"%s(%s) ", ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i])];
+    }
+    free(ivs);
+    report(@"AF-IVARS %s: %@", name, is);
 
-ObjCSym *gObjCSyms = nullptr;
-size_t gObjCSymCount = 0;
-std::atomic<bool> gObjCSymReady{false};
-
-uintptr_t stripImp(IMP imp) {
-    uintptr_t p = (uintptr_t)imp;
-#if __has_feature(ptrauth_calls)
-    p = (uintptr_t)ptrauth_strip((void *)p, ptrauth_key_function_pointer);
-#endif
-    return p;
+    for (int meta = 0; meta < 2; meta++) {
+        Class c = meta ? object_getClass(cls) : cls;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        NSMutableString *ml = [NSMutableString string];
+        for (unsigned int i = 0; i < mc; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (filter && !strcasestr(sn, filter)) continue;
+            [ml appendFormat:@"%c%s ", meta ? '+' : '-', sn];
+            if (ml.length > 150) {
+                report(@"AF-M %s: %@", name, ml);
+                [ml setString:@""];
+            }
+        }
+        if (ml.length) report(@"AF-M %s: %@", name, ml);
+        free(ms);
+    }
 }
 
-bool wantClassForDeredact(const char *name) {
-    if (!name) return false;
-    return strncmp(name, "UIKeyboard", 10) == 0 ||
-           strncmp(name, "_UIKeyboard", 11) == 0 ||
-           strncmp(name, "UIInput", 7) == 0 ||
-           strncmp(name, "_UIInput", 8) == 0 ||
-           strncmp(name, "UIDictation", 11) == 0 ||
-           strncmp(name, "UIText", 6) == 0 ||
-           strncmp(name, "_UIText", 7) == 0 ||
-           strncmp(name, "UIKB", 4) == 0 ||
-           strncmp(name, "UIApplication", 13) == 0 ||
-           strncmp(name, "UIResponder", 11) == 0 ||
-           strncmp(name, "UIView", 6) == 0 ||
-           strncmp(name, "UIWindow", 8) == 0 ||
-           strncmp(name, "TI", 2) == 0 ||
-           strncmp(name, "AF", 2) == 0 ||
-           strncmp(name, "RTI", 3) == 0;
-}
+void runSpringBoardDictationProbe() {
+    @autoreleasepool {
+        (void)dlopen("/System/Library/PrivateFrameworks/AssistantServices.framework/AssistantServices", RTLD_NOW);
+        Class afna = NSClassFromString(@"AFNetworkAvailability");
+        Class afdc = NSClassFromString(@"AFDictationConnection");
+        Class uidc = NSClassFromString(@"UIDictationConnection");
 
-int cmpObjCSym(const void *a, const void *b) {
-    uintptr_t aa = ((const ObjCSym *)a)->addr;
-    uintptr_t bb = ((const ObjCSym *)b)->addr;
-    return (aa < bb) ? -1 : (aa > bb ? 1 : 0);
-}
+        uintptr_t initAddr = 0;
+        if (afna) {
+            Method m = class_getInstanceMethod(afna, sel_registerName("init"));
+            if (m) initAddr = stripPtr((void *)method_getImplementation(m));
+        }
+        report(@"AF-INIT afna=%p afdc=%p uidc=%p init=0x%lx", afna, afdc, uidc, (unsigned long)initAddr);
 
-void buildObjCSymTable() {
-    const size_t cap = 65536;
-    ObjCSym *buf = (ObjCSym *)malloc(cap * sizeof(ObjCSym));
-    if (!buf) return;
-    size_t n = 0;
-
-    int numClasses = objc_getClassList(nullptr, 0);
-    if (numClasses > 0) {
-        Class *classes = (Class *)malloc((size_t)numClasses * sizeof(Class));
-        if (classes) {
-            numClasses = objc_getClassList(classes, numClasses);
-            for (int i = 0; i < numClasses && n < cap; i++) {
-                const char *cname = class_getName(classes[i]);
-                if (!wantClassForDeredact(cname)) continue;
-                for (int meta = 0; meta < 2 && n < cap; meta++) {
-                    Class c = meta ? object_getClass(classes[i]) : classes[i];
-                    unsigned int mc = 0;
-                    Method *ms = class_copyMethodList(c, &mc);
-                    if (!ms) continue;
-                    for (unsigned int j = 0; j < mc && n < cap; j++) {
-                        uintptr_t a = stripImp(method_getImplementation(ms[j]));
-                        if (a) {
-                            buf[n++] = {a, cname, sel_getName(method_getName(ms[j])), meta != 0};
+        // Find ALL ObjC methods within [initAddr - 0x400, initAddr + 0x400]
+        if (initAddr) {
+            int num = objc_getClassList(nullptr, 0);
+            Class *clss = (Class *)malloc((size_t)num * sizeof(Class));
+            if (clss) {
+                num = objc_getClassList(clss, num);
+                for (int i = 0; i < num; i++) {
+                    for (int meta = 0; meta < 2; meta++) {
+                        Class c = meta ? object_getClass(clss[i]) : clss[i];
+                        unsigned int mc = 0;
+                        Method *ms = class_copyMethodList(c, &mc);
+                        for (unsigned int j = 0; j < mc; j++) {
+                            uintptr_t a = stripPtr((void *)method_getImplementation(ms[j]));
+                            if (a >= initAddr - 0x200 && a <= initAddr + 0x400) {
+                                long diff = (long)(a - initAddr);
+                                report(@"AF-NEAR %+ld %c[%s %s]", diff, meta ? '+' : '-',
+                                       class_getName(clss[i]), sel_getName(method_getName(ms[j])));
+                            }
                         }
+                        free(ms);
                     }
-                    free(ms);
+                }
+                free(clss);
+            }
+            // Dump 96 ARM64 insns (0x180 bytes -> up to +0x220 = 136 insns -> 17 lines of 8)
+            const uint32_t *code = (const uint32_t *)initAddr;
+            for (int off = 0; off < 128; off += 8) {
+                report(@"AF-CODE +0x%03x: %08x %08x %08x %08x %08x %08x %08x %08x",
+                    off * 4, code[off], code[off+1], code[off+2], code[off+3],
+                    code[off+4], code[off+5], code[off+6], code[off+7]);
+            }
+        }
+
+        dumpClassInfo("AFNetworkAvailability", nullptr);
+        dumpClassInfo("AFDictationConnection", "avail");
+        dumpClassInfo("AFDictationConnection", "dict");
+        dumpClassInfo("UIDictationConnection", "avail");
+
+        // Live probe: test AFNetworkAvailability + AFDictationConnection + Darwin notify tokens!
+        static HoujiAvailProbe *probe = nil;
+        probe = [HoujiAvailProbe new];
+
+        const char *keys[] = {
+            "com.apple.system.config.network_change",
+            "com.apple.assistant.dictation.availability",
+            "com.apple.assistant.dictation_availability",
+            "com.apple.siri.client.state.changed",
+            "com.apple.assistant.network_availability",
+            "com.apple.networkd.network_change",
+            "com.apple.system.network_change",
+            "com.apple.MobileInternetSharing.state",
+        };
+        int toks[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
+        uint64_t st0[8] = {0};
+        for (int i = 0; i < 8; i++) {
+            uint32_t rc = notify_register_check(keys[i], &toks[i]);
+            if (rc == NOTIFY_STATUS_OK) {
+                int ch = 0;
+                notify_check(toks[i], &ch);
+                notify_get_state(toks[i], &st0[i]);
+            }
+        }
+
+        // Hook into AFNetworkAvailability sharedAvailability
+        id na = nil;
+        if (afna && [afna respondsToSelector:sel_registerName("sharedAvailability")]) {
+            na = ((id (*)(id, SEL))objc_msgSend)(afna, sel_registerName("sharedAvailability"));
+            BOOL avail = [na respondsToSelector:sel_registerName("isAvailable")]
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(na, sel_registerName("isAvailable")) : NO;
+            int ntok = -1;
+            int nst = -1;
+            Ivar ivTok = class_getInstanceVariable(afna, "_notifyToken");
+            if (ivTok) memcpy(&ntok, (const char *)(__bridge void *)na + ivar_getOffset(ivTok), sizeof(int));
+            Ivar ivSt = class_getInstanceVariable(afna, "_state");
+            if (ivSt) memcpy(&nst, (const char *)(__bridge void *)na + ivar_getOffset(ivSt), sizeof(int));
+            uint64_t tokVal = 0;
+            uint32_t gsr = (ntok >= 0) ? notify_get_state(ntok, &tokVal) : 999;
+            report(@"AF-NA obj=%p isAvail=%d _state=%d _tok=%d st=0x%llx(rc=%u)",
+                na, avail ? 1 : 0, nst, ntok, (unsigned long long)tokVal, gsr);
+            if ([na respondsToSelector:sel_registerName("addObserver:")]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(na, sel_registerName("addObserver:"), probe);
+            }
+        }
+
+        // Also test AFDictationConnection live!
+        id dc = nil;
+        if (afdc) {
+            BOOL clsAvail = [afdc respondsToSelector:sel_registerName("dictationIsEnabled")]
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(afdc, sel_registerName("dictationIsEnabled")) : NO;
+            BOOL clsSupp = [afdc respondsToSelector:sel_registerName("dictationIsSupportedForLanguageCode:error:")]
+                ? ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(afdc, sel_registerName("dictationIsSupportedForLanguageCode:error:"), @"zh-Hans-CN", nullptr) : NO;
+            dc = [[afdc alloc] init];
+            if (dc && [dc respondsToSelector:sel_registerName("setDelegate:")]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(dc, sel_registerName("setDelegate:"), probe);
+            }
+            if (dc && [dc respondsToSelector:sel_registerName("beginAvailabilityMonitoring")]) {
+                ((void (*)(id, SEL))objc_msgSend)(dc, sel_registerName("beginAvailabilityMonitoring"));
+            }
+            report(@"AF-DC obj=%p enabled=%d suppZh=%d", dc, clsAvail ? 1 : 0, clsSupp ? 1 : 0);
+        }
+
+        // Also count UIKeyboardDictationAvailabilityDidChangeNotification in SpringBoard
+        static std::atomic<int> gDictNotifs{0};
+        [[NSNotificationCenter defaultCenter] addObserverForName:@"UIKeyboardDictationAvailabilityDidChangeNotification"
+            object:nil queue:nil usingBlock:^(NSNotification *) {
+            gDictNotifs.fetch_add(1, std::memory_order_relaxed);
+        }];
+
+        // Wait 3 seconds on background thread and report counts + Darwin notify changes
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            report(@"AF-LIVE-3S probeHits=%d lastAvail=%d dictNotifs=%d",
+                probe.hits, probe.lastAvail, gDictNotifs.load());
+            for (int i = 0; i < 8; i++) {
+                if (toks[i] >= 0) {
+                    int ch = 0;
+                    uint64_t st1 = 0;
+                    notify_check(toks[i], &ch);
+                    notify_get_state(toks[i], &st1);
+                    if (ch || st1 != st0[i]) {
+                        report(@"AF-NOTIFY-CHG %s ch=%d st0=0x%llx st1=0x%llx",
+                            keys[i], ch, (unsigned long long)st0[i], (unsigned long long)st1);
+                    }
+                    notify_cancel(toks[i]);
                 }
             }
-            free(classes);
-        }
+            // Keep dc/na alive until after 3s
+            (void)dc;
+            (void)na;
+        });
     }
-    qsort(buf, n, sizeof(ObjCSym), cmpObjCSym);
-    gObjCSyms = buf;
-    gObjCSymCount = n;
-    gObjCSymReady.store(true, std::memory_order_release);
-}
-
-bool lookupObjCSym(uintptr_t addr, char *out, size_t outsz) {
-    if (!gObjCSymReady.load(std::memory_order_acquire) || !gObjCSyms || gObjCSymCount == 0) return false;
-    size_t lo = 0, hi = gObjCSymCount;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (gObjCSyms[mid].addr <= addr) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo == 0) return false;
-    const ObjCSym &s = gObjCSyms[lo - 1];
-    if (addr - s.addr > 0x8000) return false; // 32KB max method size
-    snprintf(out, outsz, "%c[%s %s]+0x%lx",
-        s.isMeta ? '+' : '-', s.cls, s.sel, (unsigned long)(addr - s.addr));
-    return true;
-}
-
-void formatSymDeredact(uintptr_t addr, char *out, size_t outsz) {
-    if (!addr) { snprintf(out, outsz, "0"); return; }
-    Dl_info info = {};
-    if (dladdr((const void *)addr, &info) && info.dli_fname) {
-        const char *slash = strrchr(info.dli_fname, '/');
-        const char *img = slash ? (slash + 1) : info.dli_fname;
-        if (info.dli_sname && strcmp(info.dli_sname, "<redacted>") != 0) {
-            snprintf(out, outsz, "%s:%s+0x%lx", img, info.dli_sname, (unsigned long)(addr - (uintptr_t)info.dli_saddr));
-            return;
-        }
-        char obuf[96];
-        if (lookupObjCSym(addr, obuf, sizeof(obuf))) {
-            snprintf(out, outsz, "%s", obuf);
-            return;
-        }
-        snprintf(out, outsz, "%s+0x%lx", img, (unsigned long)(addr - (uintptr_t)info.dli_fbase));
-    } else {
-        snprintf(out, outsz, "0x%lx", (unsigned long)addr);
-    }
-}
-
-void sampleMain16(uint64_t stallMs) {
-    if (gMainMachThread == MACH_PORT_NULL) return;
-    uintptr_t frames[16] = {};
-    unsigned nframes = 0;
-
-    if (thread_suspend(gMainMachThread) == KERN_SUCCESS) {
-        arm_thread_state64_t st = {};
-        mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-        if (thread_get_state(gMainMachThread, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
-            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
-            uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
-            uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
-            frames[nframes++] = pc;
-            if (lr && lr != pc) frames[nframes++] = lr;
-            while (nframes < 16 && fp >= 0x100000000ULL && (fp & 7) == 0) {
-                uintptr_t pair[2] = {0, 0};
-                vm_size_t outSz = 0;
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(pair),
-                                      (vm_address_t)pair, &outSz) != KERN_SUCCESS ||
-                    outSz != sizeof(pair)) break;
-                uintptr_t nextFp = pair[0];
-                uintptr_t ret = pair[1];
-#if __has_feature(ptrauth_calls)
-                ret = (uintptr_t)ptrauth_strip((void *)ret, ptrauth_key_return_address);
-#endif
-                if (!ret) break;
-                frames[nframes++] = ret;
-                if (nextFp <= fp || (nextFp - fp) > (1ULL << 20)) break;
-                fp = nextFp;
-            }
-        }
-        (void)thread_resume(gMainMachThread);
-    }
-
-    char buf[236];
-    snprintf(buf, sizeof(buf), "KB-S16 %s(%d) %llums n=%u imc=%u notifs=%u",
-        getprogname(), getpid(), (unsigned long long)stallMs, nframes,
-        gImcCalls.load(std::memory_order_relaxed),
-        gNotifTotal.load(std::memory_order_relaxed));
-    kbLogC(buf);
-
-    for (unsigned i = 0; i < nframes; i += 2) {
-        char a[104] = "-", b[104] = "";
-        formatSymDeredact(frames[i], a, sizeof(a));
-        if (i + 1 < nframes) {
-            formatSymDeredact(frames[i + 1], b, sizeof(b));
-            snprintf(buf, sizeof(buf), "  [%u]%s | [%u]%s", i, a, i + 1, b);
-        } else {
-            snprintf(buf, sizeof(buf), "  [%u]%s", i, a);
-        }
-        kbLogC(buf);
-    }
-}
-
-void *tracerThread(void *) {
-    buildObjCSymTable();
-    uint32_t dumps = 0;
-    uint64_t lastDump = 0;
-    uint64_t pendingSince = 0;
-    uint32_t pendingSeq = 0;
-
-    for (int iter = 0; iter < 500; iter++) {
-        usleep(250000);
-        const uint64_t now = mach_continuous_time();
-        const uint32_t pong = gPongSeq.load(std::memory_order_acquire);
-        if (pendingSeq == 0 || pong >= pendingSeq) {
-            pendingSeq = gPingSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-            pendingSince = now;
-            const uint32_t seq = pendingSeq;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                gPongSeq.store(seq, std::memory_order_release);
-            });
-        } else {
-            const uint64_t stallMs = ticksToMs(now - pendingSince);
-            if (stallMs >= 500 && dumps < 4 &&
-                (lastDump == 0 || ticksToMs(now - lastDump) >= 2500)) {
-                lastDump = now;
-                dumps++;
-                sampleMain16(stallMs);
-            }
-        }
-    }
-    return nullptr;
-}
-
-// Count calls to -[UIKeyboardInputModeController enabledInputModeIdentifiers] & notifications
-using IdNoArg = id (*)(id, SEL);
-IdNoArg gOrigEnabledIds = nullptr;
-id countedEnabledIds(id self, SEL _cmd) {
-    gImcCalls.fetch_add(1, std::memory_order_relaxed);
-    return gOrigEnabledIds ? gOrigEnabledIds(self, _cmd) : nil;
-}
-
-void installTracer() {
-    if (gWatchdogStarted) return;
-    gWatchdogStarted = true;
-    mach_timebase_info(&gTimebase);
-
-    Class ctrlCls = NSClassFromString(@"UIKeyboardInputModeController");
-    if (ctrlCls) {
-        SEL s = sel_registerName("enabledInputModeIdentifiers");
-        Method m = class_getInstanceMethod(ctrlCls, s);
-        if (m) {
-            gOrigEnabledIds = (IdNoArg)method_getImplementation(m);
-            class_replaceMethod(ctrlCls, s, (IMP)countedEnabledIds, method_getTypeEncoding(m));
-        }
-    }
-
-    // Track bursty NSNotifications
-    static NSMutableDictionary<NSString *, NSNumber *> *gNotifCounts = nil;
-    gNotifCounts = [NSMutableDictionary dictionary];
-    [[NSNotificationCenter defaultCenter] addObserverForName:nil object:nil queue:nil usingBlock:^(NSNotification *n) {
-        uint32_t tot = gNotifTotal.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (tot <= 2000 && NSThread.isMainThread) {
-            NSString *name = n.name ?: @"?";
-            NSUInteger c = [gNotifCounts[name] unsignedIntegerValue] + 1;
-            gNotifCounts[name] = @(c);
-            if (c == 25 || c == 100 || c == 500) {
-                report(@"KB-NOTIF %s(%d) %@ x%lu", getprogname(), getpid(), name, (unsigned long)c);
-            }
-        }
-    }];
-
-    gMainMachThread = pthread_mach_thread_np(pthread_self());
-    pthread_t th = nullptr;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    (void)pthread_create(&th, &attr, tracerThread, nullptr);
-    pthread_attr_destroy(&attr);
 }
 
 void installHooks() {
@@ -429,8 +356,15 @@ void installHooks() {
         }
     }
     const char *proc = getprogname();
-    if (proc && (strcmp(proc, "Preferences") == 0 || strcmp(proc, "MobileNotes") == 0)) {
-        installTracer();
+    if (proc && strcmp(proc, "SpringBoard") == 0) {
+        static bool ran = false;
+        if (!ran) {
+            ran = true;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                runSpringBoardDictationProbe();
+            });
+        }
     }
 }
 
@@ -451,3 +385,19 @@ void houjiKeyboardGeometryStart() {
 }
 
 } // namespace
+
+@implementation HoujiAvailProbe
+- (void)networkAvailability:(id)na isAvailable:(BOOL)avail {
+    self.hits++;
+    self.lastAvail = avail ? 1 : 0;
+    if (self.hits == 1 || self.hits == 10 || self.hits == 50) {
+        report(@"AF-PROBE-NA hit=%d avail=%d", self.hits, avail ? 1 : 0);
+    }
+}
+- (void)dictationConnnectionDidChangeAvailability:(id)conn {
+    self.hits++;
+    if (self.hits == 1 || self.hits == 10 || self.hits == 50 || self.hits == 200) {
+        report(@"AF-PROBE-DC hit=%d conn=%p", self.hits, conn);
+    }
+}
+@end
