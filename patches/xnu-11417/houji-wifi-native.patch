@@ -1551,7 +1551,7 @@ index 0000000..49b90ec
 +            if(stack) {
 +                if(stack->init() && stack->attach(platform)) {
 +                    stack->setName("IONetworkStack");
-+                    stack->setProperty(kIOUserClientClassKey,"IONetworkStackUserClient");stack->setProperty("NativeSandboxGrantProcess","*");
++                    stack->setProperty(kIOUserClientClassKey,"IONetworkStackUserClient");stack->setProperty("NativeSandboxGrant",kOSBooleanTrue);stack->setProperty("NativeSandboxGrantProcess","*");
 +                    if(stack->start(platform)){
 +                        stack->registerService();gw_netstack_published=true;
 +                        IOLog("HOUJI WIFI: IONetworkStack service published\n");

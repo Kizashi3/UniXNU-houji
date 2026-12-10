@@ -234,7 +234,7 @@ struct Domain {
 	uintptr_t va;
 	uint32_t khz[kRows];
 	uint8_t index[kRows];
-	unsigned n, cur, low, load, changes, readback, bad, initial;
+	unsigned n, effN, cur, low, load, changes, readback, bad, initial;
 	uint32_t state;
 };
 Domain gDom[kDomains];
@@ -261,6 +261,7 @@ initDomain(unsigned id)
 	}
 	uint32_t prev = 0;
 	w.n = 0;
+	w.effN = 0;
 	for (unsigned i = 0; i < kRows; ++i) {
 		const uint32_t raw = rd(w, 0x100u + i * 4u);
 		const uint32_t src = raw >> 30;
@@ -278,12 +279,17 @@ initDomain(unsigned id)
 			return false;
 		}
 		prev = khz;
-		const uint32_t capKhz = gCpuTurbo ? kTurboCaps[id] : kEffCaps[id];
-		if (khz > capKhz) {
+		if (khz > kTurboCaps[id]) {
 			continue;
 		}
 		w.khz[w.n] = khz;
 		w.index[w.n++] = (uint8_t)i;
+		if (khz <= kEffCaps[id]) {
+			w.effN = w.n;
+		}
+	}
+	if (w.effN < 2u) {
+		w.effN = w.n;
 	}
 	if (w.n < 2u || w.khz[0] > 1000000u || w.khz[w.n - 1u] < 1500000u) {
 		return false;
@@ -431,19 +437,24 @@ worker(void *, wait_result_t)
 			if (blank) {
 				quiet[id] = 4u;
 			} else {
-				floor = houjiDvfsInteractiveFloorEx(w.khz, w.n, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
+				const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
+				floor = houjiDvfsInteractiveFloorEx(w.khz, activeN, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
 				if (bootBoostActive && w.n > 2u) {
-					const unsigned pct = (id == 0u) ? 70u : ((id == 2u) ? 55u : 65u);
-					const unsigned bFloor = (w.n * pct) / 100u;
+					const unsigned bFloor = (w.n * 90u) / 100u;
 					if (bFloor > floor) {
 						floor = bFloor;
 					}
 				}
 			}
-			unsigned at = houjiDvfsChoose(w.khz, w.n, w.cur, w.load, floor, &w.low);
+			const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
+			const unsigned curClamped = (w.cur < activeN) ? w.cur : (activeN - 1u);
+			unsigned at = houjiDvfsChoose(w.khz, activeN, curClamped, w.load, floor, &w.low);
 			unsigned thermal = Thermal::cpuCap(id);
 			if (!thermal) {
 				thermal = 1u;
+			}
+			if (thermal > activeN) {
+				thermal = activeN;
 			}
 			if (blank && w.n > 2u) {
 				const unsigned bCap = (w.n * 3u + 9u) / 10u;   // ~30% cap while display is off
@@ -804,8 +815,13 @@ start()
 			return false;
 		}
 	}
+	uint32_t bootBoostInit = 1u;
+	PE_parse_boot_argn("houji-boot-boost", &bootBoostInit, sizeof(bootBoostInit));
 	for (unsigned id = 0; id < kDomains; ++id) {
 		Thermal::setCpuLevels(id, gDom[id].n);
+		if (bootBoostInit && gDom[id].n > 2u) {
+			(void)vote(id, gDom[id].n - 1u);
+		}
 	}
 	Thermal::start();
 	__atomic_store_n(&gCpuDvfsActive, 1u, __ATOMIC_RELEASE);

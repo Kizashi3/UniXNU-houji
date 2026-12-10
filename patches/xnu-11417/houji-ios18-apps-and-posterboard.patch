@@ -6,7 +6,7 @@ Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers 
 5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b67a570..34291b0 100644
+index d86eba9..4929270 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -7781,30 +7781,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
@@ -87,7 +87,7 @@ index b67a570..34291b0 100644
 +	 * (bind_vfsops.c), the rebuilt database stays valid across reboots so we only drop once per marker (avoiding a ~145s
 +	 * lsd cold rebuild on every boot). Pass houji-ls-drop=1 to force a fresh rebuild.
 +	 * Status: -2 skipped (marker present), -errno on failure, or removed * 1000 + data containers looked at. */
-+	static const char marker[] = "/private/var/db/.houji-ls-v3-binduuid";
++	static const char marker[] = "/private/var/db/.houji-ls-v4-bindattr";
 +	vfs_context_t mctx = vfs_context_current();
 +	uint32_t force_drop = 0;
 +	PE_parse_boot_argn("houji-ls-drop", &force_drop, sizeof(force_drop));
@@ -174,7 +174,7 @@ index b67a570..34291b0 100644
  
  	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
  	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
-@@ -8525,15 +8575,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8536,15 +8586,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -220,20 +220,21 @@ index 4d57bb5..c9a167a 100644
  		    namestring,
  		    name,
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
-index 4466a64..7b72237 100644
+index 4466a64..c317410 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -99,6 +99,9 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+@@ -99,6 +99,10 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
  	VFSATTR_WANTED(vfap, f_files);
  	VFSATTR_WANTED(vfap, f_ffree);
  	VFSATTR_WANTED(vfap, f_capabilities);
 +	VFSATTR_WANTED(vfap, f_create_time);
 +	VFSATTR_WANTED(vfap, f_modify_time);
++	VFSATTR_WANTED(vfap, f_signature);
 +	VFSATTR_WANTED(vfap, f_uuid);
  
  	return vfs_getattr(mp, vfap, ctx);
  }
-@@ -225,6 +228,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+@@ -225,6 +229,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
  	vfs_setfsprivate(mp, xmp);
  	vfs_getnewfsid(mp);
  	vfs_setlocklocal(mp);
@@ -242,9 +243,32 @@ index 4466a64..7b72237 100644
  
  	/* fill in the stat block */
  	sp = vfs_statfs(mp);
-@@ -413,16 +418,14 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
- 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
- 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+@@ -286,6 +292,15 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	 * mirror */
+ 	MAC_PERFORM(mount_label_associate, cred, vnode_mount(lowerrootvp), vfs_mntlabel(mp));
+ 
++	{
++		static uint32_t houji_bind_logs = 0;
++		if (houji_bind_logs < 16u) {
++			++houji_bind_logs;
++			printf("HOUJI-BINDFS-MNT: %s -> %s fsid=0x%x:0x%x\n",
++			    sp->f_mntfromname, sp->f_mntonname,
++			    (unsigned)sp->f_fsid.val[0], (unsigned)sp->f_fsid.val[1]);
++		}
++	}
+ 	BINDFSDEBUG("lower %s, alias at %s\n", sp->f_mntfromname, sp->f_mntonname);
+ 	return 0;
+ 
+@@ -410,37 +425,41 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 
+ 	/* Set default capabilities in case the lower file system is gone */
+ 	memset(&capabilities, 0, sizeof(capabilities));
+-	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+-	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
++	capabilities.capabilities[VOL_CAPABILITIES_FORMAT]     = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
++	capabilities.valid[VOL_CAPABILITIES_FORMAT]            = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
++	capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_ATTRLIST;
++	capabilities.valid[VOL_CAPABILITIES_INTERFACES]        = VOL_CAP_INT_ATTRLIST;
  
 -	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
 +	int lower_ok = (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0);
@@ -262,8 +286,20 @@ index 4466a64..7b72237 100644
 -
  			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
  
- 			/* dont' support interfaces that only make sense on a writable file system
-@@ -436,11 +439,13 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+-			/* dont' support interfaces that only make sense on a writable file system
+-			 * or one with specific vnops implemented */
+-			capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = 0;
++			/* Keep VOL_CAP_INT_ATTRLIST enabled: vfs_attrlist only auto-adds it when !VFSATTR_ALL_SUPPORTED,
++			 * so clearing it here makes CoreFoundation/LaunchServices see ATTRLIST unsupported when querying
++			 * ATTR_VOL_CAPABILITIES alone, causing warm-boot volume validation to prune /Applications bundles. */
++			capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_ATTRLIST;
+ 
+ 			capabilities.valid[VOL_CAPABILITIES_INTERFACES] &=
+-			    ~(VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_READDIRATTR | VOL_CAP_INT_EXCHANGEDATA |
++			    ~(VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_READDIRATTR | VOL_CAP_INT_EXCHANGEDATA |
+ 			    VOL_CAP_INT_COPYFILE | VOL_CAP_INT_ALLOCATE | VOL_CAP_INT_VOL_RENAME | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK);
++			capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_ATTRLIST;
+ 		}
  	}
  
  	if (VFSATTR_IS_ACTIVE(vfap, f_create_time)) {
@@ -279,7 +315,7 @@ index 4466a64..7b72237 100644
  	}
  
  	if (VFSATTR_IS_ACTIVE(vfap, f_access_time)) {
-@@ -493,17 +498,43 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+@@ -493,17 +512,53 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
  		VFSATTR_SET_SUPPORTED(vfap, f_capabilities);
  	}
  
@@ -309,23 +345,33 @@ index 4466a64..7b72237 100644
 +		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
 +	}
 +
++	if (VFSATTR_IS_ACTIVE(vfap, f_signature)) {
++		VFSATTR_RETURN(vfap, f_signature,
++		    (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_signature)) ? vfa.f_signature : 0x4244u);
++	}
++
  	if (VFSATTR_IS_ACTIVE(vfap, f_attributes)) {
  		vol_attributes_attr_t * volattr = &vfap->f_attributes;
++		const attrgroup_t vmask = ATTR_VOL_FSTYPE | ATTR_VOL_SIGNATURE | ATTR_VOL_SIZE |
++		    ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL | ATTR_VOL_SPACEUSED | ATTR_VOL_IOBLOCKSIZE |
++		    ATTR_VOL_CREATETIME | ATTR_VOL_MODIFYTIME | ATTR_VOL_MOUNTPOINT | ATTR_VOL_NAME |
++		    ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID |
++		    ATTR_VOL_ATTRIBUTES | ATTR_VOL_INFO;
  
  		volattr->validattr.commonattr = 0;
 -		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
-+		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = vmask;
  		volattr->validattr.dirattr    = 0;
  		volattr->validattr.fileattr   = 0;
  		volattr->validattr.forkattr   = 0;
  
  		volattr->nativeattr.commonattr = 0;
 -		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
-+		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = vmask;
  		volattr->nativeattr.dirattr    = 0;
  		volattr->nativeattr.fileattr   = 0;
  		volattr->nativeattr.forkattr   = 0;
-@@ -542,6 +573,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -542,6 +597,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -390,7 +436,7 @@ index 4466a64..7b72237 100644
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -555,6 +644,7 @@ struct vfsops bindfs_vfsops = {
+@@ -555,6 +668,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
@@ -572,10 +618,10 @@ index 9c57d59..372f8a6 100644
  		int     update_flags = 0;
  
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index e4c5eb7..661043b 100644
+index 131f518..ed2e403 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4399,6 +4399,15 @@ native_sandbox_client_grant(IOUserClient * client)
+@@ -4436,6 +4436,15 @@ native_sandbox_client_grant(IOUserClient * client)
  	return client && client->getProperty("NativeSandboxGrant") == kOSBooleanTrue;
  }
  
@@ -622,19 +668,20 @@ index 7e94031..ef76ea4 100644
  iokit_lookup_ident_port(
  	ipc_port_t      port)
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
-index f91e128..9afef20 100644
+index f91e128..e738d67 100644
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -129,6 +129,8 @@
+@@ -129,6 +129,9 @@
  #include <ipc/ipc_kmsg.h>
  #include <ipc/ipc_policy.h>
  #include <ipc/ipc_port.h>
 +
++#include <string.h>
 +extern boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
  #include <ipc/ipc_voucher.h>
  #include <kern/sync_sema.h>
  #include <kern/work_interval.h>
-@@ -588,10 +590,13 @@ ipc_kobject_server_internal(
+@@ -588,14 +591,30 @@ ipc_kobject_server_internal(
  	int idx = ptr->kobjidx;
  	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
  
@@ -650,3 +697,20 @@ index f91e128..9afef20 100644
  		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
  		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
  		    request_msgh_id, idx);
+ 		if (kr != KERN_SUCCESS) {
++			extern void proc_selfname(char *buf, int size);
++			static uint32_t houji_kobj_deny = 0;
++			if (houji_kobj_deny < 24u) {
++				char kname[32];
++				kname[0] = '\0';
++				proc_selfname(kname, (int)sizeof(kname));
++				if (strcmp(kname, "configd") == 0 || strcmp(kname, "wifid") == 0 ||
++				    strcmp(kname, "Preferences") == 0) {
++					uint32_t seq = os_atomic_inc_orig(&houji_kobj_deny, relaxed) + 1u;
++					printf("HOUJI-KOBJ-DENY #%u (%s): msgh=%d idx=%d kr=0x%x\n",
++					    seq, kname, (int)request_msgh_id, idx, (unsigned)kr);
++				}
++			}
+ 			ipc_kobject_set_reply_error_status(reply, kr);
+ 			goto skip_kobjcall;
+ 		}

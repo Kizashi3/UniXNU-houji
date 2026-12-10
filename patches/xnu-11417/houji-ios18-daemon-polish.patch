@@ -1,7 +1,7 @@
 iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..b67a570 100644
+index 64cb18e..d86eba9 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -6103,6 +6103,14 @@ exec_extract_strings(struct image_params *imgp)
@@ -19,7 +19,7 @@ index 64cb18e..b67a570 100644
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7885,197 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7885,208 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -128,7 +128,18 @@ index 64cb18e..b67a570 100644
 +			    "\t<key>WaitStackTimeout</key><real>5</real>\n"
 +			    "</dict></plist>\n";
 +			vfs_context_t ctx = vfs_context_current();
-+			(void)native_gpu_addon_parents(p, scratch, "/private/var/preferences/SystemConfiguration/.keep");
++			if (!native_gpu_addon_parents(p, scratch, "/private/var/preferences/SystemConfiguration/.keep")) {
++				vnode_t scvp = NULLVP;
++				if (!vnode_lookup("/private/var/preferences/SystemConfiguration", VNODE_LOOKUP_NOFOLLOW, &scvp, ctx)) {
++					struct vnode_attr scva;
++					VATTR_INIT(&scva);
++					VATTR_SET(&scva, va_uid, 0);
++					VATTR_SET(&scva, va_gid, 0);
++					VATTR_SET(&scva, va_mode, 0755);
++					(void)vnode_setattr(scvp, &scva, ctx);
++					vnode_put(scvp);
++				}
++			}
 +			int perr = native_gpu_addon_parents(p, scratch, ifn_plist);
 +			int werr = perr ? perr : native_gpu_addon_write(ifn_plist, (const uint8_t *)ifn_xml,
 +			    sizeof(ifn_xml) - 1, 0644, ctx);
@@ -217,7 +228,7 @@ index 64cb18e..b67a570 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8262,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8273,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -254,7 +265,7 @@ index 64cb18e..b67a570 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8418,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8429,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -332,7 +343,7 @@ index 64cb18e..b67a570 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8525,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8536,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -350,7 +361,7 @@ index 64cb18e..b67a570 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8558,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8569,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -415,11 +426,134 @@ index 64cb18e..b67a570 100644
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index d5d5b16..3e59924 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1503,6 +1503,9 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	bool proc_exiting = false;
+ 
+ #if DEVELOPMENT || DEBUG
++	if (strcmp(p->p_comm, "configd") == 0 || strcmp(p->p_comm, "wifid") == 0) {
++		printf("HOUJI-NET-EXIT: %s pid=%d rv=0x%x\n", p->p_comm, proc_pid(p), rv);
++	}
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+ 	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 33c60ea..cdd3f23 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4750,7 +4750,28 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 		}
+ 	}
+ 
++	char houji_cfgd_path[128];
++	uint32_t houji_cfgd_seq = 0;
++	if (p != NULL && strcmp(p->p_comm, "configd") == 0) {
++		static uint32_t houji_cfgd_opens = 0;
++		uint32_t cur_seq = os_atomic_load(&houji_cfgd_opens, relaxed);
++		if (cur_seq < 48u) {
++			houji_cfgd_path[0] = '\0';
++			size_t cpy = 0;
++			if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++				(void)copyinstr(ndp->ni_dirp, houji_cfgd_path, sizeof(houji_cfgd_path), &cpy);
++			} else if (ndp->ni_dirp) {
++				(void)copystr(CAST_DOWN(void *, ndp->ni_dirp), houji_cfgd_path, sizeof(houji_cfgd_path), &cpy);
++			}
++			houji_cfgd_path[sizeof(houji_cfgd_path) - 1] = '\0';
++			houji_cfgd_seq = os_atomic_inc_orig(&houji_cfgd_opens, relaxed) + 1u;
++		}
++	}
+ 	if ((error = vn_open_auth(ndp, &flags, vap, authvp))) {
++		if (houji_cfgd_seq > 0 && houji_cfgd_seq <= 48u) {
++			printf("HOUJI-CFGD-OPEN #%u: err=%d flags=0x%x path=%s\n",
++			    houji_cfgd_seq, error, uflags, houji_cfgd_path);
++		}
+ 		if (authvp != NULLVP) {
+ 			vnode_put(authvp);
+ 		}
+@@ -4766,6 +4787,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 		fp_free(p, indx, fp);
+ 		return error;
+ 	}
++	if (houji_cfgd_seq > 0 && houji_cfgd_seq <= 48u) {
++		printf("HOUJI-CFGD-OPEN #%u: err=0 flags=0x%x path=%s\n",
++		    houji_cfgd_seq, uflags, houji_cfgd_path);
++	}
+ 
+ 	if (authvp != NULLVP) {
+ 		vnode_put(authvp);
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 6101a44..e4c5eb7 100644
+index 6101a44..131f518 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4222,6 +4222,7 @@ is_io_registry_entry_get_parent_iterator(
+@@ -2879,6 +2879,7 @@ is_io_service_get_matching_service_bin(
+ 	return internal_io_service_get_matching_service(main_port, matching, matchingCnt, service);
+ }
+ 
++extern "C" void proc_selfname(char * buf, int size);
+ static kern_return_t
+ internal_io_service_add_notification(
+ 	mach_port_t main_port,
+@@ -2968,6 +2969,18 @@ internal_io_service_add_notification(
+ 	if (sym) {
+ 		sym->release();
+ 	}
++	{
++		static uint32_t houji_cfgd_match = 0;
++		if (houji_cfgd_match < 16u) {
++			char cname[32] = {};
++			proc_selfname(cname, (int)sizeof(cname));
++			if (strcmp(cname, "configd") == 0) {
++				uint32_t seq = __atomic_fetch_add(&houji_cfgd_match, 1u, __ATOMIC_RELAXED) + 1u;
++				IOLog("HOUJI-CFGD-MATCH #%u: type=%s err=0x%x\n",
++				    seq, notification_type, (unsigned)err);
++			}
++		}
++	}
+ 	if (obj) {
+ 		obj->release();
+ 	}
+@@ -3207,6 +3220,18 @@ internal_io_service_add_interest_notification(
+ 		userNotify->release();
+ 		userNotify = NULL;
+ 	}
++	{
++		static uint32_t houji_cfgd_int = 0;
++		if (houji_cfgd_int < 16u) {
++			char cname[32] = {};
++			proc_selfname(cname, (int)sizeof(cname));
++			if (strcmp(cname, "configd") == 0) {
++				uint32_t seq = __atomic_fetch_add(&houji_cfgd_int, 1u, __ATOMIC_RELAXED) + 1u;
++				IOLog("HOUJI-CFGD-INT #%u: svc=%s interest=%s err=0x%x\n",
++				    seq, service->getMetaClass()->getClassName(), type_of_interest, (unsigned)err);
++			}
++		}
++	}
+ 
+ 	return err;
+ }
+@@ -3404,6 +3429,18 @@ is_io_registry_entry_from_path(
+ 		OSSafeReleaseNULL(objects[1]);
+ 	}
+ 
++	{
++		static uint32_t houji_cfgd_io = 0;
++		if (houji_cfgd_io < 16u) {
++			char cname[32] = {};
++			proc_selfname(cname, (int)sizeof(cname));
++			if (strcmp(cname, "configd") == 0) {
++				uint32_t seq = __atomic_fetch_add(&houji_cfgd_io, 1u, __ATOMIC_RELAXED) + 1u;
++				IOLog("HOUJI-CFGD-PATH #%u: path=%s entry=%s\n",
++				    seq, path, entry ? entry->getMetaClass()->getClassName() : "NULL");
++			}
++		}
++	}
+ 	*registry_entry = entry;
+ 
+ 	return kIOReturnSuccess;
+@@ -4222,6 +4259,7 @@ is_io_registry_entry_get_parent_iterator(
  }
  
  /* Routine io_service_get_busy_state */
@@ -427,7 +561,7 @@ index 6101a44..e4c5eb7 100644
  kern_return_t
  is_io_service_get_busy_state(
  	io_object_t _service,
-@@ -4229,7 +4230,17 @@ is_io_service_get_busy_state(
+@@ -4229,7 +4267,17 @@ is_io_service_get_busy_state(
  {
  	CHECK( IOService, _service, service );
  
@@ -446,7 +580,7 @@ index 6101a44..e4c5eb7 100644
  
  	return kIOReturnSuccess;
  }
-@@ -4417,6 +4428,16 @@ is_io_service_open_extended(
+@@ -4417,6 +4465,16 @@ is_io_service_open_extended(
  
  #if CONFIG_MACF
  	if (!native_sandbox_grant(service) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
@@ -463,7 +597,7 @@ index 6101a44..e4c5eb7 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -4620,6 +4641,19 @@ is_io_service_open_extended(
+@@ -4620,6 +4678,19 @@ is_io_service_open_extended(
  		}
  	}while (false);
  
