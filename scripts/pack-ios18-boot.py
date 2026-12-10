@@ -26,7 +26,7 @@ COMMON_ARGS = (
     "vsync=120 fb-gpu=1 dpu-scanout=2 houji-dpu-scanout=1 houji-native-touch=1 "
     "houji-touchprobe=1 houji-panel-power=1 houji-pmic-buttons=1 houji-battery-mode=2 "
     "nx769j-gpu=11 nx769j-gpu-zap=1 gpu-addon=1 pgz=0 -no_vnode_jetsam houji-bootui=1 "
-    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=1"
+    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=1 usb=1 houji-usb3-off=0 aks-sls=3"
 )
 
 
@@ -73,6 +73,9 @@ def main():
     print(f"=== [1/5] XnuPrelink prelink emit ({args.tag}) ===", flush=True)
     prof = tomllib.load((args.repo / "profiles/os/ios-18.6.2-22G100/profile.toml").open("rb"))
     roots = prof.get("prelink", {}).get("roots") or prof["kernel"]["prelink"]["roots"]
+    for req_usb in ("com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux"):
+        if req_usb not in roots:
+            raise SystemExit(f"ABORT: profile.toml missing required USB prelink root: {req_usb}")
     cmd1 = [
         sys.executable, str(args.work / "XnuPrelink/emit_prelink.py"),
         "--kernel", str(mach),
@@ -133,7 +136,7 @@ def main():
             "--fd", str(args.darwinboot / "SILICIUM_UEFI-arm64e.fd"),
             "--dtb", str(args.darwinboot / "houji.dtb"),
             "--kernel", str(k_final),
-            "--adt", str(args.adt or (args.work / "houji-ios18-run57.adt")),
+            "--adt", str(args.adt or (args.work / "houji-ios18-run79.adt")),
             "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-pr71-kb18v9.bundle")),
             "--data-ramdisk", str(args.work / "data-22G100-100g.dbr"),
             "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-nativemetal-pr71-wp7600-7565-kb18v9.gpuaddon")),
