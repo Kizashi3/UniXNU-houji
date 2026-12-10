@@ -55,6 +55,8 @@ uint32_t gCpuDvfsActive = 0;
 uint64_t gTouchTime = 0;
 uint64_t gTouchBurstTime = 0;
 uint64_t gDisplayWaitTime = 0;
+uint64_t gDispWaitLastAbs = 0;
+uint32_t gDispWaitFastStreak = 0;
 
 uint64_t
 nowNs()
@@ -654,7 +656,7 @@ worker(void *, wait_result_t)
 		idle[c] = houji_cpu_idle_mach((int)c);
 	}
 	uint64_t submits = houji_gpu_submit_activity();
-	unsigned recent = 0;
+	uint64_t lastSubNs = 0;
 	unsigned quiet[kDomains] = {};
 	unsigned ewmaBusy[kDomains] = {};
 	uint8_t highStreak[kDomains] = {};
@@ -687,10 +689,19 @@ worker(void *, wait_result_t)
 		absolutetime_to_nanoseconds(now, &curNs);
 
 		const uint64_t nextSubmits = houji_gpu_submit_activity();
-		recent = ((recent << 1) | (nextSubmits != submits ? 1u : 0u)) & 15u;
+		const uint64_t dSubmits = (nextSubmits >= submits) ? (nextSubmits - submits) : 0ULL;
 		submits = nextSubmits;
-		if (__builtin_popcount(recent) >= 2) {
+		// boot67: Only treat >=22 Hz submit bursts (dSubmits>=2 or consecutive submits <45 ms apart)
+		// as active framing so 10 Hz Home Screen Clock icon ticks (100 ms apart) drop to 364 MHz L3 + ddr=0!
+		if (dSubmits >= 2ULL) {
+			lastSubNs = curNs;
 			frameUntilNs = curNs + 120000000ULL;
+		} else if (dSubmits == 1ULL) {
+			const uint64_t subGapNs = lastSubNs ? (curNs - lastSubNs) : kU64Max;
+			lastSubNs = curNs;
+			if (subGapNs < 45000000ULL) {
+				frameUntilNs = curNs + 120000000ULL;
+			}
 		}
 		const bool framing = curNs < frameUntilNs;
 
@@ -1499,7 +1510,7 @@ worker(void *, wait_result_t)
 			 * 300 us IFPC GX power-collapse + 74-reg pwrup replay; release after ~60 ms quiet so
 			 * idle drops cleanly back to 231 MHz + bw=0 + IFPC with zero idle power penalty. */
 			const bool wantIfpcHold = !blank &&
-			    (hadSubmit || queued != 0u || touchActive || dispWaitActive || busyPermille >= 30u || wake != 0u || policy.quiet < 6u);
+			    (realWork || queued != 0u || touchActive || dispWaitActive || busyPermille >= 30u || wake != 0u || (ifpcHeld && policy.quiet < 5u));
 			if (wantIfpcHold && !ifpcHeld) {
 				ifpcHeld = nx769j_gpu::gpuIfpcHoldAcquire();
 			} else if (!wantIfpcHold && ifpcHeld) {
@@ -1617,6 +1628,34 @@ void
 houji_dvfs_display_wait(void)
 {
 	const uint64_t now = mach_absolute_time();
+	uint64_t lastObs = __atomic_load_n(&gDispWaitLastAbs, __ATOMIC_RELAXED);
+	while (now > lastObs &&
+	    !__atomic_compare_exchange_n(&gDispWaitLastAbs, &lastObs, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	if (now <= lastObs) {
+		return;
+	}
+	uint64_t obsGapNs = kU64Max;
+	if (lastObs) {
+		absolutetime_to_nanoseconds(now - lastObs, &obsGapNs);
+	}
+	// boot67: Ignore isolated <=15 Hz idle ticks (e.g. Home Screen Clock icon at 10 Hz / 100 ms)
+	// so idle stays at 231 MHz + bw=0 + IFPC + 364 MHz L3 + ddr=0. Only wake GPU on touch (<300 ms)
+	// or consecutive display fence waits <45 ms apart (>=22 Hz real animation/scroll/video).
+	uint32_t streak = 0u;
+	if (obsGapNs < 45000000ULL) {
+		streak = __atomic_add_fetch(&gDispWaitFastStreak, 1u, __ATOMIC_RELAXED);
+	} else {
+		__atomic_store_n(&gDispWaitFastStreak, 0u, __ATOMIC_RELAXED);
+	}
+	const uint64_t touchAbs = __atomic_load_n(&gTouchTime, __ATOMIC_RELAXED);
+	uint64_t touchAgeNs = kU64Max;
+	if (touchAbs && now >= touchAbs) {
+		absolutetime_to_nanoseconds(now - touchAbs, &touchAgeNs);
+	}
+	if (touchAgeNs >= 300000000ULL && streak == 0u) {
+		return;
+	}
 	uint64_t prev = __atomic_load_n(&gDisplayWaitTime, __ATOMIC_RELAXED);
 	while (now > prev &&
 	    !__atomic_compare_exchange_n(&gDisplayWaitTime, &prev, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -1624,14 +1663,11 @@ houji_dvfs_display_wait(void)
 	if (now <= prev) {
 		return;
 	}
-	uint64_t gapNs = 0;
+	uint64_t gapNs = kU64Max;
 	if (prev) {
 		absolutetime_to_nanoseconds(now - prev, &gapNs);
 	}
 	if (!prev || gapNs >= 2000000ULL) {
-		// boot66: Wake ONLY GpuDvfs on 120 Hz display fence wait. Waking CpuDvfs every 8 ms
-		// shrinks its busy sampling window and causes 400+/10s CPU/L3 frequency thrashing;
-		// CpuDvfs wakes instantaneously on houji_dvfs_touch() above.
 		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
 			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);

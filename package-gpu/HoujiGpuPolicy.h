@@ -118,42 +118,42 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	uint64_t need = (load >= 420u) ? (curKhz * load / 480ULL) : (curKhz * load / 580ULL);
 	if (busy >= 800u || (queued >= 2u && busy >= 650u)) {
 		need = houjiGpuOppFreqKhz(cap);
-	} else if (busy >= 600u) {
-		uint64_t burst = curKhz * 4ULL / 3ULL;
-		if (burst < 720000ULL) {
-			burst = 720000ULL;
-		}
+	} else if (busy >= 450u) {
+		/* boot67: Heavy blur / 3D / multi-pass 120 Hz frame -> jump straight to 840..903 MHz headroom. */
+		uint64_t burst = (busy >= 550u) ? 903000ULL : 840000ULL;
 		if (need < burst) {
 			need = burst;
 		}
 	}
-	if (queued >= 2u && busy >= 400u) {
+	if (queued >= 2u && busy >= 350u) {
 		need = need * 5ULL / 4ULL;
 	}
 	unsigned want = houjiGpuAtLeast(need, cap);
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		floor = houjiGpuAtLeast(578000ULL, cap);
+		/* boot67: Frame-1 120 Hz touch floor (770 MHz -> ~5.4 ms Settings HW time, zero cold-start drops). */
+		floor = houjiGpuAtLeast(770000ULL, cap);
 		p->reason = 2u;
 	} else if (active && busy >= 220u) {
 		/* Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations. */
-		floor = houjiGpuAtLeast(busy >= 350u ? 578000ULL : 500000ULL, cap);
+		floor = houjiGpuAtLeast(busy >= 350u ? 770000ULL : 629000ULL, cap);
 		p->reason = 5u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast(578000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(770000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
 		p->reason = 7u;
 	}
 	if (wake & 1u) {
+		/* boot67: DPU is stalled on GPU fence during >=22 Hz animation; boost immediately to 770..903 MHz. */
 		uint64_t khz = curKhz * 3ULL / 2ULL;
-		if (khz < 578000ULL) {
-			khz = 578000ULL;
-		} else if (khz > 680000ULL) {
-			khz = 680000ULL;
+		if (khz < 770000ULL) {
+			khz = 770000ULL;
+		} else if (khz > 903000ULL) {
+			khz = 903000ULL;
 		}
 		const unsigned f = houjiGpuAtLeast(khz, cap);
 		if (f > floor) {
