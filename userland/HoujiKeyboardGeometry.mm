@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + InputUI stall profiler.
+// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + app CPU-spin/stall stack profiler.
 // Ported from hardware-verified iOS 16 UnifiedKeyboardGeometry.mm (SniperGER/ReScale2):
 // adapts portrait keyboard width from donor iPhone15,2 (375/393pt) to native houji 1200x2670@3x (400x890pt).
 #import <Foundation/Foundation.h>
@@ -85,10 +85,8 @@ SEL gTraitsWidthSelector = nullptr;
 SendEventMethod gSendEventOriginal = nullptr;
 
 unsigned gReportCount = 0;
-unsigned gTraitsReportCount = 0;
 thread_local bool gInGeometry = false;
 
-// InputUI-only latency profiler state
 mach_timebase_info_data_t gTimebase = {1, 1};
 std::atomic<uint32_t> gEventCount{0};
 std::atomic<uint32_t> gSlowEventLogs{0};
@@ -97,8 +95,6 @@ std::atomic<uint32_t> gPingSeq{0};
 std::atomic<uint32_t> gPongSeq{0};
 std::atomic<uint32_t> gStallCount{0};
 thread_act_t gMainMachThread = MACH_PORT_NULL;
-uintptr_t gMainStackTop = 0;
-uintptr_t gMainStackBottom = 0;
 bool gWatchdogStarted = false;
 
 uint64_t ticksToMs(uint64_t ticks) {
@@ -157,16 +153,12 @@ CGSize adjustedSize(id receiver, SEL selector, NSInteger orientation, CGSize ori
             width >= 300.0 && width <= 400.0) {
             result.width = width;
         }
-        if (gReportCount++ < 3) {
-            report(@"KB18 %s(%d) %s %.0fx%.0f->%.0fx%.0f tgt=%d",
-                getprogname(), getpid(), sel_getName(selector),
-                original.width, original.height, result.width, result.height, (int)target);
+        if (gReportCount++ < 1) {
+            report(@"KB18 %s(%d) %.0fx%.0f->%.0fx%.0f",
+                getprogname(), getpid(), original.width, original.height, result.width, result.height);
         }
     } @catch (NSException *ex) {
         result = original;
-        if (gReportCount++ < 3) {
-            report(@"KB18 %s(%d) exc %@", getprogname(), getpid(), ex.name);
-        }
     }
     gInGeometry = false;
     return result;
@@ -194,10 +186,6 @@ CGFloat traitsWidthReplacement(id receiver, SEL selector) {
         if (target && std::isfinite(orig) && orig >= 370.0 && orig <= 435.0) {
             result = bounds.size.width;
         }
-        if (gTraitsReportCount++ < 2) {
-            report(@"KB18-TR %s(%d) w=%.0f->%.0f tgt=%d",
-                getprogname(), getpid(), orig, result, (int)target);
-        }
     } @catch (NSException *ex) {
         result = orig;
     }
@@ -214,7 +202,7 @@ void sendEventReplacement(id receiver, SEL selector, id event) {
     const uint32_t cnt = gEventCount.fetch_add(1, std::memory_order_relaxed) + 1;
     uint32_t prevMax = gMaxEventMs.load(std::memory_order_relaxed);
     while (dtMs > prevMax && !gMaxEventMs.compare_exchange_weak(prevMax, (uint32_t)dtMs, std::memory_order_relaxed)) {}
-    if (cnt <= 4 || (dtMs >= 40 && gSlowEventLogs.fetch_add(1, std::memory_order_relaxed) < 16)) {
+    if (dtMs >= 60 && gSlowEventLogs.fetch_add(1, std::memory_order_relaxed) < 6) {
         char buf[160];
         snprintf(buf, sizeof(buf), "KB18-EV %s(%d) #%u dt=%llums max=%ums",
             getprogname(), getpid(), cnt, (unsigned long long)dtMs,
@@ -244,22 +232,28 @@ void formatSym(uintptr_t addr, char *out, size_t outsz) {
     }
 }
 
-void sampleMainThreadStall(uint64_t stallMs) {
-    if (gMainMachThread == MACH_PORT_NULL) return;
-    uintptr_t frames[6] = {};
+void sampleThreadStack(thread_act_t targetTh, const char *kind, uint64_t metricMs) {
+    if (targetTh == MACH_PORT_NULL) return;
+    uintptr_t frames[8] = {};
     unsigned nframes = 0;
 
-    if (thread_suspend(gMainMachThread) == KERN_SUCCESS) {
+    if (thread_suspend(targetTh) == KERN_SUCCESS) {
         arm_thread_state64_t st = {};
         mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-        if (thread_get_state(gMainMachThread, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+        if (thread_get_state(targetTh, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
             uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
             uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
             uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
             frames[nframes++] = pc;
             if (lr && lr != pc) frames[nframes++] = lr;
-            while (nframes < 6 && fp >= gMainStackBottom && fp + 16 <= gMainStackTop && (fp & 7) == 0) {
-                const uintptr_t *pair = (const uintptr_t *)fp;
+            while (nframes < 8 && fp >= 0x100000000ULL && (fp & 7) == 0) {
+                uintptr_t pair[2] = {0, 0};
+                vm_size_t outSz = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(pair),
+                                      (vm_address_t)pair, &outSz) != KERN_SUCCESS ||
+                    outSz != sizeof(pair)) {
+                    break;
+                }
                 uintptr_t nextFp = pair[0];
                 uintptr_t ret = pair[1];
 #if __has_feature(ptrauth_calls)
@@ -267,65 +261,64 @@ void sampleMainThreadStall(uint64_t stallMs) {
 #endif
                 if (!ret) break;
                 frames[nframes++] = ret;
-                if (nextFp <= fp || nextFp >= gMainStackTop) break;
+                if (nextFp <= fp || (nextFp - fp) > (1ULL << 20)) break;
                 fp = nextFp;
             }
         }
-        (void)thread_resume(gMainMachThread);
+        (void)thread_resume(targetTh);
     }
 
-    char s0[56] = "-", s1[56] = "-", s2[56] = "-", s3[56] = "-";
+    char s0[64] = "-", s1[64] = "-", s2[64] = "-";
     if (nframes > 0) formatSym(frames[0], s0, sizeof(s0));
     if (nframes > 1) formatSym(frames[1], s1, sizeof(s1));
     if (nframes > 2) formatSym(frames[2], s2, sizeof(s2));
-    if (nframes > 3) formatSym(frames[3], s3, sizeof(s3));
 
     char buf[236];
-    snprintf(buf, sizeof(buf), "KB18-STALL(%d) %llums %s | %s | %s",
-        getpid(), (unsigned long long)stallMs, s0, s1, s2);
+    snprintf(buf, sizeof(buf), "KB18-%s %s(%d) %llums %s | %s | %s",
+        kind, getprogname(), getpid(), (unsigned long long)metricMs, s0, s1, s2);
     kbLogC(buf);
+
     if (nframes > 3) {
-        char s4[56] = "-", s5[56] = "-";
+        char s3[64] = "-", s4[64] = "-", s5[64] = "-";
+        if (nframes > 3) formatSym(frames[3], s3, sizeof(s3));
         if (nframes > 4) formatSym(frames[4], s4, sizeof(s4));
         if (nframes > 5) formatSym(frames[5], s5, sizeof(s5));
-        snprintf(buf, sizeof(buf), "KB18-STALL2(%d) %s | %s | %s", getpid(), s3, s4, s5);
+        snprintf(buf, sizeof(buf), "KB18-%s2 %s(%d) %s | %s | %s",
+            kind, getprogname(), getpid(), s3, s4, s5);
+        kbLogC(buf);
+    }
+    if (nframes > 6) {
+        char s6[64] = "-", s7[64] = "-";
+        if (nframes > 6) formatSym(frames[6], s6, sizeof(s6));
+        if (nframes > 7) formatSym(frames[7], s7, sizeof(s7));
+        snprintf(buf, sizeof(buf), "KB18-%s3 %s(%d) %s | %s",
+            kind, getprogname(), getpid(), s6, s7);
         kbLogC(buf);
     }
 }
 
-void *inputUIWatchdogThread(void *) {
-    const uint64_t startTicks = mach_continuous_time();
-    bool sent4s = false, sent10s = false;
+struct ThreadCpuSample {
+    thread_act_t th;
+    uint64_t ms;
+};
+
+void *appProfilerThread(void *) {
+    const thread_act_t selfTh = mach_thread_self();
+    ThreadCpuSample prev[64] = {};
+    unsigned prevCount = 0;
+
     uint32_t stallDumps = 0;
-    uint64_t lastDumpTicks = 0;
+    uint32_t hotDumps = 0;
+    uint64_t lastStallDump = 0;
+    uint64_t lastHotDump = 0;
     uint64_t pendingSince = 0;
     uint32_t pendingSeq = 0;
 
     for (int iter = 0; iter < 600; iter++) {
-        usleep(150000); // 150ms
+        usleep(250000); // 250ms
         const uint64_t now = mach_continuous_time();
-        const uint64_t aliveMs = ticksToMs(now - startTicks);
 
-        if (!sent4s && aliveMs >= 4000) {
-            sent4s = true;
-            char buf[160];
-            snprintf(buf, sizeof(buf), "KB18-HB InputUI(%d) +4s ev=%u maxEv=%ums stalls=%u",
-                getpid(), gEventCount.load(std::memory_order_relaxed),
-                gMaxEventMs.load(std::memory_order_relaxed),
-                gStallCount.load(std::memory_order_relaxed));
-            kbLogC(buf);
-            kbTopCpu("iui4s");
-        } else if (!sent10s && aliveMs >= 10000) {
-            sent10s = true;
-            char buf[160];
-            snprintf(buf, sizeof(buf), "KB18-HB InputUI(%d) +10s ev=%u maxEv=%ums stalls=%u",
-                getpid(), gEventCount.load(std::memory_order_relaxed),
-                gMaxEventMs.load(std::memory_order_relaxed),
-                gStallCount.load(std::memory_order_relaxed));
-            kbLogC(buf);
-            kbTopCpu("iui10s");
-        }
-
+        // 1. Main-thread stall detection
         const uint32_t pong = gPongSeq.load(std::memory_order_acquire);
         if (pendingSeq == 0 || pong >= pendingSeq) {
             pendingSeq = gPingSeq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -336,23 +329,87 @@ void *inputUIWatchdogThread(void *) {
             });
         } else {
             const uint64_t stallMs = ticksToMs(now - pendingSince);
-            if (stallMs >= 250) {
+            if (stallMs >= 300) {
                 gStallCount.fetch_add(1, std::memory_order_relaxed);
-                if (stallDumps < 12 && (lastDumpTicks == 0 || ticksToMs(now - lastDumpTicks) >= 1000)) {
-                    lastDumpTicks = now;
+                if (stallDumps < 6 && (lastStallDump == 0 || ticksToMs(now - lastStallDump) >= 2000)) {
+                    lastStallDump = now;
                     stallDumps++;
-                    sampleMainThreadStall(stallMs);
-                    if (stallDumps <= 2) {
-                        kbTopCpu("stall");
-                    }
+                    sampleThreadStack(gMainMachThread, "STALL", stallMs);
+                    if (stallDumps == 1) kbTopCpu("stall");
                 }
             }
         }
+
+        // 2. Every 500ms: find any hot thread burning >= 200ms CPU in 500ms (>=40% core)
+        if ((iter & 1) == 1 && hotDumps < 8) {
+            thread_act_array_t list = nullptr;
+            mach_msg_type_number_t count = 0;
+            if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS && list) {
+                ThreadCpuSample cur[64] = {};
+                unsigned curCount = 0;
+                thread_act_t hotTh = MACH_PORT_NULL;
+                uint64_t hotDelta = 0;
+                bool hotIsMain = false;
+
+                for (mach_msg_type_number_t i = 0; i < count; i++) {
+                    thread_act_t th = list[i];
+                    if (th == selfTh) continue;
+                    thread_basic_info_data_t bi = {};
+                    mach_msg_type_number_t bicnt = THREAD_BASIC_INFO_COUNT;
+                    if (thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&bi, &bicnt) != KERN_SUCCESS) {
+                        continue;
+                    }
+                    const uint64_t totMs =
+                        (uint64_t)bi.user_time.seconds * 1000ULL + bi.user_time.microseconds / 1000ULL +
+                        (uint64_t)bi.system_time.seconds * 1000ULL + bi.system_time.microseconds / 1000ULL;
+                    if (curCount < 64) {
+                        cur[curCount++] = {th, totMs};
+                    }
+                    for (unsigned p = 0; p < prevCount; p++) {
+                        if (prev[p].th == th && totMs > prev[p].ms) {
+                            const uint64_t d = totMs - prev[p].ms;
+                            if (d > hotDelta) {
+                                hotDelta = d;
+                                hotTh = th;
+                                hotIsMain = (th == gMainMachThread);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (hotTh != MACH_PORT_NULL && hotDelta >= 200 &&
+                    (lastHotDump == 0 || ticksToMs(now - lastHotDump) >= 2000)) {
+                    lastHotDump = now;
+                    hotDumps++;
+                    sampleThreadStack(hotTh, hotIsMain ? "HOTM" : "HOTW", hotDelta);
+                    if (hotDumps == 1) kbTopCpu("hot");
+                }
+
+                memcpy(prev, cur, curCount * sizeof(ThreadCpuSample));
+                prevCount = curCount;
+
+                for (mach_msg_type_number_t i = 0; i < count; i++) {
+                    mach_port_deallocate(mach_task_self(), list[i]);
+                }
+                vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_act_t));
+            }
+        }
     }
+    mach_port_deallocate(mach_task_self(), selfTh);
     return nullptr;
 }
 
-void installInputUIProfiler() {
+bool shouldProfileProcess(const char *proc) {
+    if (!proc) return false;
+    return strcmp(proc, "Preferences") == 0 ||
+           strcmp(proc, "MobileNotes") == 0 ||
+           strcmp(proc, "Reminders") == 0 ||
+           strcmp(proc, "MobileSafari") == 0 ||
+           strcmp(proc, "InputUI") == 0;
+}
+
+void installAppProfiler() {
     if (gWatchdogStarted) return;
     gWatchdogStarted = true;
     mach_timebase_info(&gTimebase);
@@ -368,21 +425,13 @@ void installInputUIProfiler() {
         }
     }
 
-    pthread_t self = pthread_self();
-    gMainMachThread = pthread_mach_thread_np(self);
-    gMainStackTop = (uintptr_t)pthread_get_stackaddr_np(self);
-    const size_t stackSz = pthread_get_stacksize_np(self);
-    gMainStackBottom = (gMainStackTop > stackSz) ? (gMainStackTop - stackSz) : 0;
+    gMainMachThread = pthread_mach_thread_np(pthread_self());
 
     pthread_t th = nullptr;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, inputUIWatchdogThread, nullptr) == 0) {
-        report(@"KB18-PROF InputUI(%d) evHook=%d stack=%lx..%lx",
-            getpid(), gSendEventOriginal != nullptr,
-            (unsigned long)gMainStackBottom, (unsigned long)gMainStackTop);
-    }
+    (void)pthread_create(&th, &attr, appProfilerThread, nullptr);
     pthread_attr_destroy(&attr);
 }
 
@@ -425,11 +474,9 @@ void installHooks() {
     }
 
     const char *proc = getprogname();
-    report(@"KB18-INIT %s(%d) sz=%d pad=%d tr=%d",
-        proc ? proc : "?", getpid(), hookedSize, gPaddingOriginal != nullptr, hookedTraits);
-
-    if (proc && strcmp(proc, "InputUI") == 0) {
-        installInputUIProfiler();
+    if (shouldProfileProcess(proc)) {
+        installAppProfiler();
+        report(@"KB18-INIT %s(%d) sz=%d tr=%d prof=1", proc, getpid(), hookedSize, hookedTraits);
     }
 }
 

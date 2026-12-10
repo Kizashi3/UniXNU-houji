@@ -1,0 +1,55 @@
+name: houji-kb-dylib
+
+on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+    paths:
+      - 'userland/HoujiKeyboardGeometry.mm'
+      - '.github/workflows/houji-kb-dylib.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-dylib:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+      - name: Build & 4K-sign HoujiKeyboardGeometry.dylib (arm64e iOS 18)
+        run: |
+          mkdir -p out/userland
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang++ \
+            -target arm64e-apple-ios18.0 -isysroot "$IOS_SDK" \
+            -dynamiclib -O2 -fobjc-arc -Wall \
+            -install_name /System/Library/Extensions/HoujiKeyboardGeometry.dylib \
+            userland/HoujiKeyboardGeometry.mm \
+            -lobjc -framework Foundation -framework CoreGraphics \
+            -o out/userland/HoujiKeyboardGeometry.dylib
+          strip -x out/userland/HoujiKeyboardGeometry.dylib
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.HoujiKeyboardGeometry out/userland/HoujiKeyboardGeometry.dylib
+          codesign --verify --strict out/userland/HoujiKeyboardGeometry.dylib
+          CDHASH="$(codesign --display --verbose=4 out/userland/HoujiKeyboardGeometry.dylib 2>&1 | awk -F= '/^CDHash=/{print $2}')"
+          printf '{"cdhash": "%s", "name": "HoujiKeyboardGeometry.dylib"}\n' "$CDHASH" > out/userland/HoujiKeyboardGeometry.trust.json
+          ls -lh out/userland/HoujiKeyboardGeometry.dylib
+          cat out/userland/HoujiKeyboardGeometry.trust.json
+
+      - name: Upload HoujiKeyboardGeometry artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-kb-dylib-${{ github.run_number }}
+          path: out/userland/**
+          retention-days: 3
+          if-no-files-found: error
