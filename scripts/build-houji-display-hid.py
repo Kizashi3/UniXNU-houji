@@ -161,7 +161,8 @@ def main():
         .read_text().strip().rstrip(',')
     )
     sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-    llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    _oc = shutil.which('llvm-objcopy')
+    llvm = Path(_oc).parent if _oc else Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 
     # 1. IOMobileFramebufferLegacy (22G100 arm64e)
     abi_path = DEVICE / 'scripts/data/legacy-display-22G100.json'

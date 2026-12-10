@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import shutil
 import subprocess
 import sys
 
@@ -136,7 +137,8 @@ def main():
         .read_text().strip().rstrip(',')
     )
     sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-    llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    _oc = shutil.which('llvm-objcopy')
+    llvm = Path(_oc).parent if _oc else Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 
     abi_path = DEVICE / 'scripts/data/usb-xdci-22G100.json'
     abi = json.loads(abi_path.read_text())

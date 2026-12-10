@@ -60,6 +60,13 @@ jobs:
           path: NativeMetal
           persist-credentials: false
 
+      - name: Restore cached prebuilt LLVM tools (macOS x86_64)
+        id: llvm-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-tools
+          key: macos-${{ runner.arch }}-llvm19-tools-v1
+
       - name: Select Xcode and install host tools (meson, ninja, mako, pyyaml, bison, flex, llvm, rust)
         run: |
           PREFERRED="/Applications/Xcode_${{ inputs.xcode || '16.4' }}.app/Contents/Developer"
@@ -68,15 +75,27 @@ jobs:
             export DEVELOPER_DIR="$PREFERRED"
           fi
           xcodebuild -version || true
-          brew install ninja bison flex llvm || true
-          LLVM_BIN="$(brew --prefix llvm)/bin"
+          brew install bison || true
           BISON_BIN="$(brew --prefix bison)/bin"
-          FLEX_BIN="$(brew --prefix flex)/bin"
-          echo "$LLVM_BIN" >> "$GITHUB_PATH"
           echo "$BISON_BIN" >> "$GITHUB_PATH"
-          echo "$FLEX_BIN" >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            if [ ! -x "$HOME/llvm-tools/bin/llvm-objcopy" ]; then
+              mkdir -p "$HOME/llvm-tools"
+              curl -fSL --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz | \
+                tar -xJf - --strip-components=1 -C "$HOME/llvm-tools" \
+                  --include='*/bin/llvm-objcopy' --include='*/bin/llvm-nm' \
+                  --include='*/bin/llvm-ar' --include='*/bin/llvm-strip' \
+                  --include='*/bin/llvm-mc' --include='*/bin/llvm-readobj' \
+                  --include='*/lib/*.dylib'
+            fi
+            echo "$HOME/llvm-tools/bin" >> "$GITHUB_PATH"
+          else
+            brew install ninja flex llvm || true
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          fi
           python3 -m venv "$RUNNER_TEMP/mesa-venv"
-          "$RUNNER_TEMP/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
+          "$RUNNER_TEMP/mesa-venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
           echo "$RUNNER_TEMP/mesa-venv/bin" >> "$GITHUB_PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly

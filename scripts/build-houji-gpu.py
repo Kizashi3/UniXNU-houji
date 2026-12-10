@@ -384,7 +384,8 @@ def build_staged_accelerator(cxx_record, adreno_dir):
     for stem in ('accel-bindings', 'accel-addresses'):
         subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
                         str(stage_dir / (stem + '.S')), '-o', str(stage_dir / (stem + '.o'))], check=True)
-    llvm_bin = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    _oc = shutil.which('llvm-objcopy')
+    llvm_bin = Path(_oc).parent if _oc else Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
     late = stage_dir / 'NativeAdrenoAccelerator.late.o'
     subprocess.run([str(llvm_bin / 'llvm-objcopy'),
                     '--remove-section=__DATA,__mod_init_func',

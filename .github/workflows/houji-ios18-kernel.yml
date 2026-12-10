@@ -101,6 +101,13 @@ jobs:
                       print('Patched warning flag for Xcode 16.4:', f)
           PYW
 
+      - name: Restore cached prebuilt LLVM tools (macOS x86_64)
+        id: llvm-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-tools
+          key: macos-${{ runner.arch }}-llvm19-tools-v1
+
       - name: Select Xcode and install host tools
         run: |
           PREFERRED="/Applications/Xcode_${PREFERRED_XCODE}.app/Contents/Developer"
@@ -117,10 +124,28 @@ jobs:
           echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
           echo "Selected DEVELOPER_DIR=$DEV_DIR"
           ls -d /Applications/Xcode*.app || true
-          brew install llvm dtc
+          brew install dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [ "$(uname -m)" = "x86_64" ]; then
+            if [ ! -x "$HOME/llvm-tools/bin/llvm-objcopy" ]; then
+              mkdir -p "$HOME/llvm-tools"
+              echo "Fetching prebuilt LLVM 19.1.7 x86_64 tools (Homebrew dropped Intel LLVM bottles)..."
+              curl -fSL --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz | \
+                tar -xJf - --strip-components=1 -C "$HOME/llvm-tools" \
+                  --include='*/bin/llvm-objcopy' --include='*/bin/llvm-nm' \
+                  --include='*/bin/llvm-ar' --include='*/bin/llvm-strip' \
+                  --include='*/bin/llvm-mc' --include='*/bin/llvm-readobj' \
+                  --include='*/lib/*.dylib'
+            fi
+            echo "$HOME/llvm-tools/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/llvm-tools/bin:$PATH"
+          else
+            brew install llvm
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix llvm)/bin:$PATH"
           fi
 
       - name: Report toolchain
@@ -131,7 +156,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --find mig
           clang --version | head -n 1
-          "$(brew --prefix llvm)/bin/llvm-objcopy" --version | head -n 1
+          llvm-objcopy --version | head -n 1
           dtc --version | head -n 1
           python3 --version
           df -h "$GITHUB_WORKSPACE"
