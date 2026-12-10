@@ -8,6 +8,7 @@ on:
       - '.github/workflows/houji-ios18-data-seed.yml'
       - '.github/workflows/houji-ios18-nativemetal.yml'
       - 'scripts/build-houji-nativemetal.py'
+      - 'patches/nativemetal/**'
       - 'userland/HoujiKeyboardGeometry.mm'
       - '.github/workflows/houji-kb-dylib.yml'
   workflow_dispatch:
@@ -27,7 +28,7 @@ on:
       runner:
         description: "GitHub macOS runner label"
         type: string
-        default: "macos-15"
+        default: "macos-15-intel"
       xcode:
         description: "Preferred Xcode version (auto-falls back if absent)"
         type: string
@@ -55,7 +56,7 @@ defaults:
 
 jobs:
   build-kernel:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 300
     steps:
       - name: Check out houji-ios18 device repository

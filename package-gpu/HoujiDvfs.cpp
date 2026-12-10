@@ -611,11 +611,14 @@ worker(void *, wait_result_t)
 				wantL3 = 0u;
 			} else if (bootBoostActive) {
 				wantL3 = gL3.n - 1u;
-			} else if (framing || boosted || dispWaitActive || maxPBusy >= 150u) {
-				wantL3 = (maxPBusy >= 700u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 700ULL);
+			} else if (framing || boosted || dispWaitActive || maxPBusy >= 250u) {
 				if (framing || boosted || dispWaitActive) {
-					const unsigned l3Floor = (gL3.n - 1u) / 2u;
-					if (wantL3 < l3Floor) wantL3 = l3Floor;
+					// boot65: Adreno 750 IO-coherent GPU accesses snoop CPU L3 over ACE-Lite;
+					// hold L3 steady at full non-throttled OPP (2035 MHz) during active frames
+					// so GPU memory throughput never stalls on 364 MHz L3 (boot64 +0.95 ms/f fix).
+					wantL3 = gL3.n - 1u;
+				} else {
+					wantL3 = (maxPBusy >= 700u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 700ULL);
 				}
 				if (pressure >= 1u) {
 					const uint32_t capKhz = (pressure >= 2u) ? 1152000u : 1344000u;
@@ -628,7 +631,7 @@ worker(void *, wait_result_t)
 				gL3.low = 0u;
 				voteL3(wantL3);
 			} else if (wantL3 < gL3.cur) {
-				const unsigned hold = (framing || boosted || dispWaitActive) ? 4u : 2u;
+				const unsigned hold = (framing || boosted || dispWaitActive) ? 6u : 4u;
 				if (++gL3.low >= hold) {
 					gL3.low = 0u;
 					voteL3(wantL3);
@@ -1348,13 +1351,12 @@ houji_dvfs_touch(void)
 		while (now > old &&
 		    !__atomic_compare_exchange_n(&gTouchBurstTime, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		}
+		// boot65: Wake ONLY GpuDvfs on 120 Hz display fence wait. Waking CpuDvfs every 8 ms
+		// shrinks its busy sampling window and causes 400+/10s CPU/L3 frequency thrashing;
+		// CpuDvfs still wakes instantaneously on houji_dvfs_touch().
 		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
 			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
-		}
-		if (__atomic_load_n(&CpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
-			__atomic_store_n(&CpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
-			thread_wakeup((event_t)&CpuDvfs::gWakeEvent);
 		}
 	}
 }
