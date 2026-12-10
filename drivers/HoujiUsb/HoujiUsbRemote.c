@@ -18,6 +18,7 @@
 #include <string.h>
 
 extern void IOSleep(unsigned milliseconds);
+extern kern_return_t thread_terminate(thread_t);
 extern void *houji_remote_alloc(size_t bytes);
 extern void houji_remote_free(void *ptr, size_t bytes);
 
