@@ -5,11 +5,14 @@
 
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 
 extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *kextIdentifier);
 void houji_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_HoujiUsbDwc3.cpp");
 bool houji_dwc3_bring_up(void);
@@ -45,7 +48,9 @@ void usbProbeWorker(void *arg, wait_result_t) {
         return;
     }
 
-    const OSMetaClass *meta = OSMetaClass::getMetaClassWithName("AppleUSBXDCI");
+    const OSSymbol *xdciSym = OSSymbol::withCString("AppleUSBXDCI");
+    const OSMetaClass *meta = xdciSym ? OSMetaClass::getMetaClassWithName(xdciSym) : nullptr;
+    OSSafeReleaseNULL(xdciSym);
     const uint32_t metaSize = meta ? meta->getClassSize() : 0u;
     IOLog("HOUJI USB: AppleUSBXDCI meta=%p classSize=%#x (expected 0x2440)\n", meta, metaSize);
     if (!meta || metaSize != 0x2440u) {
@@ -63,7 +68,7 @@ void usbProbeWorker(void *arg, wait_result_t) {
         return;
     }
 
-    void *loadHandle = OSMetaClass::preModLoad("com.apple.driver.AppleUSBXDCI");
+    void *loadHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!loadHandle) {
         IOLog("HOUJI USB: OSMetaClass::preModLoad failed\n");
         thread_terminate(current_thread());

@@ -902,7 +902,8 @@ extern "C" void houji_dwc3_publish(void) {
         QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
         IOService *platform = IOService::getPlatform();
         IODeviceMemory *range = IODeviceMemory::withRange(kAppleWindow, 0x1000);
-        OSArray *ranges = range ? OSArray::withObjects(reinterpret_cast<const OSObject **>(&range), 1) : nullptr;
+        const OSObject *rangeObj = range;
+        OSArray *ranges = range ? OSArray::withObjects(&rangeObj, 1) : nullptr;
         if (!nub || !nub->init() || !ranges || !zero || !platform) {
             OSSafeReleaseNULL(ranges); OSSafeReleaseNULL(range); OSSafeReleaseNULL(zero); OSSafeReleaseNULL(nub);
             stage(-12);
