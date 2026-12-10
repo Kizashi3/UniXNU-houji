@@ -59,7 +59,7 @@ index ab54ec9..765da52 100644
  
  /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index dbb1f44..09b4fc5 100644
+index dbb1f44..be1c068 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -58,6 +58,14 @@ std::atomic<uint64_t> g_pm4_gmem_emitted{0};
@@ -72,12 +72,31 @@ index dbb1f44..09b4fc5 100644
 +std::atomic<uint64_t> g_em_sys_ht{0};
 +std::atomic<uint64_t> g_em_sys_mt{0};
 +std::atomic<uint64_t> g_em_sys_bud{0};
-+std::atomic<uint64_t> g_em_a750_small_sys{0};
++std::atomic<uint64_t> g_em_gmem_chain_kept{0};
 +std::atomic<uint64_t> g_em_a750_sys{0};
  
  void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
      uint64_t cur = slot.load(std::memory_order_relaxed);
-@@ -2285,6 +2293,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -940,6 +948,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     PassOqState cur_pass_oq{};
+     PassInnerState cur_pass_state{};
+     bool gmem_ccu_active = false;
++    uint32_t gmem_ccu_seg = 0u;
+     uint64_t batch_gmem_emitted = 0ULL;
+     uint64_t batch_sysmem_emitted = 0ULL;
+     uint64_t batch_a740_high_tile_demoted = 0ULL;
+@@ -973,6 +982,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         if (!gmem_ccu_active) {
+             return NM_EMIT_OK;
+         }
++        if (writer.segment_count() != gmem_ccu_seg) {
++            gmem_ccu_active = false;
++            return NM_EMIT_OK;
++        }
+         NmEmitStatus es = writer.ensure_budget(72, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+         if (es != NM_EMIT_OK) return es;
+         es = emit_gmem_pass_epilogue(writer);
+@@ -2285,6 +2298,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
  
                      NmA740GmemTilePlan plan{};
                      uint32_t gmem_end_ci = hdr.command_count;
@@ -87,46 +106,15 @@ index dbb1f44..09b4fc5 100644
                      if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                          // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                          // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
-@@ -2461,10 +2472,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                                 //    writes, single compressed UBWC store — verified -2.6 GB/s & -0.2 ms!).
-                                 //    Keep LINEAR unpadded surfaces (e.g. WindowServer 3000x2120 stride=12000 < 12032)
-                                 //    in SYSMEM so they never hit slow per-tile A2D store_cp_blit.
-+                                // boot65: Small 1-tile 1x color-only 2D UI Clear+Store passes
-+                                // (e.g. CoreAnimation 143x64..541x358 glyph/backdrop layers) fit
-+                                // completely inside Adreno 750's 3 MiB SYSMEM CCU. Routing them to
-+                                // SYSMEM eliminates 6x/frame GMEM<->SYSMEM 3 MiB CCU repartitions,
-+                                // CACHE_FLUSH7 L2 UCHE wipes, and 12x/frame WFI stalls, while
-+                                // preserving GMEM + HW-VSC + LRZ for multi-tile/MRT/depth/MSAA/3D.
-+                                const bool a750_large_or_complex_clear =
-+                                    (plan.total_tiles > 1u) || (rp.color_count > 1u) ||
-+                                    rp.has_depth_stencil || (rp.sample_count > 1u) ||
-+                                    (early_draw_count > 8u);
-                                 const bool a750_gmem_clear_ubwc =
-                                     is_a750_chip && !sDisableA750VscGmem &&
-+                                    a750_large_or_complex_clear &&
-                                     has_tiled_or_ubwc && any_clear && !any_load &&
-                                     !has_indirect_draw && early_draw_count <= 2048u;
-+                                const bool a750_small_ui_clear_to_sys =
-+                                    is_a750_chip && !sDisableA750VscGmem &&
-+                                    !a750_large_or_complex_clear &&
-+                                    has_tiled_or_ubwc && any_clear && !any_load &&
-+                                    !has_indirect_draw;
-                                 const bool keep_a750_vsc_transient =
-                                     a750_gmem_clear_ubwc ||
-                                     (!hw_vsc_disabled() &&
-@@ -2511,6 +2538,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2511,6 +2527,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                  if ((is_a750_chip || sPreferSysmem1xA740) &&
                                      !keep_a750_vsc_transient &&
                                      (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
-+                                    if (a750_small_ui_clear_to_sys) {
-+                                        g_em_a750_small_sys.fetch_add(1u, std::memory_order_relaxed);
-+                                    } else {
-+                                        g_em_a750_sys.fetch_add(1u, std::memory_order_relaxed);
-+                                    }
++                                    g_em_a750_sys.fetch_add(1u, std::memory_order_relaxed);
                                      rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                  } else if (!keep_a750_vsc_transient &&
                                             (all_persistent_tiled63 || multi_tile_heavy ||
-@@ -3948,13 +3980,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3948,13 +3965,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
                              fallback_sysmem = true;
                              g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
@@ -144,7 +132,7 @@ index dbb1f44..09b4fc5 100644
                                  fallback_sysmem = true;
                              } else {
                                  return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-@@ -3962,6 +3998,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3962,6 +3983,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
                              if (log_vsc_enabled()) g_vsc_diag_unsafe_mt.fetch_add(1u, std::memory_order_relaxed);
                              if (can_fallback_to_sysmem(rp)) {
@@ -152,7 +140,7 @@ index dbb1f44..09b4fc5 100644
                                  fallback_sysmem = true;
                              } else {
                                  return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-@@ -3970,6 +4007,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3970,6 +3992,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > limits.max_dwords_per_ib) {
                              if (log_vsc_enabled()) g_vsc_diag_over_budget.fetch_add(1u, std::memory_order_relaxed);
                              if (can_fallback_to_sysmem(rp)) {
@@ -160,7 +148,65 @@ index dbb1f44..09b4fc5 100644
                                  fallback_sysmem = true;
                              } else {
                                  return NM_EMIT_ERR_OUT_OF_CAPACITY;
-@@ -7549,6 +7587,24 @@ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
+@@ -4057,11 +4080,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
+                                 if (st != NM_EMIT_OK) return st;
+                             }
++                            if (gmem_ccu_active && writer.segment_count() != gmem_ccu_seg) {
++                                gmem_ccu_active = false;
++                            }
+                             const bool gmem_fb_order =
+                                 raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
+                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active, sep_stencil_ptr);
+                             if (st != NM_EMIT_OK) return st;
+                             gmem_ccu_active = true;
++                            gmem_ccu_seg = writer.segment_count();
+ 
+                             const bool gmem_has_oq = !cur_pass_oq.slots.empty();
+                             const bool split_body_for_fb_load =
+@@ -4288,18 +4315,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     }
+                                 }
+                             }
+-                            // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
+-                            // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
+-                            // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
+-                            st = emit_gmem_pass_epilogue(writer);
+-                            if (st != NM_EMIT_OK) return st;
+-                            if (gmem_has_oq) {
+-                                st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
+-                                                      cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
+-                                                      static_cast<uint32_t>(cur_pass_oq.slots.size()));
++                            // boot66: Chain consecutive independent GMEM passes (no inter-pass barrier,
++                            // OQ, or hoisted fence) directly in GMEM CCU mode! Emit WFI so BLIT_EVENT_STORE
++                            // finishes draining GMEM SRAM before the next pass reuses GMEM, avoiding redundant
++                            // CACHE_FLUSH7 UCHE wipes and 64K<->3M CCU + VPC_ATTR_BUF repartitions.
++                            // If the next pass routes to SYSMEM or a barrier/compute/blit appears,
++                            // ensure_sysmem_ccu_mode() emits the full GMEM epilogue before it runs.
++                            const bool chain_next_gmem =
++                                !gmem_has_oq && !gmem_hoisted_signal_fence &&
++                                (cur_end_ci + 1u < hdr.command_count) &&
++                                (commands[cur_end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
++                            if (chain_next_gmem) {
++                                st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++                                if (st != NM_EMIT_OK) return st;
++                                g_em_gmem_chain_kept.fetch_add(1u, std::memory_order_relaxed);
++                            } else {
++                                st = emit_gmem_pass_epilogue(writer);
+                                 if (st != NM_EMIT_OK) return st;
++                                if (gmem_has_oq) {
++                                    st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
++                                                          cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
++                                                          static_cast<uint32_t>(cur_pass_oq.slots.size()));
++                                    if (st != NM_EMIT_OK) return st;
++                                }
++                                gmem_ccu_active = false;
+                             }
+-                            gmem_ccu_active = false;
+                             if (gmem_hoisted_signal_fence) {
+                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
+                                 if (st != NM_EMIT_OK) return st;
+@@ -7549,6 +7589,24 @@ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
      return nm::pm4::g_pm4_msaa_gmem_emitted.load(std::memory_order_relaxed);
  }
  
@@ -176,7 +222,7 @@ index dbb1f44..09b4fc5 100644
 +
 +void nm_pm4_a740_get_a750_diag(uint64_t out4[4]) {
 +    if (!out4) return;
-+    out4[0] = nm::pm4::g_em_a750_small_sys.load(std::memory_order_relaxed);
++    out4[0] = nm::pm4::g_em_gmem_chain_kept.load(std::memory_order_relaxed);
 +    out4[1] = nm::pm4::g_em_a750_sys.load(std::memory_order_relaxed);
 +    out4[2] = nm::pm4::g_fs_rb_wfi_elided.load(std::memory_order_relaxed);
 +    out4[3] = nm::pm4::g_em_ccu_cntl_elided.load(std::memory_order_relaxed);
@@ -207,7 +253,7 @@ index a8e7b7f..ad1135c 100644
      st = writer.emit_reg32(buf_sys);
      if (st != NM_EMIT_OK) return st;
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 7defab3..c32efce 100644
+index 7defab3..25be8a8 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -11,6 +11,9 @@
@@ -229,15 +275,12 @@ index 7defab3..c32efce 100644
      reset_barrier_state();
      current_segment_ib2_dwords_ = 0;
      seg_bo_index_.reset();
-@@ -974,6 +979,21 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -974,6 +979,18 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      const bool src_has_non_ccu = (src_stages == 0u) || ((src_stages & ~kCcuStages) != 0u);
      const bool dst_has_non_ccu = (dst_stages == 0u) || ((dst_stages & ~kCcuStages) != 0u);
  
-+    // boot65 Fast Path B-Zero: Pure Color RB -> Color RB in SYSMEM (e.g. consecutive CoreAnimation
-+    // 1200x2670 Load+Store passes with no blit/depth/shader/compute consumer in between). Adreno A7xx
-+    // executes 3D RB color draws strictly in-order through the same 3 MiB SYSMEM CCU color cache —
-+    // ZERO WFI needed! (A2D clears still emit WFI at sysmem_3d.cpp:916 when !barrier_wfi_done();
-+    // any TPL1/CS/blit consumer has dst_has_non_ccu == true and still gets full CCU+UCHE sync.)
++    // boot65/boot66 Fast Path B-Zero: Pure Color RB -> Color RB in SYSMEM (no blit/depth/shader/CS).
++    // Adreno A7xx executes 3D RB color draws strictly in-order through the same 3 MiB CCU color cache.
 +    if (fast_ccu &&
 +        src_stages == NM_STAGE_COLOR_OUTPUT &&
 +        dst_stages == NM_STAGE_COLOR_OUTPUT &&
@@ -251,7 +294,7 @@ index 7defab3..c32efce 100644
      // Fast Path B (Mesa tu_cmd_buffer.cc:5863-5950): Same-domain CCU -> CCU
      // (e.g. Color->Color, Depth->Depth, or Color+Depth->Color+Depth across consecutive SYSMEM
      // passes sharing RTs/depth buffer). Both passes access the exact same 3 MiB SYSMEM CCU
-@@ -1554,10 +1574,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -1554,10 +1571,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      return NM_EMIT_OK;
  }
  
@@ -267,7 +310,7 @@ index 7defab3..c32efce 100644
      const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
      const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
      NmEmitStatus st = NM_EMIT_OK;
-@@ -1583,6 +1607,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
+@@ -1583,6 +1604,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
          st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
          if (st != NM_EMIT_OK) return st;
      }
@@ -276,15 +319,14 @@ index 7defab3..c32efce 100644
  }
  
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 0adb5e9..a7f938b 100644
+index 0adb5e9..91ded17 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -1193,13 +1193,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+@@ -1193,13 +1193,19 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
      );
      // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
      // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-+    // boot65: RB_CCU_CNTL has identical constant value (0x68) across SYSMEM and GMEM passes;
-+    // emit WFI + RB_CCU_CNTL once per IB segment instead of stalling the GPU on every SYSMEM pass!
++    // boot65/boot66: Emit WFI + RB_CCU_CNTL once per IB segment (constant 0x68 across passes).
      NmEmitStatus st = NM_EMIT_OK;
 -    if (!writer.barrier_wfi_done()) {
 -        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -305,7 +347,7 @@ index 0adb5e9..a7f938b 100644
      // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
      // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7ed93c8..dea8041 100644
+index 7ed93c8..a87d86a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -31,6 +31,7 @@
@@ -1374,7 +1416,7 @@ index 7ed93c8..dea8041 100644
 -                                                info.token_kind, info.token_flags,
 -                                                (uint32_t)desc.width, (uint32_t)desc.height, fmt,
 -                                                (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
-+            // boot64/boot65: Reset ONLY the ~100 KiB UBWC flag plane to 0xFF and defer pixel zeroing.
++            // boot64..boot66: Reset ONLY the ~100 KiB UBWC flag plane to 0xFF and defer pixel zeroing.
 +            // If first use is a full-surface MTLLoadActionClear pass, skip the 12.8..25.6 MiB CPU memset.
 +            if (nm_v2_resource_reset_ubwc_flags_only(st->_dev, info.token_id, info.token_generation,
 +                                                     info.token_kind, info.token_flags,
@@ -1544,7 +1586,7 @@ index 17d994b..7d89db5 100644
  #ifdef __cplusplus
  }
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 68b9539..47ad9c7 100644
+index 68b9539..5c86c56 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
 @@ -191,7 +191,7 @@ fn is_window_server_process() -> bool {
@@ -1560,7 +1602,7 @@ index 68b9539..47ad9c7 100644
          Ok(())
      }
  
-+    /// boot64/boot65: Fast UBWC 4.0 recycle — writes ONLY `0xFF` to the flag plane (~100 KiB)
++    /// boot64..boot66: Fast UBWC 4.0 recycle — writes ONLY `0xFF` to the flag plane (~100 KiB)
 +    /// without CPU-zeroing the 12.8..25.6 MiB pixel plane. Caller MUST either bind the texture
 +    /// as a full-surface `MTLLoadActionClear` render target or call `zero_ubwc_pixel_plane`
 +    /// before any read/Load/sample/blit/view.
@@ -1620,7 +1662,7 @@ index 68b9539..47ad9c7 100644
 +        Ok(())
 +    }
 +
-+    /// boot64/boot65: Lazy fallback — zeroes `[flag_len .. total_len)` on demand if a recycled UBWC
++    /// boot64..boot66: Lazy fallback — zeroes `[flag_len .. total_len)` on demand if a recycled UBWC
 +    /// texture is read/loaded/sampled/viewed before being full-surface cleared on GPU.
 +    pub fn zero_ubwc_pixel_plane(
 +        &mut self,

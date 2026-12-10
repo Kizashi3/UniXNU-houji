@@ -11,6 +11,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 extern "C" {
 kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
@@ -28,6 +29,14 @@ int houji_cpu_online(int cpu);
 int houji_cpu_state(int cpu);
 extern volatile uint32_t native_adreno_wptr_fence[4];
 extern volatile uint64_t native_adreno_fence_wake[8];
+struct HoujiRpmhWrite { uint32_t offset, value; };
+struct HoujiRscLayout {
+	uint32_t tcs_stride, cmd_stride, irq_status, irq_clear, wait_for_cmpl, control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data;
+};
+HoujiRscLayout qcom_rsc_layout(uint32_t drv_id);
+unsigned qcom_rpmh_active_request(const HoujiRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+    HoujiRpmhWrite *writes, unsigned capacity);
+unsigned qcom_rpmh_finish(const HoujiRscLayout *l, unsigned tcs, HoujiRpmhWrite *writes, unsigned capacity);
 }
 
 #include "GpuBridge.h"
@@ -148,7 +157,7 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			const int trip = (i < 4u) ? 700 : 660;
+			const int trip = (i < 4u) ? 820 : 780;
 			if (ok && t >= trip) {
 				++g.hot;
 			}
@@ -248,6 +257,201 @@ struct L3Domain {
 	bool ready;
 };
 L3Domain gL3 = {};
+
+// boot66: SM8650 CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV dynamic BCM voter (ported from PadCpuFreq,
+// strictly using HoujiUsbDwc3's safe TCS-2 polling without touching IRQ_ENABLE; lazy-init after 20s boot).
+constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
+constexpr uint32_t kCmdDbSize = 0x20000u;
+constexpr uint64_t kRscBase   = 0x17a20000ULL;
+constexpr uint32_t kRscSize   = 0x10000u;
+constexpr uint32_t kRscTcs    = 0xd00u;
+constexpr unsigned kDdrTcs    = 2u;
+constexpr unsigned kDdrLevels = 10u;
+constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
+	0u, 2136718u, 3000000u, 6074218u, 6671875u,
+	8171875u, 10687500u, 12449218u, 14398437u, 16500000u
+};
+struct BcmInfo {
+	uint32_t addr, unit;
+	uint16_t width;
+	uint8_t vcd;
+	bool valid;
+};
+struct CpuDdrVoter {
+	IOMemoryMap *rscMap;
+	uintptr_t rscVa;
+	uint32_t addrs[3];
+	uint32_t words[kDdrLevels][3];
+	unsigned count, cur, low, ok, fail;
+	bool initTried, ready, disabled;
+};
+CpuDdrVoter gDdr = {};
+
+inline uint16_t le16p(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+inline uint32_t le32p(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+inline uint32_t rscRd(uintptr_t va, uint32_t off) {
+	const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(va + off);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+inline void rscWr(uintptr_t va, uint32_t off, uint32_t v) {
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(va + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool parseCmdDbBcm(const uint8_t *db, size_t bytes, const char *name, bool needUnitWidth, BcmInfo &out) {
+	out = {};
+	if (!db || bytes < 144u || le32p(db + 4) != 0x0c0330dbu) return false;
+	uint8_t id[8] = {};
+	for (unsigned i = 0; i < 8u && name[i]; ++i) id[i] = (uint8_t)name[i];
+	for (unsigned s = 0; s < 8u; ++s) {
+		const uint8_t *slv = db + 8u + 16u * s;
+		const uint16_t slvId = le16p(slv);
+		if (!slvId) break;
+		const size_t heads = 144u + le16p(slv + 2);
+		const size_t data  = 144u + le16p(slv + 4);
+		const size_t cnt   = le16p(slv + 6);
+		if (heads > bytes || cnt * 24u > bytes - heads) return false;
+		for (size_t e = 0; e < cnt; ++e) {
+			const uint8_t *ent = db + heads + 24u * e;
+			bool match = true;
+			for (unsigned i = 0; i < 8u; ++i) {
+				if (ent[i] != id[i]) { match = false; break; }
+			}
+			if (!match) continue;
+			const uint32_t addr = le32p(ent + 16);
+			const size_t auxLen = le16p(ent + 20);
+			const size_t auxOff = data + le16p(ent + 22);
+			if (!addr || (addr & 3u) || auxLen != 8u || auxOff > bytes || auxLen > bytes - auxOff) return false;
+			const uint8_t *aux = db + auxOff;
+			const uint32_t unit = le32p(aux);
+			const uint16_t width = le16p(aux + 4);
+			const uint8_t vcd = aux[6];
+			if (needUnitWidth && (!unit || !width)) return false;
+			out.addr = addr; out.unit = unit; out.width = width; out.vcd = vcd; out.valid = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool initCpuDdrVoter() {
+	if (gDdr.ready) return true;
+	if (gDdr.initTried) return false;
+	gDdr.initTried = true;
+	IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
+	IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (dbMem) dbMem->release();
+	uint8_t *copy = dbMap ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
+	bool ok = false;
+	if (dbMap && copy) {
+		const uintptr_t dbVa = static_cast<uintptr_t>(dbMap->getVirtualAddress());
+		for (uint32_t off = 0; off < kCmdDbSize; off += 4u) {
+			const uint32_t w = rscRd(dbVa, off);
+			memcpy(copy + off, &w, 4u);
+		}
+		BcmInfo sh0{}, mc0{}, acv{};
+		const bool haveSh0 = parseCmdDbBcm(copy, kCmdDbSize, "SH0", true, sh0);
+		const bool haveMc0 = parseCmdDbBcm(copy, kCmdDbSize, "MC0", true, mc0);
+		const bool haveAcv = parseCmdDbBcm(copy, kCmdDbSize, "ACV", false, acv);
+		if (haveSh0 && haveMc0) {
+			BcmInfo list[3] = {sh0, mc0, acv};
+			const unsigned busw[3] = {16u, 4u, 0u};
+			const bool fixed[3] = {false, false, true};
+			gDdr.count = haveAcv ? 3u : 2u;
+			for (unsigned j = 0; j < gDdr.count; ++j) {
+				gDdr.addrs[j] = list[j].addr;
+				const bool commit = (j + 1u == gDdr.count) || (list[j].vcd != list[j + 1u].vcd);
+				for (unsigned i = 0; i < kDdrLevels; ++i) {
+					uint32_t data = commit ? 0x40000000u : 0u;
+					const uint32_t kbps = kCpuDdrKbps[i];
+					if (kbps) {
+						data |= 0x20000000u;
+						if (fixed[j]) {
+							if (kbps >= 10687500u) data |= 4u;
+						} else {
+							uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
+							peak = (peak * 1000ULL) / list[j].unit;
+							const uint32_t vote = peak > 0x3fffULL ? 0x3fffu : (peak ? static_cast<uint32_t>(peak) : 1u);
+							data |= (vote << 14) | vote;
+						}
+					}
+					gDdr.words[i][j] = data;
+				}
+			}
+			ok = true;
+			IOLog("HOUJI DDR BCM INIT: SH0=%#x MC0=%#x ACV=%#x cnt=%u
+",
+			    sh0.addr, mc0.addr, haveAcv ? acv.addr : 0u, gDdr.count);
+		}
+	}
+	if (copy) IOFreeData(copy, kCmdDbSize);
+	if (dbMap) dbMap->release();
+	if (!ok) return false;
+	IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
+	gDdr.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (rscMem) rscMem->release();
+	gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
+	gDdr.ready = (gDdr.rscVa != 0);
+	gDdr.cur = 0;
+	return gDdr.ready;
+}
+
+bool sendCpuDdrVote(unsigned level) {
+	if (!gDdr.ready || gDdr.disabled || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+	const uint32_t drvId = rscRd(gDdr.rscVa, 0u);
+	if (drvId == kU32Max) { ++gDdr.fail; return false; }
+	const HoujiRscLayout layout = qcom_rsc_layout(drvId);
+	const uint32_t tcsBase = kRscTcs + kDdrTcs * layout.tcs_stride;
+	const uint32_t tcsBit = 1u << kDdrTcs;
+	if (rscRd(gDdr.rscVa, tcsBase + layout.status) != 1u) {
+		++gDdr.fail;
+		return false;
+	}
+	HoujiRpmhWrite ops[32];
+	const unsigned n = qcom_rpmh_active_request(&layout, kDdrTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
+	if (!n) { ++gDdr.fail; return false; }
+	// NEVER touch IRQ_ENABLE for TCS 2 (GIC SPI 5 belongs exclusively to HoujiAdspTransport TCS 1).
+	rscWr(gDdr.rscVa, kRscTcs + layout.irq_clear, tcsBit);
+	for (unsigned i = 0; i < n; ++i) {
+		rscWr(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+	}
+	bool done = false;
+	const uint32_t cmdDoneMask = (1u << 8) | (1u << 16);
+	for (unsigned i = 0; i < 400u; ++i) {
+		const uint32_t st = rscRd(gDdr.rscVa, tcsBase + layout.status);
+		if (st == 1u) {
+			bool allOk = true;
+			for (unsigned j = 0; j < gDdr.count; ++j) {
+				const uint32_t cst = rscRd(gDdr.rscVa, tcsBase + j * layout.cmd_stride + layout.cmd_data + 4u);
+				if (cst == kU32Max || (cst & cmdDoneMask) != cmdDoneMask) {
+					allOk = false;
+					break;
+				}
+			}
+			if (allOk) { done = true; break; }
+		}
+		IODelay(10);
+	}
+	const unsigned m = qcom_rpmh_finish(&layout, kDdrTcs, ops, 32u);
+	for (unsigned i = 0; i < m; ++i) {
+		rscWr(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+	}
+	if (done) {
+		gDdr.cur = level;
+		++gDdr.ok;
+		return true;
+	}
+	++gDdr.fail;
+	if (gDdr.fail >= 8u && gDdr.ok == 0u) {
+		gDdr.disabled = true;
+		IOLog("HOUJI DDR BCM: disabled after %u timeouts (st=%#x)
+", gDdr.fail, rscRd(gDdr.rscVa, tcsBase + layout.status));
+	}
+	return false;
+}
+
 uint32_t gStarted = 0;
 uint32_t gWakeEvent = 0;
 
@@ -454,6 +658,8 @@ worker(void *, wait_result_t)
 	uint64_t submits = houji_gpu_submit_activity();
 	unsigned recent = 0;
 	unsigned quiet[kDomains] = {};
+	unsigned ewmaBusy[kDomains] = {};
+	uint8_t highStreak[kDomains] = {};
 	uint64_t sumUs = 0;
 	uint64_t reqUs[kDomains] = {};
 	uint32_t stMin[kDomains] = {kU32Max, kU32Max, kU32Max, kU32Max};
@@ -538,7 +744,19 @@ worker(void *, wait_result_t)
 				w.load = 0u;
 				continue;
 			}
-			w.load = busy[id];
+			if (busy[id] >= 800u) {
+				if (highStreak[id] < 8u) ++highStreak[id];
+			} else {
+				highStreak[id] = 0u;
+			}
+			// boot66: PELT-like EWMA smoothing suppresses 20 ms single-tick frequency thrashing
+			// while fast-attacking on sustained load or active touch/framing bursts.
+			if (highStreak[id] >= 2u || ((boosted || framing) && busy[id] > ewmaBusy[id])) {
+				ewmaBusy[id] = (ewmaBusy[id] + busy[id] * 3u) / 4u;
+			} else {
+				ewmaBusy[id] = (ewmaBusy[id] * 3u + busy[id]) / 4u;
+			}
+			w.load = ewmaBusy[id];
 			w.state = rd(w, 0x20u);
 			const uint32_t stateKhz = (w.state & 0xffu) * 19200u;
 			reqUs[id] += (uint64_t)w.khz[w.cur] * us;
@@ -549,7 +767,7 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
-			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && w.load >= 650u);
+			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && w.load >= 450u);
 			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
@@ -644,11 +862,46 @@ worker(void *, wait_result_t)
 			if (l3CurKhz > l3Max) l3Max = l3CurKhz;
 		}
 
+		// boot66: SM8650 CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV dynamic BCM voting.
+		// Wait until curNs >= 20s so HoujiUsbDwc3 boot powerRails() on TCS 2 has completed.
+		if (!gDdr.disabled && curNs >= 20000000000ULL) {
+			if (!gDdr.ready && !gDdr.initTried) {
+				(void)initCpuDdrVoter();
+			}
+			if (gDdr.ready) {
+				unsigned maxP = ewmaBusy[1];
+				if (ewmaBusy[2] > maxP) maxP = ewmaBusy[2];
+				if (ewmaBusy[3] > maxP) maxP = ewmaBusy[3];
+				unsigned wantDdr = 0u;
+				if (!blank) {
+					if (boosted && framing) {
+						wantDdr = (pressure == 0u) ? 9u : (pressure == 1u ? 5u : 3u);
+					} else if (framing || boosted || dispWaitActive) {
+						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 4u : 2u);
+					} else if (maxP >= 400u) {
+						wantDdr = (maxP >= 750u && pressure == 0u) ? 7u : 4u;
+					}
+				}
+				if (wantDdr > gDdr.cur) {
+					gDdr.low = 0u;
+					(void)sendCpuDdrVote(wantDdr);
+				} else if (wantDdr < gDdr.cur) {
+					const unsigned dHold = (framing || boosted || dispWaitActive) ? 6u : 3u;
+					if (++gDdr.low >= dHold) {
+						gDdr.low = 0u;
+						(void)sendCpuDdrVote(wantDdr);
+					}
+				} else {
+					gDdr.low = 0u;
+				}
+			}
+		}
+
 		if (curNs - reportNs >= 10000000000ULL) {
 			reportNs = curNs;
 			const uint64_t denom = sumUs ? sumUs : 1ULL;
 			IOLog("HOUJI CPU DVFS: d0=%u/%u(%u..%u l=%u c=%u) d1=%u/%u(%u..%u l=%u c=%u) "
-			      "d2=%u/%u(%u..%u l=%u c=%u) d3=%u/%u(%u..%u l=%u c=%u) l3=%u(%u..%u c=%u) touch=%u frame=%u\n",
+			      "d2=%u/%u(%u..%u l=%u c=%u) d3=%u/%u(%u..%u l=%u c=%u) l3=%u(%u..%u c=%u) ddr=%u(%u/%u) touch=%u frame=%u\n",
 			    (unsigned)(reqUs[0] / denom) / 1000u, ((gDom[0].state & 0xffu) * 19200u) / 1000u,
 			    stMin[0] == kU32Max ? 0u : stMin[0] / 1000u, stMax[0] / 1000u, gDom[0].load, gDom[0].changes - prevChanges[0],
 			    (unsigned)(reqUs[1] / denom) / 1000u, ((gDom[1].state & 0xffu) * 19200u) / 1000u,
@@ -659,7 +912,7 @@ worker(void *, wait_result_t)
 			    stMin[3] == kU32Max ? 0u : stMin[3] / 1000u, stMax[3] / 1000u, gDom[3].load, gDom[3].changes - prevChanges[3],
 			    gL3.ready ? gL3.khz[gL3.cur] / 1000u : 0u,
 			    l3Min == kU32Max ? 0u : l3Min / 1000u, l3Max / 1000u, gL3.changes - prevL3Changes,
-			    boosted ? 1u : 0u, framing ? 1u : 0u);
+			    gDdr.cur, gDdr.ok, gDdr.fail, boosted ? 1u : 0u, framing ? 1u : 0u);
 			sumUs = 0;
 			for (unsigned id = 0; id < kDomains; ++id) {
 				reqUs[id] = 0;
