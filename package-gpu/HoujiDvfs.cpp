@@ -381,8 +381,7 @@ bool initCpuDdrVoter() {
 				}
 			}
 			ok = true;
-			IOLog("HOUJI DDR BCM INIT: SH0=%#x MC0=%#x ACV=%#x cnt=%u
-",
+			IOLog("HOUJI DDR BCM INIT: SH0=%#x MC0=%#x ACV=%#x cnt=%u\n",
 			    sh0.addr, mc0.addr, haveAcv ? acv.addr : 0u, gDdr.count);
 		}
 	}
@@ -446,8 +445,7 @@ bool sendCpuDdrVote(unsigned level) {
 	++gDdr.fail;
 	if (gDdr.fail >= 8u && gDdr.ok == 0u) {
 		gDdr.disabled = true;
-		IOLog("HOUJI DDR BCM: disabled after %u timeouts (st=%#x)
-", gDdr.fail, rscRd(gDdr.rscVa, tcsBase + layout.status));
+		IOLog("HOUJI DDR BCM: disabled after %u timeouts (st=%#x)\n", gDdr.fail, rscRd(gDdr.rscVa, tcsBase + layout.status));
 	}
 	return false;
 }
@@ -1604,12 +1602,13 @@ houji_dvfs_touch(void)
 		while (now > old &&
 		    !__atomic_compare_exchange_n(&gTouchBurstTime, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		}
-		// boot65: Wake ONLY GpuDvfs on 120 Hz display fence wait. Waking CpuDvfs every 8 ms
-		// shrinks its busy sampling window and causes 400+/10s CPU/L3 frequency thrashing;
-		// CpuDvfs still wakes instantaneously on houji_dvfs_touch().
 		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
 			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
+		}
+		if (__atomic_load_n(&CpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
+			__atomic_store_n(&CpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&CpuDvfs::gWakeEvent);
 		}
 	}
 }
@@ -1630,13 +1629,12 @@ houji_dvfs_display_wait(void)
 		absolutetime_to_nanoseconds(now - prev, &gapNs);
 	}
 	if (!prev || gapNs >= 2000000ULL) {
+		// boot66: Wake ONLY GpuDvfs on 120 Hz display fence wait. Waking CpuDvfs every 8 ms
+		// shrinks its busy sampling window and causes 400+/10s CPU/L3 frequency thrashing;
+		// CpuDvfs wakes instantaneously on houji_dvfs_touch() above.
 		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
 			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
-		}
-		if (__atomic_load_n(&CpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
-			__atomic_store_n(&CpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
-			thread_wakeup((event_t)&CpuDvfs::gWakeEvent);
 		}
 	}
 }
