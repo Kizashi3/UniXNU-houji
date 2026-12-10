@@ -234,7 +234,7 @@ void runSpringBoardDictationProbe() {
         static HoujiAvailProbe *probe = nil;
         probe = [HoujiAvailProbe new];
 
-        const char *keys[] = {
+        static const char *keys[] = {
             "com.apple.system.config.network_change",
             "com.apple.assistant.dictation.availability",
             "com.apple.assistant.dictation_availability",
@@ -244,8 +244,8 @@ void runSpringBoardDictationProbe() {
             "com.apple.system.network_change",
             "com.apple.MobileInternetSharing.state",
         };
-        int toks[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
-        uint64_t st0[8] = {0};
+        static int toks[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
+        static uint64_t st0[8] = {0};
         for (int i = 0; i < 8; i++) {
             uint32_t rc = notify_register_check(keys[i], &toks[i]);
             if (rc == NOTIFY_STATUS_OK) {
