@@ -55,5 +55,6 @@ uint32_t houji_dvfs_flags(void);
 int houji_cpu_dvfs_start(void);
 int houji_cpu_dvfs_active(void);
 void houji_gpu_dvfs_start(unsigned bootLevel);
+void houji_dvfs_display_wait(void);
 int houji_panel_is_blank(void);
 }

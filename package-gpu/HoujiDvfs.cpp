@@ -45,6 +45,7 @@ uint32_t gCpuDvfsActive = 0;
 
 uint64_t gTouchTime = 0;
 uint64_t gTouchBurstTime = 0;
+uint64_t gDisplayWaitTime = 0;
 
 uint64_t
 nowNs()
@@ -238,7 +239,113 @@ struct Domain {
 	uint32_t state;
 };
 Domain gDom[kDomains];
+struct L3Domain {
+	IOMemoryMap *map;
+	uintptr_t va;
+	uint32_t khz[kRows];
+	uint8_t index[kRows];
+	unsigned n, cur, low, changes, bad;
+	bool ready;
+};
+L3Domain gL3 = {};
 uint32_t gStarted = 0;
+uint32_t gWakeEvent = 0;
+
+bool
+waitMs(uint32_t ms)
+{
+	if (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return true;
+	}
+	assert_wait_timeout((event_t)&gWakeEvent, THREAD_UNINT, ms, kMillisecondScale);
+	if (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return true;
+	}
+	const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+	return (__atomic_exchange_n(&gWakeEvent, 0u, __ATOMIC_ACQ_REL) != 0u) || (wr == THREAD_AWAKENED);
+}
+
+void
+initL3()
+{
+	IODeviceMemory *m = IODeviceMemory::withRange(0x17d90000ULL, 0x1000ULL);
+	gL3.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+	if (m) {
+		m->release();
+	}
+	gL3.va = gL3.map ? gL3.map->getVirtualAddress() : 0;
+	if (!gL3.va) {
+		return;
+	}
+	const uint32_t en = *reinterpret_cast<const volatile uint32_t *>(gL3.va + 0x0u);
+	if (!(en & 1u)) {
+		return;
+	}
+	gL3.n = 0;
+	uint32_t prevRaw = 0;
+	for (unsigned i = 0; i < kRows; ++i) {
+		const uint32_t raw = *reinterpret_cast<const volatile uint32_t *>(gL3.va + 0x100u + i * 4u);
+		if (!raw || (i > 0 && raw == prevRaw)) {
+			break;
+		}
+		prevRaw = raw;
+		const uint32_t src = raw >> 30;
+		const uint32_t khz = src ? ((raw & 0xffu) * 19200u) : 300000u;
+		if (khz < 192000u || khz > 4000000u) {
+			continue;
+		}
+		bool dup = false;
+		for (unsigned j = 0; j < gL3.n; ++j) {
+			if (gL3.khz[j] == khz) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup) {
+			continue;
+		}
+		unsigned at = gL3.n;
+		while (at > 0 && gL3.khz[at - 1u] > khz) {
+			gL3.khz[at] = gL3.khz[at - 1u];
+			gL3.index[at] = gL3.index[at - 1u];
+			--at;
+		}
+		gL3.khz[at] = khz;
+		gL3.index[at] = (uint8_t)i;
+		++gL3.n;
+	}
+	if (gL3.n < 2u) {
+		return;
+	}
+	const uint32_t initReg = *reinterpret_cast<const volatile uint32_t *>(gL3.va + 0x90u);
+	const uint32_t stateKhz = (*reinterpret_cast<const volatile uint32_t *>(gL3.va + 0x20u) & 0xffu) * 19200u;
+	gL3.cur = 0;
+	for (unsigned i = 0; i < gL3.n; ++i) {
+		if (gL3.index[i] == initReg) {
+			gL3.cur = i;
+			break;
+		}
+	}
+	gL3.ready = true;
+	IOLog("HOUJI L3 DVFS INIT: rows=%u min=%u max=%u init-idx=%u init-kHz=%u state=%u\n",
+	    gL3.n, gL3.khz[0], gL3.khz[gL3.n - 1u], initReg, gL3.khz[gL3.cur], stateKhz);
+}
+
+void
+voteL3(unsigned at)
+{
+	if (!gL3.ready || gL3.bad || at >= gL3.n) {
+		return;
+	}
+	if (!(*reinterpret_cast<const volatile uint32_t *>(gL3.va + 0x0u) & 1u)) {
+		return;
+	}
+	*reinterpret_cast<volatile uint32_t *>(gL3.va + 0x90u) = gL3.index[at];
+	__asm__ volatile("dsb sy" ::: "memory");
+	gL3.cur = at;
+	++gL3.changes;
+}
 
 uint32_t
 rd(const Domain &w, unsigned off)
@@ -352,6 +459,8 @@ worker(void *, wait_result_t)
 	uint32_t stMin[kDomains] = {kU32Max, kU32Max, kU32Max, kU32Max};
 	uint32_t stMax[kDomains] = {};
 	unsigned prevChanges[kDomains] = {};
+	uint32_t l3Min = kU32Max, l3Max = 0;
+	unsigned prevL3Changes = 0;
 
 	uint32_t bootBoost = 1u;
 	PE_parse_boot_argn("houji-boot-boost", &bootBoost, sizeof(bootBoost));
@@ -359,7 +468,7 @@ worker(void *, wait_result_t)
 	bool bootBoostDone = false;
 	unsigned cpuSleepMs = 20u;
 	for (;;) {
-		IOSleep(cpuSleepMs);
+		(void)waitMs(cpuSleepMs);
 		const uint64_t now = mach_absolute_time();
 		const uint64_t dt = now - last;
 		last = now;
@@ -401,7 +510,13 @@ worker(void *, wait_result_t)
 		if (touch != 0 && now >= touch) {
 			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
 		}
+		const uint64_t dispWaitAbs = __atomic_load_n(&gDisplayWaitTime, __ATOMIC_RELAXED);
+		uint64_t dispWaitAgeNs = kU64Max;
+		if (dispWaitAbs != 0 && now >= dispWaitAbs) {
+			absolutetime_to_nanoseconds(now - dispWaitAbs, &dispWaitAgeNs);
+		}
 		const bool blank = (houji_panel_is_blank() != 0);
+		const bool dispWaitActive = !blank && (dispWaitAgeNs < 60000000ULL);
 		const bool boosted = !blank && (touchAgeNs < 400000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
 		const bool bootBoostActive = bootBoost && !bootBoostDone && !blank && curNs < 120000000000ULL &&
@@ -487,11 +602,50 @@ worker(void *, wait_result_t)
 			w.state = rd(w, 0x20u);
 		}
 
+		if (gL3.ready && !gL3.bad) {
+			unsigned maxPBusy = busy[1];
+			if (busy[2] > maxPBusy) maxPBusy = busy[2];
+			if (busy[3] > maxPBusy) maxPBusy = busy[3];
+			unsigned wantL3 = 0u;
+			if (blank) {
+				wantL3 = 0u;
+			} else if (bootBoostActive) {
+				wantL3 = gL3.n - 1u;
+			} else if (framing || boosted || dispWaitActive || maxPBusy >= 150u) {
+				wantL3 = (maxPBusy >= 700u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 700ULL);
+				if (framing || boosted || dispWaitActive) {
+					const unsigned l3Floor = (gL3.n - 1u) / 2u;
+					if (wantL3 < l3Floor) wantL3 = l3Floor;
+				}
+				if (pressure >= 1u) {
+					const uint32_t capKhz = (pressure >= 2u) ? 1152000u : 1344000u;
+					unsigned maxIdx = 0u;
+					while (maxIdx + 1u < gL3.n && gL3.khz[maxIdx + 1u] <= capKhz) ++maxIdx;
+					if (wantL3 > maxIdx) wantL3 = maxIdx;
+				}
+			}
+			if (wantL3 > gL3.cur) {
+				gL3.low = 0u;
+				voteL3(wantL3);
+			} else if (wantL3 < gL3.cur) {
+				const unsigned hold = (framing || boosted || dispWaitActive) ? 4u : 2u;
+				if (++gL3.low >= hold) {
+					gL3.low = 0u;
+					voteL3(wantL3);
+				}
+			} else {
+				gL3.low = 0u;
+			}
+			const uint32_t l3CurKhz = gL3.khz[gL3.cur];
+			if (l3CurKhz < l3Min) l3Min = l3CurKhz;
+			if (l3CurKhz > l3Max) l3Max = l3CurKhz;
+		}
+
 		if (curNs - reportNs >= 10000000000ULL) {
 			reportNs = curNs;
 			const uint64_t denom = sumUs ? sumUs : 1ULL;
 			IOLog("HOUJI CPU DVFS: d0=%u/%u(%u..%u l=%u c=%u) d1=%u/%u(%u..%u l=%u c=%u) "
-			      "d2=%u/%u(%u..%u l=%u c=%u) d3=%u/%u(%u..%u l=%u c=%u) touch=%u frame=%u\n",
+			      "d2=%u/%u(%u..%u l=%u c=%u) d3=%u/%u(%u..%u l=%u c=%u) l3=%u(%u..%u c=%u) touch=%u frame=%u\n",
 			    (unsigned)(reqUs[0] / denom) / 1000u, ((gDom[0].state & 0xffu) * 19200u) / 1000u,
 			    stMin[0] == kU32Max ? 0u : stMin[0] / 1000u, stMax[0] / 1000u, gDom[0].load, gDom[0].changes - prevChanges[0],
 			    (unsigned)(reqUs[1] / denom) / 1000u, ((gDom[1].state & 0xffu) * 19200u) / 1000u,
@@ -500,6 +654,8 @@ worker(void *, wait_result_t)
 			    stMin[2] == kU32Max ? 0u : stMin[2] / 1000u, stMax[2] / 1000u, gDom[2].load, gDom[2].changes - prevChanges[2],
 			    (unsigned)(reqUs[3] / denom) / 1000u, ((gDom[3].state & 0xffu) * 19200u) / 1000u,
 			    stMin[3] == kU32Max ? 0u : stMin[3] / 1000u, stMax[3] / 1000u, gDom[3].load, gDom[3].changes - prevChanges[3],
+			    gL3.ready ? gL3.khz[gL3.cur] / 1000u : 0u,
+			    l3Min == kU32Max ? 0u : l3Min / 1000u, l3Max / 1000u, gL3.changes - prevL3Changes,
 			    boosted ? 1u : 0u, framing ? 1u : 0u);
 			sumUs = 0;
 			for (unsigned id = 0; id < kDomains; ++id) {
@@ -508,6 +664,9 @@ worker(void *, wait_result_t)
 				stMax[id] = 0;
 				prevChanges[id] = gDom[id].changes;
 			}
+			l3Min = kU32Max;
+			l3Max = 0;
+			prevL3Changes = gL3.changes;
 		}
 		bool allFloor = !boosted && !framing;
 		const unsigned quietLoadThr = blank ? 150u : 80u;
@@ -828,6 +987,10 @@ start()
 			(void)vote(id, gDom[id].n - 1u);
 		}
 	}
+	initL3();
+	if (bootBoostInit && gL3.ready && gL3.n > 2u) {
+		voteL3(gL3.n - 1u);
+	}
 	Thermal::start();
 	__atomic_store_n(&gCpuDvfsActive, 1u, __ATOMIC_RELEASE);
 	thread_t t = nullptr;
@@ -1014,6 +1177,15 @@ worker(void *, wait_result_t)
 			}
 		}
 		const bool touchActive = !blank && (touchNs < 200000000ULL);
+		const uint64_t dispWaitAbs = __atomic_load_n(&gDisplayWaitTime, __ATOMIC_RELAXED);
+		uint64_t dispWaitNs = kU64Max;
+		if (dispWaitAbs) {
+			const uint64_t curAbs = mach_absolute_time();
+			if (curAbs >= dispWaitAbs) {
+				absolutetime_to_nanoseconds(curAbs - dispWaitAbs, &dispWaitNs);
+			}
+		}
+		const bool dispWaitActive = !blank && (dispWaitNs < 40000000ULL);
 
 		const uint64_t submits = houji_gpu_submit_activity();
 		const unsigned queued = houji_gpu_outstanding();
@@ -1029,7 +1201,7 @@ worker(void *, wait_result_t)
 			}
 		}
 		/* Only arm 578 MHz idle->active wake boost on real work or touch; ignore trivial 10 FPS idle swaps. */
-		const bool realWork = (busyPermille >= 80u) || (queued != 0u) || (active && touchActive);
+		const bool realWork = (busyPermille >= 80u) || (queued != 0u) || dispWaitActive || (active && touchActive);
 		lastSubmits = submits;
 		if (!realWork && (now - idleAt) >= 80000ULL) {
 			isIdle = true;
@@ -1060,7 +1232,7 @@ worker(void *, wait_result_t)
 			thermal = pCap;
 		}
 		const unsigned cap = thermal < userCap ? thermal : userCap;
-		const unsigned wake = (now < wakeUntil ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
+		const unsigned wake = ((now < wakeUntil || dispWaitActive) ? 1u : 0u) | (now < touchWakeUntil ? 2u : 0u);
 		const unsigned want = houjiGpuChoose(&policy, level, cap, busyPermille, realWork ? 1u : 0u,
 		    touchActive ? 1u : 0u, wake, queued);
 		if (!houjiGpuOppFreqKhz(want)) {
@@ -1073,7 +1245,7 @@ worker(void *, wait_result_t)
 			 * 300 us IFPC GX power-collapse + 74-reg pwrup replay; release after ~60 ms quiet so
 			 * idle drops cleanly back to 231 MHz + bw=0 + IFPC with zero idle power penalty. */
 			const bool wantIfpcHold = !blank &&
-			    (hadSubmit || queued != 0u || touchActive || busyPermille >= 30u || wake != 0u || policy.quiet < 6u);
+			    (hadSubmit || queued != 0u || touchActive || dispWaitActive || busyPermille >= 30u || wake != 0u || policy.quiet < 6u);
 			if (wantIfpcHold && !ifpcHeld) {
 				ifpcHeld = nx769j_gpu::gpuIfpcHoldAcquire();
 			} else if (!wantIfpcHold && ifpcHeld) {
@@ -1179,6 +1351,37 @@ houji_dvfs_touch(void)
 		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
 			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
 			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
+		}
+		if (__atomic_load_n(&CpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
+			__atomic_store_n(&CpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&CpuDvfs::gWakeEvent);
+		}
+	}
+}
+
+void
+houji_dvfs_display_wait(void)
+{
+	const uint64_t now = mach_absolute_time();
+	uint64_t prev = __atomic_load_n(&gDisplayWaitTime, __ATOMIC_RELAXED);
+	while (now > prev &&
+	    !__atomic_compare_exchange_n(&gDisplayWaitTime, &prev, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	if (now <= prev) {
+		return;
+	}
+	uint64_t gapNs = 0;
+	if (prev) {
+		absolutetime_to_nanoseconds(now - prev, &gapNs);
+	}
+	if (!prev || gapNs >= 2000000ULL) {
+		if (__atomic_load_n(&GpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
+			__atomic_store_n(&GpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&GpuDvfs::gWakeEvent);
+		}
+		if (__atomic_load_n(&CpuDvfs::gStarted, __ATOMIC_ACQUIRE) != 0u) {
+			__atomic_store_n(&CpuDvfs::gWakeEvent, 1u, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&CpuDvfs::gWakeEvent);
 		}
 	}
 }
