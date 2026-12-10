@@ -8,6 +8,8 @@ on:
       - '.github/workflows/houji-ios18-data-seed.yml'
       - '.github/workflows/houji-ios18-nativemetal.yml'
       - 'scripts/build-houji-nativemetal.py'
+      - 'userland/HoujiKeyboardGeometry.mm'
+      - '.github/workflows/houji-kb-dylib.yml'
   workflow_dispatch:
     inputs:
       defconfig:

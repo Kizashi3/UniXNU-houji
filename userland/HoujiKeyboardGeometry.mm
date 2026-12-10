@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + TextInput/InputMode diagnostics.
+// Xiaomi 14 (houji) iOS 18.6.2 (22G100) keyboard geometry adaptation + AppleKeyboards default bootstrap + stall guard.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CGGeometry.h>
 #import <objc/message.h>
@@ -27,6 +27,7 @@ using MacSyscallFn = int (*)(const char *, int, void *);
 MacSyscallFn gMacSyscall = nullptr;
 
 constexpr int kHoujiKbDiagCall = 0x484b4231;
+constexpr int kHoujiKbTopCpuCall = 0x484b4232;
 
 void initMacSyscall() {
     if (!gMacSyscall) {
@@ -37,6 +38,12 @@ void initMacSyscall() {
 void kbLogC(const char *msg) {
     if (gMacSyscall && msg && msg[0]) {
         (void)gMacSyscall("HOUJI_KB", kHoujiKbDiagCall, (void *)msg);
+    }
+}
+
+void kbTopCpu(const char *tag) {
+    if (gMacSyscall) {
+        (void)gMacSyscall("HOUJI_KB", kHoujiKbTopCpuCall, (void *)(tag ? tag : "kb"));
     }
 }
 
@@ -55,6 +62,7 @@ struct Insets { CGFloat top, left, bottom, right; };
 using SizeMethod = CGSize (*)(id, SEL, NSInteger);
 using PaddingMethod = Insets (*)(id, SEL, NSInteger, id);
 using WidthMethod = CGFloat (*)(id, SEL);
+using SendEventMethod = void (*)(id, SEL, id);
 
 struct Entry {
     const char *name;
@@ -72,10 +80,18 @@ PaddingMethod gPaddingOriginal = nullptr;
 SEL gPaddingSelector = nullptr;
 WidthMethod gTraitsWidthOriginal = nullptr;
 SEL gTraitsWidthSelector = nullptr;
+SendEventMethod gSendEventOriginal = nullptr;
 
 unsigned gReportCount = 0;
 thread_local bool gInGeometry = false;
 mach_timebase_info_data_t gTimebase = {1, 1};
+std::atomic<uint32_t> gEventCount{0};
+std::atomic<uint32_t> gSlowEventLogs{0};
+std::atomic<uint32_t> gMaxEventMs{0};
+std::atomic<uint32_t> gPingSeq{0};
+std::atomic<uint32_t> gPongSeq{0};
+thread_act_t gMainMachThread = MACH_PORT_NULL;
+bool gWatchdogStarted = false;
 
 uint64_t ticksToMs(uint64_t ticks) {
     if (gTimebase.denom == 0) return 0;
@@ -173,125 +189,233 @@ CGFloat traitsWidthReplacement(id receiver, SEL selector) {
     return result;
 }
 
-NSString *summarizeObj(id obj) {
-    if (!obj) return @"<nil>";
-    if ([obj isKindOfClass:[NSArray class]]) {
-        NSArray *arr = (NSArray *)obj;
-        NSMutableArray *head = [NSMutableArray array];
-        NSUInteger lim = arr.count < 6 ? arr.count : 6;
-        for (NSUInteger i = 0; i < lim; i++) {
-            id item = arr[i];
-            SEL idSel = sel_registerName("identifier");
-            if ([item respondsToSelector:idSel]) {
-                id ident = ((id (*)(id, SEL))objc_msgSend)(item, idSel);
-                [head addObject:ident ? [ident description] : @"?"];
-            } else {
-                [head addObject:[item description]];
-            }
-        }
-        return [NSString stringWithFormat:@"arr(n=%lu)[%@]",
-            (unsigned long)arr.count, [head componentsJoinedByString:@","]];
-    }
-    if ([obj isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *d = (NSDictionary *)obj;
-        return [NSString stringWithFormat:@"dict(n=%lu) keys=%@",
-            (unsigned long)d.count, [[d.allKeys subarrayWithRange:NSMakeRange(0, d.count < 6 ? d.count : 6)] componentsJoinedByString:@","]];
-    }
-    NSString *s = [obj description];
-    if (s.length > 100) s = [s substringToIndex:100];
-    return s;
-}
-
-void dumpInputModeState(const char *tag) {
-    mach_timebase_info(&gTimebase);
+void ensureGlobalKeyboardDefaultsInSpringBoard() {
     @try {
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        id kbs = [ud objectForKey:@"AppleKeyboards"];
-        id langs = [ud objectForKey:@"AppleLanguages"];
-        id loc = [ud objectForKey:@"AppleLocale"];
-        id exp = [ud objectForKey:@"AppleKeyboardsExpanded"];
-        id pkbs = [ud objectForKey:@"ApplePasscodeKeyboards"];
-        report(@"KB-PREF[%s] kbs=%@ exp=%@", tag, summarizeObj(kbs), summarizeObj(exp));
-        report(@"KB-PREF[%s] langs=%@ loc=%@", tag, summarizeObj(langs), summarizeObj(loc));
-        report(@"KB-PREF[%s] passkbs=%@", tag, summarizeObj(pkbs));
+        CFPropertyListRef curKbs = CFPreferencesCopyValue(
+            CFSTR("AppleKeyboards"), kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPropertyListRef curExp = CFPreferencesCopyValue(
+            CFSTR("AppleKeyboardsExpanded"), kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        const bool hasKbs = (curKbs != nullptr) && [(__bridge id)curKbs isKindOfClass:[NSArray class]] &&
+            ((__bridge NSArray *)curKbs).count > 0;
+        const bool hasExp = (curExp != nullptr);
+        if (curKbs) CFRelease(curKbs);
+        if (curExp) CFRelease(curExp);
 
-        CFPropertyListRef cfKbs = CFPreferencesCopyAppValue(CFSTR("AppleKeyboards"), kCFPreferencesAnyApplication);
-        CFPropertyListRef cfLangs = CFPreferencesCopyAppValue(CFSTR("AppleLanguages"), kCFPreferencesAnyApplication);
-        CFPropertyListRef cfDict = CFPreferencesCopyAppValue(CFSTR("Dictation Enabled"), CFSTR("com.apple.assistant.support"));
-        report(@"KB-CFP[%s] kbs=%@ langs=%@ dict=%@",
-            tag,
-            summarizeObj((__bridge id)cfKbs),
-            summarizeObj((__bridge id)cfLangs),
-            summarizeObj((__bridge id)cfDict));
-        if (cfKbs) CFRelease(cfKbs);
-        if (cfLangs) CFRelease(cfLangs);
-        if (cfDict) CFRelease(cfDict);
+        if (hasKbs && hasExp) {
+            report(@"KB-FIX-OK already persisted");
+            return;
+        }
 
-        NSDictionary *imp = [ud persistentDomainForName:@"com.apple.InputModePreferences"];
-        NSDictionary *kbp = [ud persistentDomainForName:@"com.apple.keyboard.preferences"];
-        report(@"KB-DOM[%s] InputModePrefs=%@ kbPrefs=%@", tag, summarizeObj(imp), summarizeObj(kbp));
-
+        NSArray *toWrite = nil;
         Class ctrlCls = NSClassFromString(@"UIKeyboardInputModeController");
         if (ctrlCls) {
-            uint64_t t0 = mach_continuous_time();
             id ctrl = ((id (*)(id, SEL))objc_msgSend)(ctrlCls, sel_registerName("sharedInputModeController"));
-            uint64_t t1 = mach_continuous_time();
             id enIds = ctrl ? ((id (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("enabledInputModeIdentifiers")) : nil;
-            uint64_t t2 = mach_continuous_time();
-            id normIds = ctrl ? ((id (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("normalizedEnabledInputModeIdentifiers")) : nil;
-            uint64_t t3 = mach_continuous_time();
-            id active = ctrl ? ((id (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("activeInputModes")) : nil;
-            uint64_t t4 = mach_continuous_time();
-            id cur = ctrl ? ((id (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("currentInputMode")) : nil;
-            uint64_t t5 = mach_continuous_time();
-            id sup = ctrl ? ((id (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("supportedInputModeIdentifiers")) : nil;
-            uint64_t t6 = mach_continuous_time();
-
-            report(@"KB-CTRL[%s] dt(ms): sh=%llu en=%llu norm=%llu act=%llu cur=%llu sup=%llu",
-                tag,
-                (unsigned long long)ticksToMs(t1 - t0),
-                (unsigned long long)ticksToMs(t2 - t1),
-                (unsigned long long)ticksToMs(t3 - t2),
-                (unsigned long long)ticksToMs(t4 - t3),
-                (unsigned long long)ticksToMs(t5 - t4),
-                (unsigned long long)ticksToMs(t6 - t5));
-            report(@"KB-CTRL[%s] en=%@", tag, summarizeObj(enIds));
-            report(@"KB-CTRL[%s] norm=%@", tag, summarizeObj(normIds));
-            report(@"KB-CTRL[%s] act=%@ cur=%@", tag, summarizeObj(active), summarizeObj(cur));
-            report(@"KB-CTRL[%s] sup=%@", tag, summarizeObj(sup));
+            if ([enIds isKindOfClass:[NSArray class]] && ((NSArray *)enIds).count > 0) {
+                toWrite = (NSArray *)enIds;
+            }
+        }
+        if (!toWrite) {
+            toWrite = @[
+                @"zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic",
+                @"emoji@sw=Emoji",
+                @"en_US@sw=QWERTY;hw=Automatic"
+            ];
         }
 
-        // Also check TIInputModeController / TIGetDefaultInputModesForLanguage timing!
-        using GetDefFn = CFTypeRef (*)(CFStringRef);
-        GetDefFn fnDef = (GetDefFn)dlsym(RTLD_DEFAULT, "TIGetDefaultInputModesForLanguage");
-        if (fnDef) {
-            uint64_t a0 = mach_continuous_time();
-            CFTypeRef r1 = fnDef(CFSTR("zh-Hans"));
-            uint64_t a1 = mach_continuous_time();
-            CFTypeRef r2 = fnDef(CFSTR("en_US"));
-            uint64_t a2 = mach_continuous_time();
-            report(@"KB-TI[%s] def(zh-Hans)=%llums %@ | def(en_US)=%llums %@",
-                tag,
-                (unsigned long long)ticksToMs(a1 - a0), summarizeObj((__bridge id)r1),
-                (unsigned long long)ticksToMs(a2 - a1), summarizeObj((__bridge id)r2));
+        if (!hasKbs) {
+            CFPreferencesSetValue(
+                CFSTR("AppleKeyboards"), (__bridge CFPropertyListRef)toWrite,
+                kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         }
+        if (!hasExp) {
+            NSNumber *one = @1;
+            CFPreferencesSetValue(
+                CFSTR("AppleKeyboardsExpanded"), (__bridge CFPropertyListRef)one,
+                kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        }
+        Boolean ok = CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        report(@"KB-FIX-WRITE ok=%d hadKbs=%d hadExp=%d n=%lu [%@]",
+            (int)ok, (int)hasKbs, (int)hasExp,
+            (unsigned long)toWrite.count, [toWrite componentsJoinedByString:@","]);
 
-        // Check /private/var/mobile/Library/Preferences/.GlobalPreferences.plist file existence & size
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSDictionary *gpAttr = [fm attributesOfItemAtPath:@"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist" error:nil];
-        NSData *gpData = [NSData dataWithContentsOfFile:@"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"];
-        id gpPlist = gpData ? [NSPropertyListSerialization propertyListWithData:gpData options:0 format:nil error:nil] : nil;
-        if ([gpPlist isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *d = (NSDictionary *)gpPlist;
-            report(@"KB-GPFILE[%s] sz=%@ kbs=%@ langs=%@ loc=%@",
-                tag, gpAttr[NSFileSize], summarizeObj(d[@"AppleKeyboards"]),
-                summarizeObj(d[@"AppleLanguages"]), summarizeObj(d[@"AppleLocale"]));
-        } else {
-            report(@"KB-GPFILE[%s] sz=%@ err/nil", tag, gpAttr[NSFileSize]);
-        }
+        // Verify persistence after 2s
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            CFPropertyListRef vKbs = CFPreferencesCopyValue(
+                CFSTR("AppleKeyboards"), kCFPreferencesAnyApplication,
+                kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            CFPropertyListRef vExp = CFPreferencesCopyValue(
+                CFSTR("AppleKeyboardsExpanded"), kCFPreferencesAnyApplication,
+                kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            NSData *gpData = [NSData dataWithContentsOfFile:@"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"];
+            id gpPlist = gpData ? [NSPropertyListSerialization propertyListWithData:gpData options:0 format:nil error:nil] : nil;
+            id fKbs = [gpPlist isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)gpPlist)[@"AppleKeyboards"] : nil;
+            id fExp = [gpPlist isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)gpPlist)[@"AppleKeyboardsExpanded"] : nil;
+            report(@"KB-FIX-VERIFY cfpKbs=%lu cfpExp=%@ fileKbs=%lu fileExp=%@",
+                (unsigned long)([(__bridge id)vKbs isKindOfClass:[NSArray class]] ? ((__bridge NSArray *)vKbs).count : 0),
+                vExp ? [(__bridge id)vExp description] : @"<nil>",
+                (unsigned long)([fKbs isKindOfClass:[NSArray class]] ? ((NSArray *)fKbs).count : 0),
+                fExp ? [fExp description] : @"<nil>");
+            if (vKbs) CFRelease(vKbs);
+            if (vExp) CFRelease(vExp);
+        });
     } @catch (NSException *ex) {
-        report(@"KB-DUMP[%s] exc=%@ %@", tag, ex.name, ex.reason);
+        report(@"KB-FIX-EXC %@ %@", ex.name, ex.reason);
     }
+}
+
+void sendEventReplacement(id receiver, SEL selector, id event) {
+    const uint64_t t0 = mach_continuous_time();
+    if (gSendEventOriginal) {
+        gSendEventOriginal(receiver, selector, event);
+    }
+    const uint64_t dtMs = ticksToMs(mach_continuous_time() - t0);
+    const uint32_t cnt = gEventCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint32_t prevMax = gMaxEventMs.load(std::memory_order_relaxed);
+    while (dtMs > prevMax && !gMaxEventMs.compare_exchange_weak(prevMax, (uint32_t)dtMs, std::memory_order_relaxed)) {}
+    if (dtMs >= 80 && gSlowEventLogs.fetch_add(1, std::memory_order_relaxed) < 6) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "KB18-EV %s(%d) #%u dt=%llums max=%ums",
+            getprogname(), getpid(), cnt, (unsigned long long)dtMs,
+            gMaxEventMs.load(std::memory_order_relaxed));
+        kbLogC(buf);
+    }
+}
+
+void formatSym(uintptr_t addr, char *out, size_t outsz) {
+    if (!addr) {
+        snprintf(out, outsz, "0");
+        return;
+    }
+    Dl_info info = {};
+    if (dladdr((const void *)addr, &info) && info.dli_fname) {
+        const char *slash = strrchr(info.dli_fname, '/');
+        const char *img = slash ? (slash + 1) : info.dli_fname;
+        if (info.dli_sname) {
+            uintptr_t off = addr - (uintptr_t)info.dli_saddr;
+            snprintf(out, outsz, "%s:%s+0x%lx", img, info.dli_sname, (unsigned long)off);
+        } else {
+            uintptr_t off = addr - (uintptr_t)info.dli_fbase;
+            snprintf(out, outsz, "%s+0x%lx", img, (unsigned long)off);
+        }
+    } else {
+        snprintf(out, outsz, "0x%lx", (unsigned long)addr);
+    }
+}
+
+void sampleThreadStack(thread_act_t targetTh, const char *kind, uint64_t metricMs) {
+    if (targetTh == MACH_PORT_NULL) return;
+    uintptr_t frames[6] = {};
+    unsigned nframes = 0;
+
+    if (thread_suspend(targetTh) == KERN_SUCCESS) {
+        arm_thread_state64_t st = {};
+        mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(targetTh, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
+            uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
+            uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
+            frames[nframes++] = pc;
+            if (lr && lr != pc) frames[nframes++] = lr;
+            while (nframes < 6 && fp >= 0x100000000ULL && (fp & 7) == 0) {
+                uintptr_t pair[2] = {0, 0};
+                vm_size_t outSz = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(pair),
+                                      (vm_address_t)pair, &outSz) != KERN_SUCCESS ||
+                    outSz != sizeof(pair)) {
+                    break;
+                }
+                uintptr_t nextFp = pair[0];
+                uintptr_t ret = pair[1];
+#if __has_feature(ptrauth_calls)
+                ret = (uintptr_t)ptrauth_strip((void *)ret, ptrauth_key_return_address);
+#endif
+                if (!ret) break;
+                frames[nframes++] = ret;
+                if (nextFp <= fp || (nextFp - fp) > (1ULL << 20)) break;
+                fp = nextFp;
+            }
+        }
+        (void)thread_resume(targetTh);
+    }
+
+    char s0[64] = "-", s1[64] = "-", s2[64] = "-";
+    if (nframes > 0) formatSym(frames[0], s0, sizeof(s0));
+    if (nframes > 1) formatSym(frames[1], s1, sizeof(s1));
+    if (nframes > 2) formatSym(frames[2], s2, sizeof(s2));
+
+    char buf[236];
+    snprintf(buf, sizeof(buf), "KB18-%s %s(%d) %llums %s | %s | %s",
+        kind, getprogname(), getpid(), (unsigned long long)metricMs, s0, s1, s2);
+    kbLogC(buf);
+
+    if (nframes > 3) {
+        char s3[64] = "-", s4[64] = "-", s5[64] = "-";
+        if (nframes > 3) formatSym(frames[3], s3, sizeof(s3));
+        if (nframes > 4) formatSym(frames[4], s4, sizeof(s4));
+        if (nframes > 5) formatSym(frames[5], s5, sizeof(s5));
+        snprintf(buf, sizeof(buf), "KB18-%s2 %s(%d) %s | %s | %s",
+            kind, getprogname(), getpid(), s3, s4, s5);
+        kbLogC(buf);
+    }
+}
+
+void *stallMonitorThread(void *) {
+    uint32_t stallDumps = 0;
+    uint64_t lastStallDump = 0;
+    uint64_t pendingSince = 0;
+    uint32_t pendingSeq = 0;
+
+    for (int iter = 0; iter < 600; iter++) {
+        usleep(300000);
+        const uint64_t now = mach_continuous_time();
+        const uint32_t pong = gPongSeq.load(std::memory_order_acquire);
+        if (pendingSeq == 0 || pong >= pendingSeq) {
+            pendingSeq = gPingSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+            pendingSince = now;
+            const uint32_t seq = pendingSeq;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                gPongSeq.store(seq, std::memory_order_release);
+            });
+        } else {
+            const uint64_t stallMs = ticksToMs(now - pendingSince);
+            if (stallMs >= 400 && stallDumps < 5 &&
+                (lastStallDump == 0 || ticksToMs(now - lastStallDump) >= 2000)) {
+                lastStallDump = now;
+                stallDumps++;
+                sampleThreadStack(gMainMachThread, "STALL", stallMs);
+                if (stallDumps == 1) kbTopCpu("stall");
+            }
+        }
+    }
+    return nullptr;
+}
+
+void installStallMonitor() {
+    if (gWatchdogStarted) return;
+    gWatchdogStarted = true;
+    mach_timebase_info(&gTimebase);
+
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (appCls) {
+        SEL evSel = sel_registerName("sendEvent:");
+        Method m = class_getInstanceMethod(appCls, evSel);
+        if (m && method_getNumberOfArguments(m) == 3 &&
+            exactType(m, UINT_MAX, "v") && exactType(m, 2, "@")) {
+            gSendEventOriginal = (SendEventMethod)method_getImplementation(m);
+            class_replaceMethod(appCls, evSel, (IMP)sendEventReplacement, method_getTypeEncoding(m));
+        }
+    }
+    gMainMachThread = pthread_mach_thread_np(pthread_self());
+    pthread_t th = nullptr;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, stallMonitorThread, nullptr);
+    pthread_attr_destroy(&attr);
 }
 
 void installHooks() {
@@ -335,14 +459,12 @@ void installHooks() {
     const char *proc = getprogname();
     if (proc && strcmp(proc, "SpringBoard") == 0) {
         report(@"KB18-INIT SpringBoard(%d) sz=%d tr=%d", getpid(), hookedSize, hookedTraits);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            dumpInputModeState("SB");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            ensureGlobalKeyboardDefaultsInSpringBoard();
         });
-    } else if (proc && (strcmp(proc, "Preferences") == 0 || strcmp(proc, "MobileNotes") == 0)) {
-        report(@"KB18-INIT %s(%d) sz=%d tr=%d", proc, getpid(), hookedSize, hookedTraits);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            dumpInputModeState(getprogname());
-        });
+    } else if (proc && (strcmp(proc, "Preferences") == 0 || strcmp(proc, "MobileNotes") == 0 ||
+                        strcmp(proc, "Reminders") == 0 || strcmp(proc, "MobileSafari") == 0)) {
+        installStallMonitor();
     }
 }
 
