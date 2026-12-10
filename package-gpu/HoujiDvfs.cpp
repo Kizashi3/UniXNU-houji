@@ -434,10 +434,10 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
+			const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
 			} else {
-				const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
 				floor = houjiDvfsInteractiveFloorEx(w.khz, activeN, w.load, id != 0u, id == 2u, boosted, framing, &quiet[id]);
 				if (bootBoostActive && w.n > 2u) {
 					const unsigned bFloor = (w.n * 90u) / 100u;
@@ -446,7 +446,6 @@ worker(void *, wait_result_t)
 					}
 				}
 			}
-			const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
 			const unsigned curClamped = (w.cur < activeN) ? w.cur : (activeN - 1u);
 			unsigned at = houjiDvfsChoose(w.khz, activeN, curClamped, w.load, floor, &w.low);
 			unsigned thermal = Thermal::cpuCap(id);
