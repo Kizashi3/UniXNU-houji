@@ -1,7 +1,7 @@
 iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 0906700..96815c3 100644
+index 0906700..fc6f495 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -29,6 +29,7 @@
@@ -12,7 +12,7 @@ index 0906700..96815c3 100644
  
  #include <security/audit/audit.h>
  
-@@ -159,9 +160,45 @@ unix_syscall(
+@@ -159,9 +160,47 @@ unix_syscall(
  
  #if CONFIG_MACF
  	if (__improbable(proc_syscall_filter_mask(proc) != NULL && !bitstr_test(proc_syscall_filter_mask(proc), syscode))) {
@@ -48,10 +48,12 @@ index 0906700..96815c3 100644
 +		} else {
 +			error = mac_proc_check_syscall_unix(proc, syscode);
 +			if (error) {
-+				if (houji_is_net) {
++				if (houji_is_net || (proc != NULL &&
++				    (strcmp(proc->p_comm, "InputUI") == 0 || strcmp(proc->p_comm, "kbd") == 0 ||
++				     strncmp(proc->p_comm, "SBRenderer", 10) == 0))) {
 +					static uint32_t houji_mac_sc_logs = 0;
 +					uint32_t mseq = __atomic_fetch_add(&houji_mac_sc_logs, 1u, __ATOMIC_RELAXED);
-+					if (mseq < 24u) {
++					if (mseq < 32u) {
 +						printf("HOUJI-MAC-SC #%u (%s): sc=%u err=%d\n",
 +						    mseq + 1u, proc->p_comm, (unsigned)syscode, error);
 +					}
@@ -62,7 +64,7 @@ index 0906700..96815c3 100644
  	}
  #endif /* CONFIG_MACF */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..ff29335 100644
+index 64cb18e..38e4623 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -6103,6 +6103,14 @@ exec_extract_strings(struct image_params *imgp)
@@ -80,7 +82,7 @@ index 64cb18e..ff29335 100644
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7885,208 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7885,218 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -220,20 +222,30 @@ index 64cb18e..ff29335 100644
 +		uint32_t air_cache = 1;
 +		PE_parse_boot_argn("houji-air-cache", &air_cache, sizeof(air_cache));
 +		if (air_cache) {
-+			static const char *const dirs[4] = {
++			static const char *const dirs[8] = {
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd",
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal",
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air",
 +			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache",
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-cache",
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-modules",
++			    "/private/var/mobile/Library/Saved Application State",
++			    "/private/var/mobile/Library/Saved Application State/com.apple.InputUI.savedState",
 +			};
 +			int perr = native_gpu_addon_parents(p, scratch,
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air/.keep");
 +			int perr2 = native_gpu_addon_parents(p, scratch,
 +			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache/.keep");
++			(void)native_gpu_addon_parents(p, scratch,
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-cache/.keep");
++			(void)native_gpu_addon_parents(p, scratch,
++			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-modules/.keep");
++			(void)native_gpu_addon_parents(p, scratch,
++			    "/private/var/mobile/Library/Saved Application State/com.apple.InputUI.savedState/.keep");
 +			int aerr = perr ? perr : perr2;
 +			if (!aerr) {
 +				vfs_context_t ctx = vfs_context_current();
-+				for (int k = 0; k < 4 && !aerr; ++k) {
++				for (int k = 0; k < 8 && !aerr; ++k) {
 +					vnode_t dvp = NULLVP;
 +					aerr = vnode_lookup(dirs[k], VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
 +					if (!aerr) {
@@ -289,7 +301,7 @@ index 64cb18e..ff29335 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8273,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8283,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -326,7 +338,7 @@ index 64cb18e..ff29335 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8429,145 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8439,145 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -472,7 +484,7 @@ index 64cb18e..ff29335 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8604,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8614,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -490,7 +502,7 @@ index 64cb18e..ff29335 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8637,65 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8647,65 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -557,14 +569,16 @@ index 64cb18e..ff29335 100644
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index d5d5b16..3e59924 100644
+index d5d5b16..c6a8036 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1503,6 +1503,9 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1503,6 +1503,11 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	bool proc_exiting = false;
  
  #if DEVELOPMENT || DEBUG
-+	if (strcmp(p->p_comm, "configd") == 0 || strcmp(p->p_comm, "wifid") == 0) {
++	if (strcmp(p->p_comm, "configd") == 0 || strcmp(p->p_comm, "wifid") == 0 ||
++	    strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "kbd") == 0 ||
++	    strncmp(p->p_comm, "SBRenderer", 10) == 0 || strcmp(p->p_comm, "Spotlight") == 0) {
 +		printf("HOUJI-NET-EXIT: %s pid=%d rv=0x%x\n", p->p_comm, proc_pid(p), rv);
 +	}
  	/*
@@ -748,7 +762,7 @@ index 6101a44..131f518 100644
  	*result = res;
  
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 7b3c26a..e43f17c 100644
+index 7b3c26a..6f3e263 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -89,6 +89,12 @@
@@ -764,7 +778,7 @@ index 7b3c26a..e43f17c 100644
  #include <sys/reason.h>
  #include <security/mac_mach_internal.h>
  #include <string.h>
-@@ -948,6 +954,62 @@ exception_triage(
+@@ -948,6 +954,67 @@ exception_triage(
  #endif /* MACH_BSD */
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -792,7 +806,12 @@ index 7b3c26a..e43f17c 100644
 +			     strcmp(hname, "networkd") == 0 ||
 +			     strncmp(hname, "nesessionmanage", 15) == 0 ||
 +			     strncmp(hname, "iconservices", 12) == 0 ||
-+			     strncmp(hname, "com.apple.datami", 16) == 0)) {
++			     strncmp(hname, "com.apple.datami", 16) == 0 ||
++			     strcmp(hname, "InputUI") == 0 ||
++			     strcmp(hname, "kbd") == 0 ||
++			     strcmp(hname, "textinputd") == 0 ||
++			     strcmp(hname, "Spotlight") == 0 ||
++			     strncmp(hname, "SBRenderer", 10) == 0)) {
 +				static uint32_t houji_exc_logs = 0;
 +				uint32_t seq = os_atomic_inc_orig(&houji_exc_logs, relaxed);
 +				if (seq < 48u) {

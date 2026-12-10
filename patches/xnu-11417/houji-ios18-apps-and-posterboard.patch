@@ -6,7 +6,7 @@ Upstream UniXNU-sheng fixes for built-in system apps and PosterBoard wallpapers 
 5. Read-only CTL_HW/HW_PAGESIZE sandbox exemption for sandboxed Metal clients.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index ff29335..315e26b 100644
+index 38e4623..faee35a 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -7781,30 +7781,25 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
@@ -87,7 +87,7 @@ index ff29335..315e26b 100644
 +	 * (bind_vfsops.c), the rebuilt database stays valid across reboots so we only drop once per marker (avoiding a ~145s
 +	 * lsd cold rebuild on every boot). Pass houji-ls-drop=1 to force a fresh rebuild.
 +	 * Status: -2 skipped (marker present), -errno on failure, or removed * 1000 + data containers looked at. */
-+	static const char marker[] = "/private/var/db/.houji-ls-v4-bindattr";
++	static const char marker[] = "/private/var/db/.houji-ls-v5-vgetfs";
 +	vfs_context_t mctx = vfs_context_current();
 +	uint32_t force_drop = 0;
 +	PE_parse_boot_argn("houji-ls-drop", &force_drop, sizeof(force_drop));
@@ -174,7 +174,7 @@ index ff29335..315e26b 100644
  
  	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
  	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
-@@ -8604,15 +8654,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8614,15 +8664,24 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -220,7 +220,7 @@ index 4d57bb5..c9a167a 100644
  		    namestring,
  		    name,
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
-index 4466a64..f982c01 100644
+index 4466a64..0d3aabe 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
 @@ -99,6 +99,10 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
@@ -371,7 +371,7 @@ index 4466a64..f982c01 100644
  		volattr->nativeattr.dirattr    = 0;
  		volattr->nativeattr.fileattr   = 0;
  		volattr->nativeattr.forkattr   = 0;
-@@ -542,6 +597,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -542,6 +597,83 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -392,7 +392,7 @@ index 4466a64..f982c01 100644
 +	char * rootpath = NULL;
 +	const char * relative = NULL;
 +	size_t rootlen;
-+	int len, error;
++	int error;
 +
 +	*vpp = NULLVP;
 +	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
@@ -412,12 +412,20 @@ index 4466a64..f982c01 100644
 +	}
 +	lowerpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
 +	rootpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
-+	len = MAXPATHLEN;
-+	error = vn_getpath(lowervp, lowerpath, &len);
++	lowerpath[0] = '\0';
++	rootpath[0] = '\0';
++	size_t slen = MAXPATHLEN;
++	error = vn_getpath_ext(lowervp, NULL, lowerpath, &slen,
++	    VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE);
 +	vnode_put(lowervp);
 +	if (error == 0) {
-+		len = MAXPATHLEN;
-+		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
++		error = vnode_get(bindm->bindm_lowerrootvp);
++		if (error == 0) {
++			size_t rlen = MAXPATHLEN;
++			error = vn_getpath_ext(bindm->bindm_lowerrootvp, NULL, rootpath, &rlen,
++			    VN_GETPATH_FSENTER | VN_GETPATH_VOLUME_RELATIVE);
++			vnode_put(bindm->bindm_lowerrootvp);
++		}
 +	}
 +	if (error == 0) {
 +		rootlen = strlen(rootpath);
@@ -428,6 +436,17 @@ index 4466a64..f982c01 100644
 +		}
 +		error = relative && *relative ? vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, bindm->bindm_rootvp) : ENOENT;
 +	}
++	{
++		static uint32_t houji_vget_logs = 0;
++		if (houji_vget_logs < 16u || error != 0) {
++			uint32_t seq = __atomic_fetch_add(&houji_vget_logs, 1u, __ATOMIC_RELAXED);
++			if (seq < 24u) {
++				printf("HOUJI-BINDFS-VGET #%u: ino=%llu err=%d lower=%s root=%s rel=%s\n",
++				    seq + 1u, (unsigned long long)ino, error, lowerpath, rootpath,
++				    relative ? relative : "(null)");
++			}
++		}
++	}
 +	kfree_data(lowerpath, MAXPATHLEN);
 +	kfree_data(rootpath, MAXPATHLEN);
 +	return error;
@@ -436,7 +455,7 @@ index 4466a64..f982c01 100644
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -555,6 +668,7 @@ struct vfsops bindfs_vfsops = {
+@@ -555,6 +687,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
@@ -668,7 +687,7 @@ index 7e94031..ef76ea4 100644
  iokit_lookup_ident_port(
  	ipc_port_t      port)
 diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
-index f91e128..e738d67 100644
+index f91e128..6b1af16 100644
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
 @@ -129,6 +129,9 @@
@@ -681,7 +700,7 @@ index f91e128..e738d67 100644
  #include <ipc/ipc_voucher.h>
  #include <kern/sync_sema.h>
  #include <kern/work_interval.h>
-@@ -588,14 +591,30 @@ ipc_kobject_server_internal(
+@@ -588,14 +591,31 @@ ipc_kobject_server_internal(
  	int idx = ptr->kobjidx;
  	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
  
@@ -705,7 +724,8 @@ index f91e128..e738d67 100644
 +				kname[0] = '\0';
 +				proc_selfname(kname, (int)sizeof(kname));
 +				if (strcmp(kname, "configd") == 0 || strcmp(kname, "wifid") == 0 ||
-+				    strcmp(kname, "Preferences") == 0) {
++				    strcmp(kname, "Preferences") == 0 || strcmp(kname, "InputUI") == 0 ||
++				    strcmp(kname, "kbd") == 0 || strncmp(kname, "SBRenderer", 10) == 0) {
 +					uint32_t seq = os_atomic_inc_orig(&houji_kobj_deny, relaxed) + 1u;
 +					printf("HOUJI-KOBJ-DENY #%u (%s): msgh=%d idx=%d kr=0x%x\n",
 +					    seq, kname, (int)request_msgh_id, idx, (unsigned)kr);

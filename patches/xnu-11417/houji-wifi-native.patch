@@ -4632,7 +4632,7 @@ new file mode 100644
 index 0000000..33cd3de
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network.h
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,347 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * 20H392 IO80211 station request ABI. Apple80211AssociateAsync at
 + * 0x1d3ebf830 passes 0x250 bytes; 0x1d3ec0ab0 stores the derived 32-byte
@@ -4791,11 +4791,13 @@ index 0000000..33cd3de
 +    *out=scan;return GWI_OK;
 +}
 +#define GWN_ASSOCIATE_BYTES_MODERN 0x290u
++#define GWN_ASSOCIATE_BYTES_IOS18 0x384u
 +static inline int gwn_join_decode(const struct gwi_request *q,struct gwn_join *out) {
 +    if(!q || !out || q->set!=1 || q->type!=GWN_ASSOCIATE || !q->data ||
-+       (q->bytes!=GWN_ASSOCIATE_BYTES && q->bytes!=GWN_ASSOCIATE_BYTES_MODERN))return GWI_ARGUMENT;
++       (q->bytes!=GWN_ASSOCIATE_BYTES && q->bytes!=GWN_ASSOCIATE_BYTES_MODERN &&
++        q->bytes!=GWN_ASSOCIATE_BYTES_IOS18))return GWI_ARGUMENT;
 +    const uint8_t *p=q->data;
-+    const unsigned modern=(q->bytes==GWN_ASSOCIATE_BYTES_MODERN);
++    const unsigned modern=(q->bytes==GWN_ASSOCIATE_BYTES_MODERN || q->bytes==GWN_ASSOCIATE_BYTES_IOS18);
 +    const unsigned auth_lo=modern?gwq_u32(p+8):gwq_u16(p+6);
 +    const unsigned auth=modern?gwq_u32(p+12):gwq_u16(p+8);
 +    const uint8_t *net=p+(modern?16:12);
@@ -4983,7 +4985,7 @@ new file mode 100644
 index 0000000..fff30c8
 --- /dev/null
 +++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,456 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent
 + * Runtime bridge, included after the serialized MHI/CE/WMI and DMA helpers.
 + * BSD never accesses device registers. RX and EAPOL are deferred until the
@@ -5354,10 +5356,14 @@ index 0000000..fff30c8
 +            }
 +            struct gwn_join join;int error=gwn_join_decode(&q,&join);
 +            if(error) {
-+                const uint8_t *rp=(q.data && q.bytes==GWN_ASSOCIATE_BYTES)?q.data:NULL;
++                const unsigned is_mod=(q.bytes==GWN_ASSOCIATE_BYTES_MODERN || q.bytes==GWN_ASSOCIATE_BYTES_IOS18);
++                const uint8_t *rp=(q.data && (q.bytes==GWN_ASSOCIATE_BYTES || is_mod))?q.data:NULL;
 +                IOLog("HOUJI WIFI ASSOC-REJ: stage=decode err=%d bytes=%zu ver=%u apm=%u al=%u au=0x%x kver=%u klen=%u cip=%u rsn=%u\n",
-+                    error,q.bytes,rp?gwq_u32(rp):0u,rp?gwq_u16(rp+4):0u,rp?gwq_u16(rp+6):0u,rp?gwq_u16(rp+8):0u,
-+                    rp?gwq_u32(rp+56):0u,rp?gwq_u32(rp+60):0u,rp?gwq_u32(rp+64):0u,rp?gwq_u16(rp+204):0u);
++                    error,q.bytes,rp?gwq_u32(rp):0u,rp?gwq_u16(rp+4):0u,
++                    rp?(is_mod?gwq_u32(rp+8):gwq_u16(rp+6)):0u,
++                    rp?(is_mod?gwq_u32(rp+12):gwq_u16(rp+8)):0u,
++                    rp?gwq_u32(rp+(is_mod?60:56)):0u,rp?gwq_u32(rp+(is_mod?64:60)):0u,
++                    rp?gwq_u32(rp+(is_mod?68:64)):0u,rp?gwq_u16(rp+(is_mod?208:204)):0u);
 +                return error;
 +            }
 +            if(join.rsn_bytes) {
