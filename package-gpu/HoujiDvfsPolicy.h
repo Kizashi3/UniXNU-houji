@@ -19,21 +19,25 @@ houjiDvfsInteractiveFloorEx(const uint32_t *khz, unsigned n, unsigned busy,
 	const bool active = *quiet < 4u;
 	unsigned pct = 0u;
 	if (prime) {
-		/* Cortex-X4 prime core (5.9x A520 power): pure demand scaling unless genuinely loaded. */
-		if (touch && active && busy >= 300u) {
-			pct = 45u;
-		} else if (frame && active && busy >= 400u) {
-			pct = 45u;
+		/* Cortex-X4 prime core: stay idle when quiet, boost cleanly to 55% during loaded 120 Hz UI/Metal. */
+		if (touch && active && busy >= 200u) {
+			pct = 55u;
+		} else if (frame && active && busy >= 250u) {
+			pct = 50u;
 		}
 	} else if (performance) {
+		/* A720-big/mid: hold 65% during touch+frame (~1.6 GHz) and 50% during inertia fling so 120 Hz
+		 * backboardd + NativeMetal CPU recording never starves at ~1.0 GHz and misses the 8.33 ms budget. */
 		if (touch && active) {
-			pct = frame ? 45u : 40u;
-		} else if (frame && active && busy >= 150u) {
-			pct = 30u;
+			pct = frame ? 65u : 55u;
+		} else if (frame && active && busy >= 120u) {
+			pct = 50u;
 		}
 	} else {
 		if (touch && frame && active) {
-			pct = 30u;
+			pct = 50u;
+		} else if (frame && active && busy >= 200u) {
+			pct = 40u;
 		}
 	}
 	unsigned floor = 0u;
@@ -71,8 +75,8 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		busy = 1000u;
 	}
 	unsigned want = n - 1u;
-	const unsigned burstThr = floor > 0u ? 880u : 920u;
-	const uint64_t scale = floor > 0u ? 130ULL : 120ULL;
+	const unsigned burstThr = floor > 0u ? 750u : 920u;
+	const uint64_t scale = floor > 0u ? 160ULL : 120ULL;
 	if (busy < burstThr) {
 		const uint64_t need = (uint64_t)khz[cur] * busy * scale / 100000ULL;
 		want = floor;
@@ -98,7 +102,7 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		*low = 0u;
 		return cur;
 	}
-	const unsigned hold = floor > 0u ? 2u : 1u;
+	const unsigned hold = floor > 0u ? 4u : 1u;
 	if (++*low < hold) {
 		return cur;
 	}

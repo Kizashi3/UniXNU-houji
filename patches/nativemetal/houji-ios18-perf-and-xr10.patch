@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7ed93c8..2193cee 100644
+index 7ed93c8..a67875f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -31,6 +31,7 @@
@@ -28,14 +28,35 @@ index 7ed93c8..2193cee 100644
      });
      return sIsWs;
  }
-@@ -2114,6 +2115,187 @@ struct NMV2DirectRootCpuScope {
+@@ -1929,13 +1930,16 @@ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+ // BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+-    return 64ULL * 1024ULL * 1024ULL;
++    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
+     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
+ }
+ static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
++static inline size_t nm_v2_owned_tex_pool_max_count(void) {
++    return nm_v2_is_window_server_proc() ? 128u : kNMV2OwnedTexPoolMaxCount;
++}
+ static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+ static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
+ 
+@@ -2114,6 +2118,277 @@ struct NMV2DirectRootCpuScope {
  
  static char kNMV2PresentQueueKey = 0;
  
 +// ============================================================================
-+// Apple Extended-Range 10-bit XR (BGR10_XR / BGRA10_XR + _sRGB) -> RGBA16Float
++// Apple Extended-Range 10-bit XR (550..555) -> RGBA16Float
 +// ============================================================================
 +// Exact Apple Metal spec:
++//   - MTLPixelFormatRGB10A8_2P_XR10 (550) / _sRGB (551): bi-planar ('b3a8'):
++//     Plane 0 = 32 bpp uint32 LE (bits [9:0]=B, [19:10]=G, [29:20]=R, [31:30]=0),
++//     Plane 1 = 8 bpp full-range alpha (a8 / 255.0).
 +//   - MTLPixelFormatBGRA10_XR (552) / BGRA10_XR_sRGB (553): 64 bpp, 4x uint16 LE
 +//     [B, G, R, A], 10-bit fixed-point in bits [15:6], low 6 bits zero; alpha clamped [0, 1].
 +//   - MTLPixelFormatBGR10_XR  (554) / BGR10_XR_sRGB  (555): 32 bpp, uint32 LE
@@ -43,19 +64,23 @@ index 7ed93c8..2193cee 100644
 +//   - Linear value: v = (u - 384.0f) / 510.0f  (range [-0.752941, +1.252941]).
 +//   - Extended sRGB: sign(v) * srgb_transfer(|v|).
 +enum : uint8_t {
-+    kNMV2Xr10None     = 0u,
-+    kNMV2Xr10Bgr      = 1u, // 554 MTLPixelFormatBGR10_XR
-+    kNMV2Xr10BgrSrgb  = 2u, // 555 MTLPixelFormatBGR10_XR_sRGB
-+    kNMV2Xr10Bgra     = 3u, // 552 MTLPixelFormatBGRA10_XR
-+    kNMV2Xr10BgraSrgb = 4u, // 553 MTLPixelFormatBGRA10_XR_sRGB
++    kNMV2Xr10None       = 0u,
++    kNMV2Xr10Bgr        = 1u, // 554 MTLPixelFormatBGR10_XR
++    kNMV2Xr10BgrSrgb    = 2u, // 555 MTLPixelFormatBGR10_XR_sRGB
++    kNMV2Xr10Bgra       = 3u, // 552 MTLPixelFormatBGRA10_XR
++    kNMV2Xr10BgraSrgb   = 4u, // 553 MTLPixelFormatBGRA10_XR_sRGB
++    kNMV2Xr10BgrA8      = 5u, // 550 MTLPixelFormatRGB10A8_2P_XR10 ('b3a8')
++    kNMV2Xr10BgrA8Srgb  = 6u, // 551 MTLPixelFormatRGB10A8_2P_XR10_sRGB
 +};
 +
 +static inline uint8_t nm_v2_xr10_kind(MTLPixelFormat fmt) {
 +    switch ((uint64_t)fmt) {
-+        case 554ULL: return kNMV2Xr10Bgr;
-+        case 555ULL: return kNMV2Xr10BgrSrgb;
++        case 550ULL: return kNMV2Xr10BgrA8;
++        case 551ULL: return kNMV2Xr10BgrA8Srgb;
 +        case 552ULL: return kNMV2Xr10Bgra;
 +        case 553ULL: return kNMV2Xr10BgraSrgb;
++        case 554ULL: return kNMV2Xr10Bgr;
++        case 555ULL: return kNMV2Xr10BgrSrgb;
 +        default:     return kNMV2Xr10None;
 +    }
 +}
@@ -65,7 +90,11 @@ index 7ed93c8..2193cee 100644
 +}
 +
 +static inline BOOL nm_v2_xr10_is_srgb(uint8_t kind) {
-+    return (kind == kNMV2Xr10BgrSrgb || kind == kNMV2Xr10BgraSrgb) ? YES : NO;
++    return (kind == kNMV2Xr10BgrSrgb || kind == kNMV2Xr10BgraSrgb || kind == kNMV2Xr10BgrA8Srgb) ? YES : NO;
++}
++
++static inline BOOL nm_v2_xr10_is_biplanar_a8(uint8_t kind) {
++    return (kind == kNMV2Xr10BgrA8 || kind == kNMV2Xr10BgrA8Srgb) ? YES : NO;
 +}
 +
 +static inline uint16_t nm_v2_xr10_f32_to_f16_bits(float f) {
@@ -97,6 +126,7 @@ index 7ed93c8..2193cee 100644
 +    uint16_t lin[1024];
 +    uint16_t srgb[1024];
 +    uint16_t alpha[1024];
++    uint16_t a8[256];
 +};
 +
 +static const NMV2Xr10DecodeLuts &nm_v2_xr10_decode_luts(void) {
@@ -110,6 +140,9 @@ index 7ed93c8..2193cee 100644
 +            const float ca = (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
 +            sLuts.alpha[u] = nm_v2_xr10_f32_to_f16_bits(ca);
 +        }
++        for (uint32_t a = 0u; a < 256u; ++a) {
++            sLuts.a8[a] = nm_v2_xr10_f32_to_f16_bits((float)a * (1.0f / 255.0f));
++        }
 +    });
 +    return sLuts;
 +}
@@ -120,6 +153,12 @@ index 7ed93c8..2193cee 100644
 +    if (scaled <= 0.0f) return 0u;
 +    if (scaled >= 1023.0f) return 1023u;
 +    return (uint32_t)scaled;
++}
++
++static inline uint8_t nm_v2_xr10_quantize_a8(float v) {
++    if (!(v == v) || v <= 0.0f) return 0u;
++    if (v >= 1.0f) return 255u;
++    return (uint8_t)(v * 255.0f + 0.5f);
 +}
 +
 +static const uint16_t *nm_v2_xr10_srgb_encode_lut(void) {
@@ -142,17 +181,7 @@ index 7ed93c8..2193cee 100644
 +    const NMV2Xr10DecodeLuts &luts = nm_v2_xr10_decode_luts();
 +    const uint16_t *lutRgb = nm_v2_xr10_is_srgb(kind) ? luts.srgb : luts.lin;
 +    uint16_t *out = (uint16_t *)dst;
-+    if (kind == kNMV2Xr10Bgr || kind == kNMV2Xr10BgrSrgb) {
-+        const uint32_t *in32 = (const uint32_t *)src;
-+        for (uint32_t x = 0u; x < width; ++x) {
-+            const uint32_t p = in32[x];
-+            out[0] = lutRgb[(p >> 20u) & 0x3FFu]; // R
-+            out[1] = lutRgb[(p >> 10u) & 0x3FFu]; // G
-+            out[2] = lutRgb[p & 0x3FFu];          // B
-+            out[3] = 0x3C00u;                     // A = 1.0f in fp16
-+            out += 4;
-+        }
-+    } else {
++    if (kind == kNMV2Xr10Bgra || kind == kNMV2Xr10BgraSrgb) {
 +        const uint16_t *in16 = (const uint16_t *)src;
 +        const uint16_t *lutA = luts.alpha;
 +        for (uint32_t x = 0u; x < width; ++x) {
@@ -167,6 +196,33 @@ index 7ed93c8..2193cee 100644
 +            in16 += 4;
 +            out += 4;
 +        }
++    } else {
++        const uint32_t *in32 = (const uint32_t *)src;
++        for (uint32_t x = 0u; x < width; ++x) {
++            const uint32_t p = in32[x];
++            out[0] = lutRgb[(p >> 20u) & 0x3FFu]; // R
++            out[1] = lutRgb[(p >> 10u) & 0x3FFu]; // G
++            out[2] = lutRgb[p & 0x3FFu];          // B
++            out[3] = 0x3C00u;                     // A = 1.0f in fp16
++            out += 4;
++        }
++    }
++}
++
++static void nm_v2_xr10_2p_decode_row_to_rgba16f(uint8_t kind, const uint8_t *srcRgb, const uint8_t *srcAlpha,
++                                                uint8_t *dst, uint32_t width) {
++    const NMV2Xr10DecodeLuts &luts = nm_v2_xr10_decode_luts();
++    const uint16_t *lutRgb = nm_v2_xr10_is_srgb(kind) ? luts.srgb : luts.lin;
++    const uint16_t *lutA8 = luts.a8;
++    const uint32_t *in32 = (const uint32_t *)srcRgb;
++    uint16_t *out = (uint16_t *)dst;
++    for (uint32_t x = 0u; x < width; ++x) {
++        const uint32_t p = in32[x];
++        out[0] = lutRgb[(p >> 20u) & 0x3FFu]; // R
++        out[1] = lutRgb[(p >> 10u) & 0x3FFu]; // G
++        out[2] = lutRgb[p & 0x3FFu];          // B
++        out[3] = lutA8[srcAlpha[x]];          // A (plane 1)
++        out += 4;
 +    }
 +}
 +
@@ -174,7 +230,24 @@ index 7ed93c8..2193cee 100644
 +    const uint16_t *in16 = (const uint16_t *)src;
 +    const BOOL isSrgb = nm_v2_xr10_is_srgb(kind);
 +    const uint16_t *srgbLut = isSrgb ? nm_v2_xr10_srgb_encode_lut() : nullptr;
-+    if (kind == kNMV2Xr10Bgr || kind == kNMV2Xr10BgrSrgb) {
++    if (kind == kNMV2Xr10Bgra || kind == kNMV2Xr10BgraSrgb) {
++        uint16_t *out16 = (uint16_t *)dst;
++        for (uint32_t x = 0u; x < width; ++x) {
++            const uint32_t r = srgbLut ? srgbLut[in16[0]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[0]));
++            const uint32_t g = srgbLut ? srgbLut[in16[1]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[1]));
++            const uint32_t b = srgbLut ? srgbLut[in16[2]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[2]));
++            float af = nm_v2_xr10_f16_bits_to_f32(in16[3]);
++            if (!(af == af) || af < 0.0f) af = 0.0f;
++            else if (af > 1.0f) af = 1.0f;
++            const uint32_t a = nm_v2_xr10_quantize_f32(af);
++            out16[0] = (uint16_t)(b << 6u);
++            out16[1] = (uint16_t)(g << 6u);
++            out16[2] = (uint16_t)(r << 6u);
++            out16[3] = (uint16_t)(a << 6u);
++            in16 += 4;
++            out16 += 4;
++        }
++    } else {
 +        uint32_t *out32 = (uint32_t *)dst;
 +        if (srgbLut) {
 +            for (uint32_t x = 0u; x < width; ++x) {
@@ -193,39 +266,74 @@ index 7ed93c8..2193cee 100644
 +                in16 += 4;
 +            }
 +        }
-+    } else {
-+        uint16_t *out16 = (uint16_t *)dst;
-+        for (uint32_t x = 0u; x < width; ++x) {
-+            const uint32_t r = srgbLut ? srgbLut[in16[0]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[0]));
-+            const uint32_t g = srgbLut ? srgbLut[in16[1]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[1]));
-+            const uint32_t b = srgbLut ? srgbLut[in16[2]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[2]));
-+            float af = nm_v2_xr10_f16_bits_to_f32(in16[3]);
-+            if (!(af == af) || af < 0.0f) af = 0.0f;
-+            else if (af > 1.0f) af = 1.0f;
-+            const uint32_t a = nm_v2_xr10_quantize_f32(af);
-+            out16[0] = (uint16_t)(b << 6u);
-+            out16[1] = (uint16_t)(g << 6u);
-+            out16[2] = (uint16_t)(r << 6u);
-+            out16[3] = (uint16_t)(a << 6u);
-+            in16 += 4;
-+            out16 += 4;
++    }
++}
++
++static void nm_v2_xr10_2p_encode_row_from_rgba16f(uint8_t kind, const uint8_t *src, uint8_t *dstRgb,
++                                                  uint8_t *dstAlpha, uint32_t width) {
++    const uint16_t *in16 = (const uint16_t *)src;
++    const BOOL isSrgb = nm_v2_xr10_is_srgb(kind);
++    const uint16_t *srgbLut = isSrgb ? nm_v2_xr10_srgb_encode_lut() : nullptr;
++    uint32_t *out32 = (uint32_t *)dstRgb;
++    for (uint32_t x = 0u; x < width; ++x) {
++        const uint32_t r = srgbLut ? srgbLut[in16[0]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[0]));
++        const uint32_t g = srgbLut ? srgbLut[in16[1]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[1]));
++        const uint32_t b = srgbLut ? srgbLut[in16[2]] : nm_v2_xr10_quantize_f32(nm_v2_xr10_f16_bits_to_f32(in16[2]));
++        out32[x] = (r << 20u) | (g << 10u) | b;
++        dstAlpha[x] = nm_v2_xr10_quantize_a8(nm_v2_xr10_f16_bits_to_f32(in16[3]));
++        in16 += 4;
++    }
++}
++
++static inline BOOL nm_v2_xr10_2p_resolve_alpha_plane(IOSurfaceRef surf, void *surfBase, size_t allocSize,
++                                                     uint64_t p0RelOff, size_t p0Bpr, size_t planeHeight,
++                                                     uint32_t width, uint8_t **outAlphaBase, size_t *outAlphaBpr) {
++    *outAlphaBase = nullptr;
++    *outAlphaBpr = 0u;
++    if (!surf || !surfBase || allocSize == 0u || planeHeight == 0u || width == 0u) return NO;
++    const size_t pcnt = IOSurfaceGetPlaneCount(surf);
++    if (pcnt < 2u) return NO;
++    uint8_t *aBase = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
++    size_t aBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
++    size_t aH = IOSurfaceGetHeightOfPlane(surf, 1);
++    if (!aBase || aBpr == 0u || aH == 0u) {
++        // Fallback matching upstream 'b3a8' linear 64B-aligned plane layout when per-plane bpr==0.
++        const size_t row1 = ((size_t)width + 63u) & ~(size_t)63u;
++        const uint64_t aOff = p0RelOff + (uint64_t)p0Bpr * (uint64_t)planeHeight;
++        if (aOff <= (uint64_t)allocSize &&
++            (uint64_t)row1 * (uint64_t)planeHeight <= (uint64_t)allocSize - aOff) {
++            aBase = (uint8_t *)surfBase + aOff;
++            aBpr = row1;
++            aH = planeHeight;
 +        }
 +    }
++    if (!aBase || aBpr < (size_t)width || aH < planeHeight) return NO;
++    const uintptr_t sAddr = (uintptr_t)surfBase;
++    const uintptr_t aAddr = (uintptr_t)aBase;
++    if (aAddr < sAddr) return NO;
++    const uint64_t aRel = (uint64_t)(aAddr - sAddr);
++    const uint64_t lastRowNeed = (planeHeight > 1u)
++        ? ((uint64_t)(planeHeight - 1u) * (uint64_t)aBpr + (uint64_t)width)
++        : (uint64_t)width;
++    if (aRel > (uint64_t)allocSize || lastRowNeed > (uint64_t)allocSize - aRel) return NO;
++    *outAlphaBase = aBase;
++    *outAlphaBpr = aBpr;
++    return YES;
 +}
 +
  @interface NMV2IoSurfaceShadowRoot : NSObject {
  @public
      __weak id<MTLDevice> _device;
-@@ -2138,6 +2320,8 @@ static char kNMV2PresentQueueKey = 0;
+@@ -2138,6 +2413,8 @@ static char kNMV2PresentQueueKey = 0;
      BOOL _shadowHasValidData;     // YES iff shadow BO matches IOSurface at _lastSyncedSeed
      BOOL _directNeedsCpuClean;    // YES after shadow writeback/CPU write until direct reader cleans CPU cache
      uint32_t _lastSyncedSeed;
-+    uint8_t _xr10Kind;            // Non-zero when IOSurface is Apple BGR10_XR/BGRA10_XR transcoded to RGBA16F shadow BO
++    uint8_t _xr10Kind;            // Non-zero when IOSurface is Apple XR10 (550..555) transcoded to RGBA16F shadow BO
 +    uint32_t _xr10Width;          // Active pixel width for XR10 row encode/decode
      BOOL _faulted;                // Permanently YES after ANY unretired GPU fence -> never reusable!
  }
  @end
-@@ -2461,6 +2645,8 @@ struct NMV2CmdPhysAccess {
+@@ -2461,6 +2738,8 @@ struct NMV2CmdPhysAccess {
                                                   origBpr:(size_t)origBpr
                                               planeHeight:(size_t)planeHeight
                                          lastRowCopyBytes:(size_t)lastRowCopyBytes
@@ -234,7 +342,36 @@ index 7ed93c8..2193cee 100644
                                                     outRc:(int32_t *)outRc;
  - (void)_releaseShadowRoot:(NMV2IoSurfaceShadowRoot *)root;
  - (NSArray<NMV2IoSurfaceShadowRoot *> *)_findLiveShadowRootsOverlappingRange:(const NMV2PhysRange &)range;
-@@ -6233,21 +6419,24 @@ nmv2_ios_root_unlocked:
+@@ -4664,8 +4943,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                     toDestroy.push_back(item.res);
+                     continue;
+                 }
++                const size_t maxTexCnt = nm_v2_owned_tex_pool_max_count();
+                 while (!_idleOwnedTexBos.empty() &&
+-                       (_idleOwnedTexBos.size() >= kNMV2OwnedTexPoolMaxCount ||
++                       (_idleOwnedTexBos.size() >= maxTexCnt ||
+                         _idleOwnedTexBoBytes + item.allocBytes > nm_v2_owned_tex_pool_max_bytes())) {
+                     const NMV2PooledOwnedBo victim = _idleOwnedTexBos.front();
+                     _idleOwnedTexBos.pop_front();
+@@ -4673,7 +4953,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                         ? (_idleOwnedTexBoBytes - victim.allocBytes) : 0ULL;
+                     toDestroy.push_back(victim.res);
+                 }
+-                if (_idleOwnedTexBos.size() < kNMV2OwnedTexPoolMaxCount &&
++                if (_idleOwnedTexBos.size() < maxTexCnt &&
+                     _idleOwnedTexBoBytes + item.allocBytes <= nm_v2_owned_tex_pool_max_bytes()) {
+                     _idleOwnedTexBos.push_back(item);
+                     _idleOwnedTexBoBytes += item.allocBytes;
+@@ -4869,7 +5149,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+             if (reusable != 0u) {
+                 auto &pool = isTex ? _idleOwnedTexBos : _idleOwnedBos;
+                 uint64_t &poolBytes = isTex ? _idleOwnedTexBoBytes : _idleOwnedBoBytes;
+-                const size_t maxCnt = isTex ? kNMV2OwnedTexPoolMaxCount : kNMV2OwnedPoolMaxCount;
++                const size_t maxCnt = isTex ? nm_v2_owned_tex_pool_max_count() : kNMV2OwnedPoolMaxCount;
+                 const uint64_t maxBytes = isTex ? nm_v2_owned_tex_pool_max_bytes() : nm_v2_owned_pool_max_bytes();
+                 while (!pool.empty() &&
+                        (pool.size() >= maxCnt ||
+@@ -6233,21 +6513,24 @@ nmv2_ios_root_unlocked:
                                                   origBpr:(size_t)origBpr
                                               planeHeight:(size_t)planeHeight
                                          lastRowCopyBytes:(size_t)lastRowCopyBytes
@@ -262,7 +399,7 @@ index 7ed93c8..2193cee 100644
      if (shadowBpr64 == 0ULL || shadowBpr64 > UINT32_MAX ||
          (uint64_t)planeHeight > (UINT64_MAX - 4095ULL) / shadowBpr64) {
          if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
-@@ -6293,7 +6482,9 @@ nmv2_ios_root_unlocked:
+@@ -6293,7 +6576,9 @@ nmv2_ios_root_unlocked:
                  r->_physRange.byteExtent == physRange.byteExtent &&
                  r->_origBpr == origBpr &&
                  r->_planeHeight == planeHeight &&
@@ -273,7 +410,7 @@ index 7ed93c8..2193cee 100644
                  matched = r;
                  break;
              }
-@@ -6330,6 +6521,8 @@ nmv2_ios_root_unlocked:
+@@ -6330,6 +6615,8 @@ nmv2_ios_root_unlocked:
          placeholder->_shadowBpr = shadowBpr;
          placeholder->_shadowViewBytes = shadowViewBytes;
          placeholder->_shadowAllocBytes = shadowAllocBytes;
@@ -282,7 +419,7 @@ index 7ed93c8..2193cee 100644
          placeholder->_state = NMV2IoSurfaceShadowRootStateCreating;
          placeholder->_refCount = 0u;
          placeholder->_boGeneration = _nextShadowBoGen++;
-@@ -7222,12 +7415,27 @@ nmv2_ios_root_unlocked:
+@@ -7222,12 +7509,39 @@ nmv2_ios_root_unlocked:
                  } else {
                      const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
                      uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
@@ -294,12 +431,24 @@ index 7ed93c8..2193cee 100644
 -                            memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
 +                    if (r->_xr10Kind != 0u) {
 +                        const size_t srcBpp = (size_t)nm_v2_xr10_src_bpp(r->_xr10Kind);
++                        uint8_t *alphaBase = nullptr;
++                        size_t alphaBpr = 0u;
++                        const BOOL hasAlphaPlane = nm_v2_xr10_is_biplanar_a8(r->_xr10Kind) &&
++                            nm_v2_xr10_2p_resolve_alpha_plane(r->_iosurface, surfBase, allocSize,
++                                                              r->_physRange.relOffset, r->_origBpr,
++                                                              r->_planeHeight, r->_xr10Width,
++                                                              &alphaBase, &alphaBpr);
 +                        for (size_t y = 0; y < r->_planeHeight; ++y) {
 +                            const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
 +                            const size_t availPx = rowCopy / srcBpp;
 +                            const uint32_t npx = (availPx < (size_t)r->_xr10Width) ? (uint32_t)availPx : r->_xr10Width;
 +                            uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
-+                            nm_v2_xr10_decode_row_to_rgba16f(r->_xr10Kind, srcBase + y * r->_origBpr, dstRow, npx);
++                            if (hasAlphaPlane) {
++                                nm_v2_xr10_2p_decode_row_to_rgba16f(r->_xr10Kind, srcBase + y * r->_origBpr,
++                                                                    alphaBase + y * alphaBpr, dstRow, npx);
++                            } else {
++                                nm_v2_xr10_decode_row_to_rgba16f(r->_xr10Kind, srcBase + y * r->_origBpr, dstRow, npx);
++                            }
 +                            const size_t writtenBytes = (size_t)npx * 8u;
 +                            if ((size_t)r->_shadowBpr > writtenBytes) {
 +                                memset(dstRow + writtenBytes, 0, (size_t)r->_shadowBpr - writtenBytes);
@@ -316,7 +465,7 @@ index 7ed93c8..2193cee 100644
                          }
                      }
                  }
-@@ -7417,9 +7625,20 @@ nmv2_ios_root_unlocked:
+@@ -7417,9 +7731,33 @@ nmv2_ios_root_unlocked:
                  r->_physRange.byteExtent <= (uint64_t)allocSize - r->_physRange.relOffset) {
                  const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
                  uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
@@ -325,12 +474,25 @@ index 7ed93c8..2193cee 100644
 -                    memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
 +                if (r->_xr10Kind != 0u) {
 +                    const size_t dstBpp = (size_t)nm_v2_xr10_src_bpp(r->_xr10Kind);
++                    uint8_t *alphaBase = nullptr;
++                    size_t alphaBpr = 0u;
++                    const BOOL hasAlphaPlane = nm_v2_xr10_is_biplanar_a8(r->_xr10Kind) &&
++                        nm_v2_xr10_2p_resolve_alpha_plane(r->_iosurface, surfBase, allocSize,
++                                                          r->_physRange.relOffset, r->_origBpr,
++                                                          r->_planeHeight, r->_xr10Width,
++                                                          &alphaBase, &alphaBpr);
 +                    for (size_t y = 0; y < r->_planeHeight; ++y) {
 +                        const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
 +                        const size_t availPx = rowCopy / dstBpp;
 +                        const uint32_t npx = (availPx < (size_t)r->_xr10Width) ? (uint32_t)availPx : r->_xr10Width;
-+                        nm_v2_xr10_encode_row_from_rgba16f(r->_xr10Kind, srcBase + y * (size_t)r->_shadowBpr,
-+                                                           dstBase + y * r->_origBpr, npx);
++                        if (hasAlphaPlane) {
++                            nm_v2_xr10_2p_encode_row_from_rgba16f(r->_xr10Kind, srcBase + y * (size_t)r->_shadowBpr,
++                                                                  dstBase + y * r->_origBpr,
++                                                                  alphaBase + y * alphaBpr, npx);
++                        } else {
++                            nm_v2_xr10_encode_row_from_rgba16f(r->_xr10Kind, srcBase + y * (size_t)r->_shadowBpr,
++                                                               dstBase + y * r->_origBpr, npx);
++                        }
 +                    }
 +                } else {
 +                    for (size_t y = 0; y < r->_planeHeight; ++y) {
@@ -340,7 +502,7 @@ index 7ed93c8..2193cee 100644
                  }
                  wbCopyOk = YES;
              }
-@@ -11777,7 +11996,9 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+@@ -11777,7 +12115,9 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                          (unsigned long)_length);
          return nil;
      }
@@ -351,7 +513,7 @@ index 7ed93c8..2193cee 100644
      if (fmt == NM_FMT_NONE) {
          nm_v2_oslog_err("buf.newLinearTex -> nil (unmapped_fmt mtlFmt=%lu type=%lu %lux%lu off=%lu bpr=%lu bpi=%lu len=%lu)",
                          (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
-@@ -13005,6 +13226,35 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13005,6 +13345,35 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
          return;
      }
@@ -387,7 +549,7 @@ index 7ed93c8..2193cee 100644
      if (_isPvrtcEmulated) {
          if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
              region.size.depth == 0) {
-@@ -13127,7 +13377,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13127,7 +13496,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
      const uint32_t bw = nm_v2_block_width(fmt);
      const uint32_t bh = nm_v2_block_height(fmt);
@@ -397,7 +559,7 @@ index 7ed93c8..2193cee 100644
      if (bpp == 0) return;
      if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
          return;
-@@ -13138,7 +13389,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13138,7 +13508,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      const NSUInteger xByteOff = (region.origin.x / bw) * bpp;
      const NSUInteger copyRow = copyBx * bpp;
      const NSUInteger srcStride = bytesPerRow ? bytesPerRow : copyRow;
@@ -407,7 +569,7 @@ index 7ed93c8..2193cee 100644
          return;
      }
      const NSUInteger srcImageStride = bytesPerImage ? bytesPerImage : (srcStride * copyBy);
-@@ -13270,6 +13522,35 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13270,6 +13641,35 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      if (_desc && _desc.sampleCount > 1) {
          return;
      }
@@ -443,7 +605,7 @@ index 7ed93c8..2193cee 100644
      if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
          BOOL purged = NO;
          NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
-@@ -13346,7 +13627,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13346,7 +13746,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
      const uint32_t bw = nm_v2_block_width(fmt);
      const uint32_t bh = nm_v2_block_height(fmt);
@@ -453,7 +615,7 @@ index 7ed93c8..2193cee 100644
      if (bpp == 0) return;
      if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
          return;
-@@ -13357,7 +13639,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -13357,7 +13758,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      const NSUInteger xByteOff = (region.origin.x / bw) * bpp;
      const NSUInteger copyRow = copyBx * bpp;
      const NSUInteger dstStride = bytesPerRow ? bytesPerRow : copyRow;
@@ -463,21 +625,22 @@ index 7ed93c8..2193cee 100644
          return;
      }
      const NSUInteger dstImageStride = bytesPerImage ? bytesPerImage : (dstStride * copyBy);
-@@ -21803,7 +22086,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21803,7 +22205,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              sScheduledPresentOverride = 1;
          }
      });
 +#if TARGET_OS_IPHONE
-+    // houji iOS 18 runs 2-ring GPU preemption (Ring 0 backboardd preempts Ring 1 apps);
-+    // default to post-GPU-completion present so Ring 0 never samples an in-flight Ring 1 drawable.
-+    const BOOL isA750Present = NO;
++    // houji iOS 18 runs 2-ring GPU preemption: Ring 0 backboardd presents directly to DPU
++    // scanout (which waits on native_adreno_fences), so scheduled-time present is both safe and
++    // eliminates the post-GPU-IRQ present bubble; Ring 1 apps stay post-complete for preemption safety.
++    const BOOL isA750Present = (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID && nm_v2_is_window_server_proc());
 +#else
      const BOOL isA750Present = (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
 +#endif
      const BOOL sScheduledPresentEnabled =
          (sScheduledPresentOverride >= 0) ? (sScheduledPresentOverride != 0) : isA750Present;
      if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
-@@ -32276,7 +32565,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32276,7 +32685,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
      }
  
@@ -487,7 +650,7 @@ index 7ed93c8..2193cee 100644
      const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
-@@ -32299,7 +32589,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32299,7 +32709,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      {
          const uint32_t p0Bpp = bindBiPlanarYCbCr
              ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
@@ -496,7 +659,7 @@ index 7ed93c8..2193cee 100644
          if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
                                                   p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
              if (p0NeedsShadow || p1NeedsShadow) {
-@@ -32481,6 +32771,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32481,6 +32891,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                 origBpr:bpr
                                             planeHeight:planeHeight
                                        lastRowCopyBytes:p0LastRowBytes
@@ -505,7 +668,7 @@ index 7ed93c8..2193cee 100644
                                                   outRc:&srRc];
          if (!p0ShadowRoot) {
              cleanupPartial();
-@@ -32533,6 +32825,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32533,6 +32945,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                     origBpr:plane1Bpr
                                                 planeHeight:plane1Height
                                            lastRowCopyBytes:p1LastRowBytes
@@ -514,7 +677,7 @@ index 7ed93c8..2193cee 100644
                                                       outRc:&sr1Rc];
              if (!p1ShadowRoot) {
                  cleanupPartial();
-@@ -32651,9 +32945,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32651,9 +33065,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      const uint64_t totalPinBytes = (headSlack + (uint64_t)allocSize + pageMask) & ~pageMask;
      if (totalPinBytes == 0ULL || totalPinBytes > UINT64_MAX - pageAlignedBase) return nil;
      const uint64_t sliceOffsetFromPage = headSlack + relBase;
@@ -527,7 +690,7 @@ index 7ed93c8..2193cee 100644
      const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
      const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
      size_t sliceLastRowBytes = bpr;
-@@ -32730,6 +33025,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -32730,6 +33145,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                            origBpr:bpr
                                                        planeHeight:planeHeight
                                                   lastRowCopyBytes:sliceLastRowBytes
@@ -550,14 +713,14 @@ index 68b9539..da8286e 100644
  }
  
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 962f3dd..7c7eaf7 100644
+index 962f3dd..31fccb7 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -9158,6 +9158,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
          113 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGBA16Uint
          114 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGBA16Sint
          115 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGBA16Float
-+        552 | 553 | 554 | 555 => PixelFormat::Rgba16Float as u16, // MTLPixelFormatBGRA10_XR / BGR10_XR (+ _sRGB)
++        550 | 551 | 552 | 553 | 554 | 555 => PixelFormat::Rgba16Float as u16, // Apple XR10 (RGB10A8_2P_XR10 / BGRA10_XR / BGR10_XR + _sRGB)
          123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
          124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
          125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float

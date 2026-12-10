@@ -402,7 +402,7 @@ worker(void *, wait_result_t)
 			absolutetime_to_nanoseconds(now - touch, &touchAgeNs);
 		}
 		const bool blank = (houji_panel_is_blank() != 0);
-		const bool boosted = !blank && (touchAgeNs < 200000000ULL);
+		const bool boosted = !blank && (touchAgeNs < 400000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
 		const bool bootBoostActive = bootBoost && !bootBoostDone && !blank && curNs < 120000000000ULL &&
 		    nextSubmits < 80ULL && pressure < 2u;
@@ -434,7 +434,8 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
-			const unsigned activeN = (bootBoostActive || gCpuTurbo) ? w.n : w.effN;
+			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && w.load >= 650u);
+			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
 			} else {
@@ -514,7 +515,7 @@ worker(void *, wait_result_t)
 			if (bigOff && id != 0u) continue;
 			if (gDom[id].cur != 0u || gDom[id].load >= quietLoadThr) allFloor = false;
 		}
-		cpuSleepMs = allFloor ? (blank ? (bigOff ? 250u : 100u) : 40u) : 20u;
+		cpuSleepMs = allFloor ? (blank ? (bigOff ? 250u : 100u) : 40u) : 10u;
 	}
 }
 
