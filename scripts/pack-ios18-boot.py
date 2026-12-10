@@ -26,7 +26,7 @@ COMMON_ARGS = (
     "vsync=120 fb-gpu=1 dpu-scanout=2 houji-dpu-scanout=1 houji-native-touch=1 "
     "houji-touchprobe=1 houji-panel-power=1 houji-pmic-buttons=1 houji-battery-mode=2 "
     "nx769j-gpu=11 nx769j-gpu-zap=1 gpu-addon=1 pgz=0 -no_vnode_jetsam houji-bootui=1 "
-    "owner-staged-apps=1 owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=1"
+    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=1"
 )
 
 
@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     ap.add_argument("--donor", type=Path, default=Path("/home/yun/houji-ios18-work/donor"))
     ap.add_argument("--darwinboot", type=Path, default=Path("/home/yun/houji-ios18-work/darwinboot-build"))
+    ap.add_argument("--gpu-addon", type=Path, default=None)
+    ap.add_argument("--trust-cache", type=Path, default=None)
     ap.add_argument("--variant", action="append", default=[],
                     help="Variant spec NAME:EXTRA_ARGS (repeatable). Default builds t1, t2, live.")
     args = ap.parse_args()
@@ -131,9 +133,9 @@ def main():
             "--dtb", str(args.darwinboot / "houji.dtb"),
             "--kernel", str(k_final),
             "--adt", str(args.work / "houji-ios18-run57.adt"),
-            "--trust-cache", str(args.work / "trustcache-22G100-pr71.bundle"),
+            "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-pr71.bundle")),
             "--data-ramdisk", str(args.work / "data-22G100-100g.dbr"),
-            "--gpu-addon", str(args.work / "houji-ios18-nativemetal-pr71-wp7600-7565.gpuaddon"),
+            "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-nativemetal-pr71-wp7600-7565.gpuaddon")),
             "--args", boot_args,
             "--timeout", "5",
             "-o", str(out_img),

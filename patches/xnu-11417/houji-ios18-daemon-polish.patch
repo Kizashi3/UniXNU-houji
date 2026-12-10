@@ -64,7 +64,7 @@ index 0906700..fc6f495 100644
  	}
  #endif /* CONFIG_MACF */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..0f0d43d 100644
+index 64cb18e..fdbb5d9 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -192,7 +192,7 @@
@@ -76,7 +76,7 @@ index 64cb18e..0f0d43d 100644
  /* enable crash reports on various exec failures */
  static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
  
-@@ -6100,9 +6100,53 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6100,9 +6100,61 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -95,17 +95,25 @@ index 64cb18e..0f0d43d 100644
 +		}
 +		if (houji_kb_geom_ready) {
 +			const char *ep = imgp->ip_strings;
++			size_t elen = slen;
++			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
++				ep += 16;
++				elen -= 16;
++			}
 +			bool want_kb = false;
-+			if ((slen >= 8 && memcmp(ep + slen - 8, "/InputUI", 8) == 0) ||
-+			    (slen >= 12 && memcmp(ep + slen - 12, "/Preferences", 12) == 0) ||
-+			    (slen >= 10 && memcmp(ep + slen - 10, "/Spotlight", 10) == 0) ||
-+			    (slen >= 12 && memcmp(ep + slen - 12, "/SpringBoard", 12) == 0)) {
++			if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
++			    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
++			    (elen >= 10 && memcmp(ep + elen - 10, "/Spotlight", 10) == 0) ||
++			    (elen >= 12 && memcmp(ep + elen - 12, "/SpringBoard", 12) == 0)) {
 +				want_kb = true;
 +			} else if ((strncmp(ep, "/Applications/", 14) == 0 ||
++			            strncmp(ep, "/System/Applications/", 21) == 0 ||
++			            strncmp(ep, "/var/containers/Bundle/Application/", 35) == 0 ||
 +			            strncmp(ep, "/private/var/containers/Bundle/Application/", 43) == 0) &&
-+			           strnstr(ep, ".app/", slen) != NULL &&
-+			           strnstr(ep, ".appex/", slen) == NULL &&
-+			           strnstr(ep, ".xpc/", slen) == NULL) {
++			           strnstr(ep, ".app/", elen) != NULL &&
++			           strnstr(ep, ".appex/", elen) == NULL &&
++			           strnstr(ep, ".xpc/", elen) == NULL &&
++			           strnstr(ep, "WidgetRenderer", elen) == NULL) {
 +				want_kb = true;
 +			}
 +			if (want_kb) {
@@ -123,15 +131,15 @@ index 64cb18e..0f0d43d 100644
 +				imgp->ip_envc++;
 +				static uint32_t houji_kb_inj_logs = 0;
 +				uint32_t kseq = os_atomic_inc_orig(&houji_kb_inj_logs, relaxed);
-+				if (kseq < 16u) {
-+					printf("HOUJI-KB-INJECT #%u: %.*s\n", kseq + 1u, (int)slen, ep);
++				if (kseq < 32u) {
++					printf("HOUJI-KB-INJECT #%u: %.*s\n", kseq + 1u, (int)elen, ep);
 +				}
 +			}
 +		}
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7921,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7877,6 +7929,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -364,7 +372,7 @@ index 64cb18e..0f0d43d 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8333,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8063,6 +8341,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -401,7 +409,7 @@ index 64cb18e..0f0d43d 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8489,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8497,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -581,7 +589,7 @@ index 64cb18e..0f0d43d 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8698,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8706,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -599,7 +607,7 @@ index 64cb18e..0f0d43d 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8731,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8739,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -977,19 +985,146 @@ index 7b3c26a..6f3e263 100644
  	if (exception & EXC_PTRAUTH_BIT) {
  		exception &= ~EXC_PTRAUTH_BIT;
 diff --git a/security/mac_base.c b/security/mac_base.c
-index 9f90247..d688006 100644
+index 9f90247..6c6e769 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -107,6 +107,8 @@
+@@ -96,6 +96,8 @@
+ #include <kern/kalloc.h>
+ #include <kern/sched_prim.h>
+ #include <kern/task.h>
++#include <kern/clock.h>
++#include <sys/bsdtask_info.h>
+ 
+ #if CONFIG_MACF
+ #include <security/mac.h>
+@@ -107,6 +109,91 @@
  
  #include <libkern/section_keywords.h>
  
 +extern volatile int houji_kb_geom_ready;
 +
++struct houji_cpu_entry {
++	uint64_t cpu_ms;
++	int pid;
++	int threads;
++	int running;
++	char comm[20];
++};
++
++struct houji_cpu_ctx {
++	struct houji_cpu_entry top[6];
++	struct houji_cpu_entry watch[5]; /* InputUI, kbd, backboardd, audiomxd, mediaserverd */
++};
++
++static int
++houji_top_cpu_cb(proc_t pr, void *arg)
++{
++	struct houji_cpu_ctx *ctx = (struct houji_cpu_ctx *)arg;
++	if (pr == PROC_NULL || pr->p_stat == SZOMB) {
++		return PROC_RETURNED;
++	}
++	task_t t = proc_task(pr);
++	if (t == TASK_NULL || t == kernel_task) {
++		return PROC_RETURNED;
++	}
++	struct proc_taskinfo_internal ti;
++	bzero(&ti, sizeof(ti));
++	fill_taskprocinfo(t, &ti);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(ti.pti_total_user + ti.pti_total_system, &ns);
++	uint64_t ms = ns / 1000000ULL;
++	int pid = proc_pid(pr);
++
++	struct houji_cpu_entry e;
++	bzero(&e, sizeof(e));
++	e.cpu_ms = ms;
++	e.pid = pid;
++	e.threads = ti.pti_threadnum;
++	e.running = ti.pti_numrunning;
++	strlcpy(e.comm, pr->p_comm, sizeof(e.comm));
++
++	static const char *const kWatch[5] = {"InputUI", "kbd", "backboardd", "audiomxd", "mediaserverd"};
++	for (int w = 0; w < 5; w++) {
++		if (strcmp(pr->p_comm, kWatch[w]) == 0) {
++			ctx->watch[w] = e;
++		}
++	}
++	for (int i = 0; i < 6; i++) {
++		if (ms > ctx->top[i].cpu_ms) {
++			for (int j = 5; j > i; j--) {
++				ctx->top[j] = ctx->top[j - 1];
++			}
++			ctx->top[i] = e;
++			break;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static void
++houji_top_cpu_dump(const char *tag)
++{
++	struct houji_cpu_ctx ctx;
++	bzero(&ctx, sizeof(ctx));
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, houji_top_cpu_cb, &ctx, NULL, NULL);
++	printf("HOUJI-TOP-CPU[%s]: 1=%s(%d):%llum(%d/%d) 2=%s(%d):%llum(%d/%d) 3=%s(%d):%llum(%d/%d) "
++	    "4=%s(%d):%llum(%d/%d) 5=%s(%d):%llum(%d/%d) 6=%s(%d):%llum(%d/%d)\n",
++	    tag ? tag : "?",
++	    ctx.top[0].comm, ctx.top[0].pid, (unsigned long long)ctx.top[0].cpu_ms, ctx.top[0].running, ctx.top[0].threads,
++	    ctx.top[1].comm, ctx.top[1].pid, (unsigned long long)ctx.top[1].cpu_ms, ctx.top[1].running, ctx.top[1].threads,
++	    ctx.top[2].comm, ctx.top[2].pid, (unsigned long long)ctx.top[2].cpu_ms, ctx.top[2].running, ctx.top[2].threads,
++	    ctx.top[3].comm, ctx.top[3].pid, (unsigned long long)ctx.top[3].cpu_ms, ctx.top[3].running, ctx.top[3].threads,
++	    ctx.top[4].comm, ctx.top[4].pid, (unsigned long long)ctx.top[4].cpu_ms, ctx.top[4].running, ctx.top[4].threads,
++	    ctx.top[5].comm, ctx.top[5].pid, (unsigned long long)ctx.top[5].cpu_ms, ctx.top[5].running, ctx.top[5].threads);
++	printf("HOUJI-WATCH-CPU[%s]: iui=%d:%llum(%d/%d) kbd=%d:%llum(%d/%d) bb=%d:%llum(%d/%d) "
++	    "amx=%d:%llum(%d/%d) med=%d:%llum(%d/%d)\n",
++	    tag ? tag : "?",
++	    ctx.watch[0].pid, (unsigned long long)ctx.watch[0].cpu_ms, ctx.watch[0].running, ctx.watch[0].threads,
++	    ctx.watch[1].pid, (unsigned long long)ctx.watch[1].cpu_ms, ctx.watch[1].running, ctx.watch[1].threads,
++	    ctx.watch[2].pid, (unsigned long long)ctx.watch[2].cpu_ms, ctx.watch[2].running, ctx.watch[2].threads,
++	    ctx.watch[3].pid, (unsigned long long)ctx.watch[3].cpu_ms, ctx.watch[3].running, ctx.watch[3].threads,
++	    ctx.watch[4].pid, (unsigned long long)ctx.watch[4].cpu_ms, ctx.watch[4].running, ctx.watch[4].threads);
++}
++
  /*
   * define MB_DEBUG to display run-time debugging information
   * #define MB_DEBUG 1
-@@ -1614,6 +1616,34 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1573,6 +1660,34 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	if (error) {
+ 		return error;
+ 	}
++	if (strcmp(target, "HOUJI_KB") == 0) {
++		if (uap->call == 0x484b4231 && uap->arg != USER_ADDR_NULL) {
++			static uint32_t houji_kb_diag_seq = 0;
++			uint32_t seq = __atomic_fetch_add(&houji_kb_diag_seq, 1u, __ATOMIC_RELAXED);
++			if (seq < 160u) {
++				char msg[240];
++				size_t mlen = 0;
++				if (copyinstr(uap->arg, msg, sizeof(msg), &mlen) == 0 && msg[0] != '\0') {
++					printf("HOUJI-KB-DIAG: %s\n", msg);
++				}
++			}
++			return 0;
++		}
++		if (uap->call == 0x484b4232) {
++			static uint32_t houji_cpu_dump_seq = 0;
++			uint32_t seq = __atomic_fetch_add(&houji_cpu_dump_seq, 1u, __ATOMIC_RELAXED);
++			if (seq < 12u) {
++				char tag[24];
++				size_t tlen = 0;
++				tag[0] = '\0';
++				if (uap->arg != USER_ADDR_NULL) {
++					(void)copyinstr(uap->arg, tag, sizeof(tag), &tlen);
++				}
++				houji_top_cpu_dump(tag[0] ? tag : "kb");
++			}
++			return 0;
++		}
++	}
+ 	AUDIT_ARG(value32, uap->call);
+ 	AUDIT_ARG(mac_string, target);
+ 
+@@ -1614,6 +1729,35 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -1009,10 +1144,11 @@ index 9f90247..d688006 100644
 +				}
 +				if (p != PROC_NULL &&
 +				    (strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "Preferences") == 0 ||
-+				     strcmp(p->p_comm, "SpringBoard") == 0 || strcmp(p->p_comm, "Spotlight") == 0)) {
++				     strcmp(p->p_comm, "SpringBoard") == 0 || strcmp(p->p_comm, "Spotlight") == 0 ||
++				     strcmp(p->p_comm, "MobileNotes") == 0 || strcmp(p->p_comm, "MobileSafari") == 0)) {
 +					static uint32_t houji_amfi_dyld_logs = 0;
 +					uint32_t seq = __atomic_fetch_add(&houji_amfi_dyld_logs, 1u, __ATOMIC_RELAXED);
-+					if (seq < 12u) {
++					if (seq < 24u) {
 +						printf("HOUJI-AMFI-DYLD #%u (%s): old=0x%llx new=0x%llx\n",
 +						    seq + 1u, p->p_comm,
 +						    (unsigned long long)oflags, (unsigned long long)nflags);
