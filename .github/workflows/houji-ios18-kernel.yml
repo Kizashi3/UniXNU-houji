@@ -235,15 +235,8 @@ jobs:
           print(f'Generated DTB ({dtb.stat().st_size} B) and boot-ready ADT ({len(adt)} B)')
           PY
 
-      - name: Restore xnu-11417.140.69 RELEASE LTO reference cache
-        id: release-ref-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
-          key: houji-xnu11417-release-ref-v1
-
-      - name: Build xnu-11417.140.69 RELEASE LTO reference for XnuPrelink
-        if: ${{ steps.release-ref-cache.outputs.cache-hit != 'true' || env.BUILD_RELEASE_REF == 'true' }}
+      - name: Build xnu-11417.140.69 RELEASE LTO reference for XnuPrelink (opt-in only)
+        if: ${{ env.BUILD_RELEASE_REF == 'true' }}
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -259,18 +252,16 @@ jobs:
           f = Path('scripts/build-fileset-release-reference.py')
           s = f.read_text()
           o = "    for filename in ('Private.exports', 'Private.arm64.exports'):"
-          n = "    for filename in sorted(p.name for p in (output / 'source/config').glob('*.exports')):"
+          n = (
+              "    stubs = output / 'source/bsd/kern/bsd_stubs.c'\n"
+              "    if stubs.is_file() and 'houji_panel_is_blank' not in stubs.read_text():\n"
+              "        stubs.write_text(stubs.read_text() + '\nvolatile int houji_kb_geom_ready = 0;\nint houji_panel_is_blank(void) { return 0; }\n')\n"
+              "    for filename in sorted(p.name for p in (output / 'source/config').glob('*.exports')):"
+          )
           assert o in s, 'expected exports loop not found'
           f.write_text(s.replace(o, n, 1))
           PATCHREF
           python3 scripts/build-fileset-release-reference.py --tree out/houji/ios-18.6.2-22G100/houji_ios18/tree --lto
-
-      - name: Save xnu-11417.140.69 RELEASE LTO reference cache
-        if: ${{ steps.release-ref-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
-          key: houji-xnu11417-release-ref-v1
 
       - name: Prelink against iPhone15,2 22G100 kernelcache
         if: ${{ env.RUN_PRELINK == 'true' }}
