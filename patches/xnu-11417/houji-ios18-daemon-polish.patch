@@ -1,7 +1,78 @@
 iOS 18.6.2 (22G100) daemon/desktop polish for houji: BTAudioHAL hide, disabled.plist, backboardd com.apple.metal AIR cache dir, D73 wallpaper 7600/7565 PNG overlay, staged-apps symlink + Data telemetry, and DEVELOPMENT-guarded PAC/exception telemetry.
 
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..607d7d7 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -29,6 +29,9 @@
+ #include <sys/sysproto.h>
+ #include <sys/kauth.h>
+ #include <sys/bitstring.h>
++#include <string.h>
++
++extern uint32_t houji_cfgd_sc_armed;
+ 
+ #include <security/audit/audit.h>
+ 
+@@ -157,10 +160,20 @@ unix_syscall(
+ 	unix_syscall_kprintf("code %d (pid %d - %s, tid %lld)\n", code,
+ 	    pid, proc->p_comm, thread_tid(current_thread()));
+ 
++	int houji_mac_denied = 0;
+ #if CONFIG_MACF
+ 	if (__improbable(proc_syscall_filter_mask(proc) != NULL && !bitstr_test(proc_syscall_filter_mask(proc), syscode))) {
+ 		error = mac_proc_check_syscall_unix(proc, syscode);
+ 		if (error) {
++			houji_mac_denied = 1;
++			if (proc != NULL && (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0)) {
++				static uint32_t houji_mac_sc_logs = 0;
++				uint32_t mseq = __atomic_fetch_add(&houji_mac_sc_logs, 1u, __ATOMIC_RELAXED);
++				if (mseq < 16u) {
++					printf("HOUJI-MAC-SC #%u (%s): sc=%u err=%d\n",
++					    mseq + 1u, proc->p_comm, (unsigned)syscode, error);
++				}
++			}
+ 			goto skip_syscall;
+ 		}
+ 	}
+@@ -184,6 +197,35 @@ unix_syscall(
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
++	{
++		if (__improbable(__atomic_load_n(&houji_cfgd_sc_armed, __ATOMIC_RELAXED) &&
++		    proc != NULL && strcmp(proc->p_comm, "configd") == 0)) {
++			static uint32_t houji_cfgd_sc_logs = 0;
++			uint32_t scseq = __atomic_fetch_add(&houji_cfgd_sc_logs, 1u, __ATOMIC_RELAXED);
++			if (scseq < 80u) {
++				char spath[80];
++				spath[0] = '\0';
++				user_addr_t paddr = 0;
++				if (syscode == 33 || syscode == 58 || syscode == 220 || syscode == 338 || syscode == 340) {
++					paddr = (user_addr_t)uthread->uu_arg[0];
++				} else if (syscode == 463 || syscode == 464 || syscode == 466 || syscode == 469) {
++					paddr = (user_addr_t)uthread->uu_arg[1];
++				}
++				if (paddr != 0) {
++					size_t cpy = 0;
++					(void)copyinstr(paddr, spath, sizeof(spath), &cpy);
++					spath[sizeof(spath) - 1] = '\0';
++				}
++				if (spath[0] != '\0') {
++					printf("HOUJI-CFGD-SC #%u: sc=%u err=%d rv=0x%x mac=%d path=%s\n",
++					    scseq + 1u, (unsigned)syscode, error, (unsigned)uthread->uu_rval[0], houji_mac_denied, spath);
++				} else {
++					printf("HOUJI-CFGD-SC #%u: sc=%u err=%d rv=0x%x mac=%d\n",
++					    scseq + 1u, (unsigned)syscode, error, (unsigned)uthread->uu_rval[0], houji_mac_denied);
++				}
++			}
++		}
++	}
+ 
+ 	unix_syscall_kprintf("code %d, error %d, results %x, %x (pid %d - %s, tid %lld)\n", code, error,
+ 	    uthread->uu_rval[0], uthread->uu_rval[1],
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..d86eba9 100644
+index 64cb18e..ff29335 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -6103,6 +6103,14 @@ exec_extract_strings(struct image_params *imgp)
@@ -265,7 +336,7 @@ index 64cb18e..d86eba9 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8429,77 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8189,6 +8429,145 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -279,6 +350,74 @@ index 64cb18e..d86eba9 100644
 +		error = unlink(p, &req, &res);
 +	}
 +	return error;
++}
++
++static int
++houji_buf_contains(const char *buf, size_t len, const char *needle)
++{
++	size_t nlen = strlen(needle);
++	if (nlen == 0 || len < nlen) {
++		return 0;
++	}
++	for (size_t i = 0; i + nlen <= len; ++i) {
++		if (buf[i] == needle[0] && memcmp(buf + i, needle, nlen) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void
++houji_inspect_csstore(vfs_context_t ctx)
++{
++	static const char cs_path[] =
++	    "/private/var/mobile/Containers/Data/InternalDaemon/"
++	    "FEAA5805-9A6C-4714-A00D-0E6397B40891/Library/Caches/"
++	    "com.apple.LaunchServices-6291460-v2.csstore";
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(cs_path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err) {
++		printf("HOUJI-CSSTORE: err=%d size=0 safari=0 weather=0 notes=0 prefs=0\n", err);
++		return;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	long long fsize = 0;
++	if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_data_size)) {
++		fsize = (long long)va.va_data_size;
++	}
++	int safari = 0, weather = 0, notes = 0, prefs = 0;
++	const size_t chunk = 16384;
++	char *buf = kalloc_data(chunk + 32, Z_WAITOK);
++	if (buf) {
++		err = VNOP_OPEN(vp, FREAD, ctx);
++		if (!err) {
++			off_t off = 0;
++			while (off < fsize && off < 16 * 1024 * 1024) {
++				int resid = 0;
++				int rerr = vn_rdwr(UIO_READ, vp, buf, (int)chunk, off,
++				    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				size_t got = (rerr == 0 && resid <= (int)chunk) ? (chunk - (size_t)resid) : 0;
++				if (got == 0) {
++					break;
++				}
++				if (!safari && houji_buf_contains(buf, got, "MobileSafari.app")) safari = 1;
++				if (!weather && houji_buf_contains(buf, got, "Weather.app")) weather = 1;
++				if (!notes && houji_buf_contains(buf, got, "MobileNotes.app")) notes = 1;
++				if (!prefs && houji_buf_contains(buf, got, "Preferences.app")) prefs = 1;
++				if (got < chunk) {
++					break;
++				}
++				off += (off_t)(chunk - 32);
++			}
++			VNOP_CLOSE(vp, FREAD, ctx);
++		}
++		kfree_data(buf, chunk + 32);
++	}
++	vnode_put(vp);
++	printf("HOUJI-CSSTORE: err=%d size=%lld safari=%d weather=%d notes=%d prefs=%d\n",
++	    err, fsize, safari, weather, notes, prefs);
 +}
 +
 +static int
@@ -343,7 +482,7 @@ index 64cb18e..d86eba9 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8536,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8225,6 +8604,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -361,7 +500,7 @@ index 64cb18e..d86eba9 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8569,64 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8247,8 +8637,65 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -421,6 +560,7 @@ index 64cb18e..d86eba9 100644
 +			}
 +			printf("HOUJI-DATA-STAT: air_cache=%d apps_installed=%d staged_apps=%d mig_plist=%d\n",
 +			    n_air, n_apps, n_staged, has_mig);
++			houji_inspect_csstore(hctx);
 +		}
 +	}
  done:
@@ -441,10 +581,20 @@ index d5d5b16..3e59924 100644
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
  	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 33c60ea..cdd3f23 100644
+index 33c60ea..7eac102 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4750,7 +4750,28 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4688,6 +4688,9 @@ fg_vn_data_free(void *fgvndata)
+  *
+  * XXX Need to implement uid, gid
+  */
++extern uint32_t houji_cfgd_sc_armed;
++uint32_t houji_cfgd_sc_armed = 0;
++
+ int
+ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+     struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval, int authfd)
+@@ -4750,7 +4753,28 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  		}
  	}
  
@@ -473,13 +623,16 @@ index 33c60ea..cdd3f23 100644
  		if (authvp != NULLVP) {
  			vnode_put(authvp);
  		}
-@@ -4766,6 +4787,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4766,6 +4790,13 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  		fp_free(p, indx, fp);
  		return error;
  	}
 +	if (houji_cfgd_seq > 0 && houji_cfgd_seq <= 48u) {
 +		printf("HOUJI-CFGD-OPEN #%u: err=0 flags=0x%x path=%s\n",
 +		    houji_cfgd_seq, uflags, houji_cfgd_path);
++		if (strcmp(houji_cfgd_path, "/System/Library/SystemConfiguration") == 0) {
++			__atomic_store_n(&houji_cfgd_sc_armed, 1u, __ATOMIC_RELEASE);
++		}
 +	}
  
  	if (authvp != NULLVP) {

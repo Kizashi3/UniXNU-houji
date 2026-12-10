@@ -220,7 +220,7 @@ index 4d57bb5..c9a167a 100644
  		    namestring,
  		    name,
 diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
-index 4466a64..c317410 100644
+index 4466a64..ffe0d62 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
 @@ -99,6 +99,10 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
@@ -371,7 +371,29 @@ index 4466a64..c317410 100644
  		volattr->nativeattr.dirattr    = 0;
  		volattr->nativeattr.fileattr   = 0;
  		volattr->nativeattr.forkattr   = 0;
-@@ -542,6 +597,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -524,6 +579,21 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 		}
+ 	}
+ 
++	{
++		static uint32_t houji_bind_gattr = 0;
++		if (houji_bind_gattr < 16u) {
++			char gname[32];
++			gname[0] = '\0';
++			proc_selfname(gname, (int)sizeof(gname));
++			if (strcmp(gname, "lsd") == 0) {
++				uint32_t gseq = __atomic_fetch_add(&houji_bind_gattr, 1u, __ATOMIC_RELAXED) + 1u;
++				printf("HOUJI-BINDFS-GATTR #%u: on=%s act=0x%llx sup=0x%llx\n",
++				    gseq, sp->f_mntonname,
++				    (unsigned long long)vfap->f_active,
++				    (unsigned long long)vfap->f_supported);
++			}
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -542,6 +612,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -436,7 +458,7 @@ index 4466a64..c317410 100644
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -555,6 +668,7 @@ struct vfsops bindfs_vfsops = {
+@@ -555,6 +683,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
