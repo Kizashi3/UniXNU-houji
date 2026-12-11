@@ -11,6 +11,8 @@ on:
       - 'patches/nativemetal/**'
       - 'userland/HoujiKeyboardGeometry.mm'
       - '.github/workflows/houji-kb-dylib.yml'
+      - '.github/workflows/houji-ios18-m2v.yml'
+      - 'scripts/build-houji-m2v.py'
   workflow_dispatch:
     inputs:
       defconfig:
