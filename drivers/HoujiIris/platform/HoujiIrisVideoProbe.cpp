@@ -34,7 +34,6 @@ int vt_paravirt_attach(void);
 IOLock *houji_rpmh_tcs2_lock(void);
 
 extern unsigned long gPhysBase, gPhysSize, gVirtBase;
-extern const struct mach_header_64 _mh_execute_header;
 
 extern volatile uint32_t iris_media_stats[14];
 extern volatile uint32_t vt_paravirt_stage;
