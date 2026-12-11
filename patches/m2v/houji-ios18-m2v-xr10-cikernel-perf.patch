@@ -51,7 +51,7 @@ index eb6395a..b45411c 100644
  // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
  // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index edd260b..82f5099 100644
+index edd260b..314d3e2 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -1038,7 +1038,29 @@ static NSString *compileArgument(NSString *text) {
@@ -319,7 +319,7 @@ index edd260b..82f5099 100644
      (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
  static constexpr bool kSurfaceFlush=false;
  #else
-@@ -1813,6 +2027,213 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
+@@ -1813,6 +2027,250 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
   gSurfaceB3a8++;
   return true;
  }
@@ -329,6 +329,27 @@ index edd260b..82f5099 100644
 +// operate directly on shared GPU memory with ZERO staging copies and ZERO vkQueueWaitIdle!
 +// Also retains up to 8 small (<=512x512) shadows in a bounded strong LRU ring so backboardd's
 +// App Switcher [300x668] w30r backdrop hits live GPU memory across temporary MTLTexture lifetimes.
++static std::atomic<uint64_t> gXr10TimeUs[2],gXr10TimeOps[2],gXr10TimeMax[2],gXr10TimePx[2];
++// Split a full-surface XR10 conversion across P-cores: a 1200x2091 surface is 2.5M texels, which on one
++// (possibly E-) core is a multi-ms stall of the WebKit/backboardd render thread.
++static inline void xr10Bands(uint32_t h,void (^band)(uint32_t y0,uint32_t y1)) {
++ const uint32_t bands=h>=512?6u:(h>=128?3u:1u);
++ if(bands==1){band(0,h);return;}
++ dispatch_apply(bands,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^(size_t i){
++  const uint32_t y0=(uint32_t)((uint64_t)h*i/bands),y1=(uint32_t)((uint64_t)h*(i+1)/bands);
++  if(y1>y0)band(y0,y1);
++ });
++}
++static void xr10NoteTiming(int enc,uint64_t us,uint64_t px) {
++ gXr10TimeUs[enc]+=us;gXr10TimePx[enc]+=px;
++ uint64_t m=gXr10TimeMax[enc].load();while(us>m && !gXr10TimeMax[enc].compare_exchange_weak(m,us)){}
++ const uint64_t n=++gXr10TimeOps[enc];
++ if(n%64==0) {
++  const uint64_t tu=gXr10TimeUs[enc].load(),tp=gXr10TimePx[enc].load();
++  GLOG(@"native-metal: XR10 %s n=%llu avg=%lluus max=%lluus rate=%lluMpx/s",enc?"encode":"decode",(unsigned long long)n,
++       (unsigned long long)(tu/n),(unsigned long long)gXr10TimeMax[enc].load(),(unsigned long long)(tu?tp/tu:0));
++ }
++}
 +struct Xr10SurfaceKey {
 + uint32_t surfaceId,plane,width,height,format;
 +};
@@ -396,7 +417,13 @@ index edd260b..82f5099 100644
 + if(linearDst) {
 +  IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr);
 +  const bool ok=xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1);
-+  if(ok)xr10DecodeRows(fmt,w,h,p0,row0,p1,row1,linearDst,nt.rowBytes);
++  if(ok) {
++   const uint64_t t0=nowUs();const size_t rowB=nt.rowBytes;
++   xr10Bands(h,^(uint32_t y0,uint32_t y1){
++    xr10DecodeRows(fmt,w,y1-y0,p0+(size_t)y0*row0,row0,p1?p1+(size_t)y0*row1:nullptr,row1,linearDst+(size_t)y0*rowB,rowB);
++   });
++   xr10NoteTiming(0,nowUs()-t0,(uint64_t)w*h);
++  }
 +  IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr);
 +  if(!ok)return false;
 +  nmb_texture_set_surface_seed(nt.handle,seed);
@@ -406,7 +433,13 @@ index edd260b..82f5099 100644
 +  if(scratch.size()<elems)scratch.resize(elems);
 +  IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr);
 +  const bool ok=xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1);
-+  if(ok)xr10DecodeRows(fmt,w,h,p0,row0,p1,row1,(uint8_t *)scratch.data(),(size_t)w*8);
++  if(ok) {
++   const uint64_t t0=nowUs();uint8_t *sp=(uint8_t *)scratch.data();const size_t rowB=(size_t)w*8;
++   xr10Bands(h,^(uint32_t y0,uint32_t y1){
++    xr10DecodeRows(fmt,w,y1-y0,p0+(size_t)y0*row0,row0,p1?p1+(size_t)y0*row1:nullptr,row1,sp+(size_t)y0*rowB,rowB);
++   });
++   xr10NoteTiming(0,nowUs()-t0,(uint64_t)w*h);
++  }
 +  IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr);
 +  if(!ok)return false;
 +  const uint64_t region[6]={0,0,0,w,h,1};
@@ -446,7 +479,11 @@ index edd260b..82f5099 100644
 + uint8_t *p0=nullptr,*p1=nullptr;size_t row0=0,row1=0;
 + IOSurfaceLock(surf,0,nullptr);
 + if(xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1)) {
-+  xr10EncodeRows(fmt,w,h,linearSrc,srcRow,p0,row0,p1,row1);
++  const uint64_t t0=nowUs();const uint8_t *ls=linearSrc;const size_t sr=srcRow;
++  xr10Bands(h,^(uint32_t y0,uint32_t y1){
++   xr10EncodeRows(fmt,w,y1-y0,ls+(size_t)y0*sr,sr,p0+(size_t)y0*row0,row0,p1?p1+(size_t)y0*row1:nullptr,row1);
++  });
++  xr10NoteTiming(1,nowUs()-t0,(uint64_t)w*h);
 + }
 + IOSurfaceUnlock(surf,0,nullptr);
 + const uint32_t newSeed=IOSurfaceGetSeed(surf);
@@ -533,7 +570,7 @@ index edd260b..82f5099 100644
  static uint32_t surfaceYCbCrMatrix(IOSurfaceRef surface) {
   CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"));
   if(!value)return 0;
-@@ -2514,6 +2935,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2514,6 +2972,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
  @property(nonatomic,strong) NSMutableSet *surfaces;
@@ -541,7 +578,7 @@ index edd260b..82f5099 100644
  // Runtime handles retain GPU storage, but only the Objective-C owner retains
  // a no-copy deallocator, its memory owner and texture/heap ancestry.
  @property(nonatomic,strong) NSMutableSet *resourceOwners;
-@@ -3328,8 +3750,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
+@@ -3328,8 +3787,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
  }
  static inline void syncSurfaceSeed(__unsafe_unretained NBEncoder *enc,__unsafe_unretained NBTexture *nt) {
   if(!nt)return;
@@ -552,7 +589,7 @@ index edd260b..82f5099 100644
    if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
     nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
     NmbTexture *tHandle=nt.handle;
-@@ -3620,12 +4044,15 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+@@ -3620,12 +4081,15 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
    [_commandBuffer own:texture];
    if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
     [_commandBuffer noteSurfaceWrite:nt];
@@ -573,7 +610,7 @@ index edd260b..82f5099 100644
     }
    }
    if(gWatchSources)[_commandBuffer watchTexture:nt];
-@@ -4651,7 +5078,16 @@ static void initOnce() {
+@@ -4651,7 +5115,16 @@ static void initOnce() {
   }
  }
  - (void)noteSurfaceWrite:(NBTexture *)texture {
@@ -591,7 +628,7 @@ index edd260b..82f5099 100644
  }
  // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
  static char kUserDictionaryKey;
-@@ -4861,6 +5297,13 @@ static char kUserDictionaryKey;
+@@ -4861,6 +5334,13 @@ static char kUserDictionaryKey;
    if(IOSurfaceRef surf=texture.surface) {
     [_surfaces addObject:texture];
     const uint32_t seed=IOSurfaceGetSeed(surf);
@@ -605,7 +642,7 @@ index edd260b..82f5099 100644
     if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
      texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
      NmbTexture *tHandle=texture.handle;
-@@ -5138,6 +5581,14 @@ static char kUserDictionaryKey;
+@@ -5138,6 +5618,14 @@ static char kUserDictionaryKey;
     cpuProfRecordCompleted(_cpuProf,m2vProf);
    }
   }
@@ -620,7 +657,7 @@ index edd260b..82f5099 100644
   // Actual GPU completion (or a local refusal that never submitted) is the
   // release point. A retained completed command must not pin every old frame.
   frontStage(traceNumber,self.commitIndex,10);
-@@ -6353,6 +6804,11 @@ static void fillBaseLimits(id device);
+@@ -6353,6 +6841,11 @@ static void fillBaseLimits(id device);
   // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
   const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
   if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
@@ -632,7 +669,7 @@ index edd260b..82f5099 100644
   const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
   if(planes)gSurfacePlanar++;
   void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
-@@ -6445,7 +6901,7 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -6445,7 +6938,7 @@ static void reportUnreadableLibrary(NSString *path) {
    return nil;
   }
   NSString *warnings=nil,*failure=nil;
