@@ -56,3 +56,24 @@ index 8830671..ffdab67 100644
  ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
  
  # This is (unfortunately) intentional. Currently the "kasan" denylist, which folds both
+diff --git a/iokit/Kernel/IOKitDebug.cpp b/iokit/Kernel/IOKitDebug.cpp
+index 0000000..1111111 100644
+--- a/iokit/Kernel/IOKitDebug.cpp
++++ b/iokit/Kernel/IOKitDebug.cpp
+@@ -1227,6 +1227,16 @@ IOTrackingMatchNames(const char * name, const char * names, size_t namesLen)
+ 	return !(exclude ^ found);
+ }
+ 
++#else /* !IOTRACKING */
++
++extern "C" void
++zone_leaks_scan(uintptr_t * instances __unused, uint32_t count __unused,
++    uint32_t zoneSize __unused, uint32_t * found)
++{
++	if (found) {
++		*found = 0;
++	}
++}
+ #endif /* IOTRACKING */
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
