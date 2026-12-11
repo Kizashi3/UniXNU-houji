@@ -861,7 +861,17 @@ void QcomIrisDeviceRelease(QcomIrisBuffer *b)
     *b = {};
 }
 
-int QcomIrisDeviceAllocateInternal(uint32_t bytes, uint32_t *device_addr, void **handle)
+int QcomIrisDeviceSend(const void *message, uint32_t size) { return qcom_iris_core_send(&v.core, message, size); }
+bool QcomIrisDeviceWait(struct qcom_iris_session *s, unsigned ms)
+{
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    while (!s->responded && s->state != QcomIrisError && mach_absolute_time() < deadline)
+        IOLockSleepDeadline(v.lock, s, deadline, THREAD_UNINT);
+    return s->responded;
+}
+void QcomIrisDeviceSignal(struct qcom_iris_session *s) { IOLockWakeup(v.lock, s, false); }
+int QcomIrisDeviceAllocateInternal(uint32_t bytes, uint64_t *device_addr, void **handle)
 {
     QcomIrisBuffer *b = IOMallocType(QcomIrisBuffer);
     const int rc = QcomIrisDeviceAllocate(bytes, b);
