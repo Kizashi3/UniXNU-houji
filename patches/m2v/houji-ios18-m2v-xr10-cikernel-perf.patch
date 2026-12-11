@@ -59,7 +59,7 @@ index eb6395a..a9cf51a 100644
  // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
  // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index edd260b..c43f644 100644
+index edd260b..7efd323 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -1038,7 +1038,29 @@ static NSString *compileArgument(NSString *text) {
@@ -137,7 +137,28 @@ index edd260b..c43f644 100644
  - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
  @property(nonatomic) NmbTextureDescriptor descriptor;
  @property(nonatomic,strong) NBBuffer *buffer;
-@@ -1506,8 +1556,158 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
+@@ -1477,9 +1527,19 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ // CoreVideo/videocodecd recycles two-plane YCbCr CVPixelBufferPool IOSurfaces without bumping
++ // IOSurfaceGetSeed; leaving cpu_tag=0 ensures kernel never skips CPU D-cache clean on new video frames.
++ static auto isYCbCrVideoSurf=[](IOSurfaceRef s) -> bool {
++  if(!s || IOSurfaceGetPlaneCount(s)<2)return false;
++  const uint32_t f=IOSurfaceGetPixelFormat(s);
++  return f==0x34323076u || f==0x34323066u || f==0x34323276u || f==0x34323266u ||
++         f==0x34343476u || f==0x34343466u || f==0x78343230u || f==0x78343232u ||
++         f==0x78343434u || f==0x78663230u || f==0x78663232u || f==0x78663434u ||
++         f==0x70343230u || f==0x70663230u || f==0x26343230u || f==0x26663230u;
++ };
+  // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
+  // strictly after m2v unregisters the VkDeviceMemory in free_own().
+- nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
++ if(!isYCbCrVideoSurf(surface))nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
+  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+  if(key) {
+   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
+@@ -1506,8 +1566,158 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
  static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
  // Carry GPU-owned Apple XR10 textures and render/tile pipelines on RGBA16Float (115) when the backend
  // does not support ExtendedRange textures or blended XR10 render pipelines directly.
@@ -297,7 +318,7 @@ index edd260b..c43f644 100644
  struct PvrtcColor {float r,g,b,a;};
  static int pvrtc45(int v) {return (v<<1)|(v>>3);}
  static int pvrtc35(int v) {return (v<<2)|(v>>1);}
-@@ -1719,6 +1919,24 @@ NB_RESOURCE_SPI
+@@ -1719,6 +1929,24 @@ NB_RESOURCE_SPI
     _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
    return;
   }
@@ -322,7 +343,7 @@ index edd260b..c43f644 100644
   if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {
    NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
   } else if(_surface) {
-@@ -1764,7 +1982,7 @@ NB_RESOURCE_SPI
+@@ -1764,7 +1992,7 @@ NB_RESOURCE_SPI
  // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
  // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
  // unmapped, and write-combined surfaces hold no line at all.
@@ -331,7 +352,7 @@ index edd260b..c43f644 100644
      (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
  static constexpr bool kSurfaceFlush=false;
  #else
-@@ -1813,6 +2031,278 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
+@@ -1813,6 +2041,278 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
   gSurfaceB3a8++;
   return true;
  }
@@ -610,7 +631,27 @@ index edd260b..c43f644 100644
  static uint32_t surfaceYCbCrMatrix(IOSurfaceRef surface) {
   CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"));
   if(!value)return 0;
-@@ -2514,6 +3004,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -1835,8 +2335,17 @@ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSu
+  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
+  if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
+  // Pass buffer.importedSurface (retained by the buffer's release callback), never the caller's temporary surface handle.
+- const void *seedContext=(const void *)buffer.importedSurface;
+- NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
++ // For two-plane YCbCr video surfaces, videocodecd recycles CVPixelBufferPool IOSurfaces without bumping
++ // IOSurfaceGetSeed; passing nullptr engages NativeMetalYCbCr's per-CB refresh path instead of freezing on
++ // the pool slot's very first decoded frame forever.
++ const uint32_t s4cc=IOSurfaceGetPixelFormat(surface);
++ const bool ycbcrVideo=(IOSurfaceGetPlaneCount(surface)>=2) && (
++  s4cc==0x34323076u || s4cc==0x34323066u || s4cc==0x34323276u || s4cc==0x34323266u ||
++  s4cc==0x34343476u || s4cc==0x34343466u || s4cc==0x78343230u || s4cc==0x78343232u ||
++  s4cc==0x78343434u || s4cc==0x78663230u || s4cc==0x78663232u || s4cc==0x78663434u ||
++  s4cc==0x70343230u || s4cc==0x70663230u || s4cc==0x26343230u || s4cc==0x26663230u);
++ const void *seedContext=ycbcrVideo ? nullptr : (const void *)buffer.importedSurface;
++ NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,s4cc,plane,
+   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,surfaceYCbCrMatrix(surface),
+   seedContext ? surfaceSeed : nullptr, seedContext);
+  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
+@@ -2514,6 +3023,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
  @property(nonatomic,strong) NSMutableSet *surfaces;
@@ -620,7 +661,7 @@ index edd260b..c43f644 100644
  // Runtime handles retain GPU storage, but only the Objective-C owner retains
  // a no-copy deallocator, its memory owner and texture/heap ancestry.
  @property(nonatomic,strong) NSMutableSet *resourceOwners;
-@@ -2538,6 +3031,104 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2538,6 +3050,104 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic,strong) NSMutableArray<NSString *> *dumpLog;   // its passes and first draws, as encoded (NBEncoder dumpDraw:)
  - (void)refuse:(NSString *)what;
  @end
@@ -725,7 +766,7 @@ index edd260b..c43f644 100644
  // Diagnostic isolation: a completed wallpaper output remains visible while later
  // commands stay committed but unscheduled. PosterBoard is the manager, not a renderer.
  static bool freezeWallpaperOn() {
-@@ -3328,8 +3919,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
+@@ -3328,8 +3938,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
  }
  static inline void syncSurfaceSeed(__unsafe_unretained NBEncoder *enc,__unsafe_unretained NBTexture *nt) {
   if(!nt)return;
@@ -736,7 +777,7 @@ index edd260b..c43f644 100644
    if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
     nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
     NmbTexture *tHandle=nt.handle;
-@@ -3618,14 +4211,20 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+@@ -3618,14 +4230,20 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
    NBTexture *nt=(NBTexture *)texture;
    tHandle=nt.handle;
    [_commandBuffer own:texture];
@@ -763,7 +804,7 @@ index edd260b..c43f644 100644
     }
    }
    if(gWatchSources)[_commandBuffer watchTexture:nt];
-@@ -4651,7 +5250,16 @@ static void initOnce() {
+@@ -4651,7 +5269,16 @@ static void initOnce() {
   }
  }
  - (void)noteSurfaceWrite:(NBTexture *)texture {
@@ -781,7 +822,7 @@ index edd260b..c43f644 100644
  }
  // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
  static char kUserDictionaryKey;
-@@ -4861,6 +5469,13 @@ static char kUserDictionaryKey;
+@@ -4861,6 +5488,13 @@ static char kUserDictionaryKey;
    if(IOSurfaceRef surf=texture.surface) {
     [_surfaces addObject:texture];
     const uint32_t seed=IOSurfaceGetSeed(surf);
@@ -795,7 +836,7 @@ index edd260b..c43f644 100644
     if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
      texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
      NmbTexture *tHandle=texture.handle;
-@@ -5138,6 +5753,25 @@ static char kUserDictionaryKey;
+@@ -5138,6 +5772,25 @@ static char kUserDictionaryKey;
     cpuProfRecordCompleted(_cpuProf,m2vProf);
    }
   }
@@ -821,7 +862,7 @@ index edd260b..c43f644 100644
   // Actual GPU completion (or a local refusal that never submitted) is the
   // release point. A retained completed command must not pin every old frame.
   frontStage(traceNumber,self.commitIndex,10);
-@@ -5203,6 +5837,20 @@ static char kUserDictionaryKey;
+@@ -5203,6 +5856,20 @@ static char kUserDictionaryKey;
  - (void)commit {
   MetalTimeScope mtlScope;
   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
@@ -842,7 +883,7 @@ index edd260b..c43f644 100644
   self.committed=YES;
   self.committedUs=nowUs();
   commitCpu=threadCpuUs();commitTid=threadIdLow();
-@@ -6353,6 +7001,12 @@ static void fillBaseLimits(id device);
+@@ -6353,6 +7020,12 @@ static void fillBaseLimits(id device);
   // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
   const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
   if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
@@ -855,7 +896,7 @@ index edd260b..c43f644 100644
   const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
   if(planes)gSurfacePlanar++;
   void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
-@@ -6445,7 +7099,7 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -6445,7 +7118,7 @@ static void reportUnreadableLibrary(NSString *path) {
    return nil;
   }
   NSString *warnings=nil,*failure=nil;
@@ -864,3 +905,16 @@ index edd260b..c43f644 100644
   if(!metallib) {
    NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
    if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
+diff --git a/bridge/NativeMetalYCbCr.rs b/bridge/NativeMetalYCbCr.rs
+index 7f5d415..496f1ac 100644
+--- a/bridge/NativeMetalYCbCr.rs
++++ b/bridge/NativeMetalYCbCr.rs
+@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
+ 
+ /// Maximum YCbCr conversion command buffers allowed in flight concurrently so bursty
+ /// 4K video/wallpaper startup cannot stack dozens of full-frame backings in VRAM.
+-const MAX_IN_FLIGHT_YCBCR: usize = 3;
++const MAX_IN_FLIGHT_YCBCR: usize = 2;
+ 
+ /// Selects the most compact backing format that preserves the YCbCr format range and precision.
+ pub(crate) fn backing_format_for(pixel_format: PixelFormat) -> PixelFormat {
