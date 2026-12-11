@@ -1,0 +1,44 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index a5de704..4e700e6 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10890,6 +10890,20 @@ pmap_batch_set_cache_attributes_internal(
+ 			if (wimg_bits_new != wimg_bits_prev) {
+ 				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++				/*
++				 * Non-Apple ARM64 (SM8650): Normal Non-Cacheable / Write-Combining
++				 * (VM_WIMG_WCOMB) does not snoop CPU caches. Mirror pmap_sync_wimg():
++				 * clean+invalidate cacheable lines (e.g. vm_page_zero_fill) to PoC
++				 * after TLBI so dirty zero-fill lines never overwrite later WC writes.
++				 */
++				if ((wimg_bits_prev == VM_WIMG_COPYBACK) ||
++				    ((wimg_bits_prev == VM_WIMG_INNERWBACK) && (wimg_bits_new != VM_WIMG_COPYBACK)) ||
++				    ((wimg_bits_prev == VM_WIMG_WTHRU) &&
++				    ((wimg_bits_new != VM_WIMG_COPYBACK) && (wimg_bits_new != VM_WIMG_INNERWBACK)))) {
++					rt_cache_flush_pass_needed = true;
++				}
++#endif
+ 			}
+ 
+ 			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
+@@ -11020,7 +11034,18 @@ pmap_batch_set_cache_attributes_internal(
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++			/* Clean AND invalidate (dc civac) to PoC so no stale zero-fill line remains in L1/L2/L3. */
++			FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
++#if !XNU_MONITOR
++			if (((page_index + 1) & 63u) == 0u && (page_index + 1) < page_cnt) {
++				enable_preemption();
++				disable_preemption();
++			}
++#endif
++#else
+ 			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++#endif
+ 
+ 			page_index++;
+ 

@@ -1,15 +1,21 @@
-Enable WB+ISH hardware IO-coherence for both RO and RW cached imported IOSurfaces on SM8650.
+Enable WB+ISH hardware IO-coherence for both RO and RW cached imported IOSurfaces on SM8650,
+while keeping ownerUncached (VM_WIMG_WCOMB) imported IOSurfaces non-cacheable (NC+OSH) to
+match their CPU write-combining attribute and prevent stale cache-line snoops.
 
 diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
-index 9a85dbf..a34e7d1 100644
+index 9a85dbf..c4f82e1 100644
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
-@@ -373,7 +373,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
+@@ -373,8 +373,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
          if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
              return kIOReturnBadArgument;
      }
 -    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
-+    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent) || (!entry->memory.imported() && ownedCoherent());
++    const bool uncachedImport=entry->memory.imported() && entry->memory.ownerUncached();
++    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !entry->memory.ownerUncached()) || (!entry->memory.imported() && ownedCoherent());
      const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
-         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
+-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
++        coherent?1u:(uncachedImport?0u:request->writeback),
++        coherent?3u:(uncachedImport?2u:request->shareability),&handle);
      if(status)return status;
+     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
