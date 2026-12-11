@@ -64,7 +64,7 @@ index 0906700..fc6f495 100644
  	}
  #endif /* CONFIG_MACF */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 64cb18e..fdbb5d9 100644
+index a695333..4379569 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -192,7 +192,7 @@
@@ -139,7 +139,7 @@ index 64cb18e..fdbb5d9 100644
  		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
  			unsigned ca_env = 1, allow_detached = 0;
  			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
-@@ -7877,6 +7929,232 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -7830,6 +7882,226 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
  	    native_gpu_addon_failed, native_gpu_addon_error, native_gpu_addon_stage, native_gpu_addon_status,
  	    native_cryptex_os_stage, native_cryptex_os_status);
@@ -274,35 +274,29 @@ index 64cb18e..fdbb5d9 100644
 +		}
 +	}
 +
-+	/* HOUJI-AIR-CACHE: pre-create Apple metal and NativeAdrenoMetalV2 shader cache dirs writable inside sandboxes. */
++	/* HOUJI-M2V-CACHE: pre-create m2v/Turnip shader cache dirs (0700 mobile for SharedShaderCache.h) and InputUI state dir. */
 +	{
-+		uint32_t air_cache = 1;
-+		PE_parse_boot_argn("houji-air-cache", &air_cache, sizeof(air_cache));
-+		if (air_cache) {
-+			static const char *const dirs[8] = {
++		uint32_t m2v_cache = 1;
++		PE_parse_boot_argn("houji-m2v-cache", &m2v_cache, sizeof(m2v_cache));
++		if (m2v_cache) {
++			static const char *const dirs[5] = {
 +			    "/private/var/mobile/Library/Caches/com.apple.backboardd",
-+			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal",
-+			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air",
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache",
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-cache",
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-modules",
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v",
++			    "/private/var/mobile/Library/Caches/org.unixnu.metal",
 +			    "/private/var/mobile/Library/Saved Application State",
 +			    "/private/var/mobile/Library/Saved Application State/com.apple.InputUI.savedState",
 +			};
++			static const uint32_t modes[5] = { 0755, 0700, 0700, 0755, 0777 };
 +			int perr = native_gpu_addon_parents(p, scratch,
-+			    "/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air/.keep");
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/.keep");
 +			int perr2 = native_gpu_addon_parents(p, scratch,
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-air-cache/.keep");
-+			(void)native_gpu_addon_parents(p, scratch,
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-cache/.keep");
-+			(void)native_gpu_addon_parents(p, scratch,
-+			    "/private/var/mobile/Library/Caches/NativeAdrenoMetalV2-msl-modules/.keep");
++			    "/private/var/mobile/Library/Caches/org.unixnu.metal/.keep");
 +			(void)native_gpu_addon_parents(p, scratch,
 +			    "/private/var/mobile/Library/Saved Application State/com.apple.InputUI.savedState/.keep");
 +			int aerr = perr ? perr : perr2;
 +			if (!aerr) {
 +				vfs_context_t ctx = vfs_context_current();
-+				for (int k = 0; k < 8 && !aerr; ++k) {
++				for (int k = 0; k < 5 && !aerr; ++k) {
 +					vnode_t dvp = NULLVP;
 +					aerr = vnode_lookup(dirs[k], VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
 +					if (!aerr) {
@@ -310,13 +304,13 @@ index 64cb18e..fdbb5d9 100644
 +						VATTR_INIT(&va);
 +						VATTR_SET(&va, va_uid, 501);
 +						VATTR_SET(&va, va_gid, 501);
-+						VATTR_SET(&va, va_mode, k >= 1 ? 0777 : 0755);
++						VATTR_SET(&va, va_mode, modes[k]);
 +						aerr = vnode_setattr(dvp, &va, ctx);
 +						vnode_put(dvp);
 +					}
 +				}
 +			}
-+			printf("HOUJI-AIR-CACHE: parents=%d/%d attr=%d\n", perr, perr2, aerr);
++			printf("HOUJI-M2V-CACHE: parents=%d/%d attr=%d\n", perr, perr2, aerr);
 +		}
 +	}
 +
@@ -372,7 +366,7 @@ index 64cb18e..fdbb5d9 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
-@@ -8063,6 +8341,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
+@@ -8016,6 +8288,36 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
  						native_staged_apps_files++;
  						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
  					}
@@ -409,7 +403,7 @@ index 64cb18e..fdbb5d9 100644
  				} else {
  					child_error = ENOTSUP;
  				}
-@@ -8189,6 +8497,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8142,6 +8444,179 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -589,7 +583,7 @@ index 64cb18e..fdbb5d9 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8225,6 +8706,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8178,6 +8653,17 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	memcpy(payload + 16, &mode, sizeof(mode));
  	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
  	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
@@ -607,7 +601,7 @@ index 64cb18e..fdbb5d9 100644
  	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
  	    .flags = 0, .data = scratch + 0x200};
  	int32_t result = 0;
-@@ -8247,8 +8739,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8200,8 +8686,66 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
@@ -656,7 +650,7 @@ index 64cb18e..fdbb5d9 100644
 +			printf("HOUJI-MIGRATION-RESET: trig=%d mig=%d mi=%d mark=%d\n", trig, e1, e2, em);
 +		}
 +		{
-+			int n_air = houji_count_dir_entries("/private/var/mobile/Library/Caches/com.apple.backboardd/com.apple.metal/air", hctx);
++			int n_m2v = houji_count_dir_entries("/private/var/mobile/Library/Caches/org.unixnu.metal", hctx);
 +			int n_apps = houji_count_dir_entries("/private/var/containers/Bundle/Application", hctx);
 +			int n_staged = houji_count_dir_entries("/private/var/staged_system_apps", hctx);
 +			vnode_t mp = NULLVP;
@@ -665,8 +659,8 @@ index 64cb18e..fdbb5d9 100644
 +			if (has_mig) {
 +				vnode_put(mp);
 +			}
-+			printf("HOUJI-DATA-STAT: air_cache=%d apps_installed=%d staged_apps=%d mig_plist=%d\n",
-+			    n_air, n_apps, n_staged, has_mig);
++			printf("HOUJI-DATA-STAT: m2v_cache=%d apps_installed=%d staged_apps=%d mig_plist=%d\n",
++			    n_m2v, n_apps, n_staged, has_mig);
 +			houji_inspect_csstore(hctx);
 +			houji_dump_kb_log(hctx);
 +		}

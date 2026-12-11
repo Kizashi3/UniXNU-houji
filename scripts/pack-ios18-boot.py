@@ -26,7 +26,7 @@ COMMON_ARGS = (
     "vsync=120 fb-gpu=1 dpu-scanout=2 houji-dpu-scanout=1 houji-native-touch=1 "
     "houji-touchprobe=1 houji-panel-power=1 houji-pmic-buttons=1 houji-battery-mode=2 "
     "nx769j-gpu=11 nx769j-gpu-zap=1 gpu-addon=1 pgz=0 -no_vnode_jetsam houji-bootui=1 "
-    "owner-dataprotect=1 houji-bcb=recovery houji-nm-flags=0 usb=1 houji-usb3-off=0 aks-sls=3 armcpu-edge=1 gpu-preempt=1"
+    "owner-dataprotect=1 houji-bcb=recovery usb=1 houji-usb3-off=0 aks-sls=3 armcpu-edge=1 gpu-preempt=1"
 )
 
 
@@ -152,9 +152,9 @@ def main():
             "--dtb", str(args.darwinboot / "houji.dtb"),
             "--kernel", str(k_final),
             "--adt", str(args.adt or (args.work / "houji-ios18-run79-amp.adt")),
-            "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-boot70-kb18v9.bundle")),
+            "--trust-cache", str(args.trust_cache or (args.work / "trustcache-22G100-boot71-m2v-kb18v9.bundle")),
             "--data-ramdisk", str(args.work / "data-22G100-100g.dbr"),
-            "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-nativemetal-boot70-wp7600-7565-kb18v9.gpuaddon")),
+            "--gpu-addon", str(args.gpu_addon or (args.work / "houji-ios18-m2v-boot71-wp7600-7565-kb18v9.gpuaddon")),
             "--args", boot_args,
             "--timeout", "5",
             "-o", str(out_img),

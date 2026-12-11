@@ -6,9 +6,6 @@ on:
       - ios18-arm64e-bringup
     paths-ignore:
       - '.github/workflows/houji-ios18-data-seed.yml'
-      - '.github/workflows/houji-ios18-nativemetal.yml'
-      - 'scripts/build-houji-nativemetal.py'
-      - 'patches/nativemetal/**'
       - 'userland/HoujiKeyboardGeometry.mm'
       - '.github/workflows/houji-kb-dylib.yml'
       - '.github/workflows/houji-ios18-m2v.yml'
@@ -22,7 +19,7 @@ on:
       build_release_reference:
         description: "Build 1:1 xnu-11417.140.69 RELEASE LTO reference for XnuPrelink"
         type: boolean
-        default: true
+        default: false
       run_prelink:
         description: "Run XnuPrelink against iPhone15,2 22G100 kernelcache"
         type: boolean
