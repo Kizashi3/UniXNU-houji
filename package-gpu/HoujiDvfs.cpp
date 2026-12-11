@@ -239,7 +239,7 @@ volatile uint32_t gHotplugWakeEvent = 0;
 volatile uint32_t gHotplugEarlyWake = 0;
 constexpr unsigned kCpuDomain[8] = {0, 0, 3, 3, 3, 1, 1, 2};
 constexpr unsigned kCounts[4] = {2, 2, 1, 3};
-constexpr uint32_t kEffCaps[4] = {1804800u, 2265600u, 2592000u, 2380800u};
+constexpr uint32_t kEffCaps[4] = {1804800u, 2553600u, 2803200u, 2803200u};
 constexpr uint32_t kTurboCaps[4] = {2265600u, 2956800u, 3302400u, 3148800u};
 uint32_t gCpuTurbo = 0u;
 
@@ -787,7 +787,7 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
-			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && w.load >= 450u);
+			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && (w.load >= 150u || (id == 3u && boosted)));
 			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
@@ -1452,7 +1452,7 @@ worker(void *, wait_result_t)
 				absolutetime_to_nanoseconds(curAbs - touchAbs, &touchNs);
 			}
 		}
-		const bool touchActive = !blank && (touchNs < 200000000ULL);
+		const bool touchActive = !blank && (touchNs < 350000000ULL);
 		const uint64_t dispWaitAbs = __atomic_load_n(&gDisplayWaitTime, __ATOMIC_RELAXED);
 		uint64_t dispWaitNs = kU64Max;
 		if (dispWaitAbs) {

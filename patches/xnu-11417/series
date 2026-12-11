@@ -90,3 +90,4 @@ houji-ios18-apps-and-posterboard.patch
 houji-wifi-native.patch
 houji-wifi-kern-event-mcl.patch
 houji-wifi-build-wiring.patch
+zzyf-houji-amp-edge.patch

@@ -367,13 +367,28 @@ int loadFirmwareImage()
     const uint32_t fwLen = houji_iris_vpu33_fw_size;
     if (!fwBytes || fwLen < 4096u) return -ENOENT;
 
+    struct MemSlice { const uint8_t *data; uint64_t len; };
+    struct MemReader {
+        static int read(void *ctx, uint64_t offset, void *to, size_t length) {
+            const auto *m = static_cast<const MemSlice *>(ctx);
+            if (!m || offset > m->len || length > m->len - offset) return -1;
+            if (length) memcpy(to, m->data + offset, length);
+            return 0;
+        }
+    };
+    MemSlice slice = {fwBytes, fwLen};
     QcomMdtImage image = {};
-    if (qcom_mdt_parse(fwBytes, fwLen, &image)) return -EINVAL;
+    if (qcom_mdt_parse(&image, fwLen, &MemReader::read, &slice)) return -EINVAL;
+    const uint64_t span = qcom_mdt_span(&image);
+    if (!span || span > HOUJI_IRIS_REGION_BYTES) return -ENOMEM;
     uint64_t offsets[QCOM_MDT_MAX_SEGMENTS] = {};
-    uint64_t span = 0;
-    if (qcom_mdt_layout(&image, HOUJI_IRIS_REGION_BYTES, offsets, &span)) return -ENOMEM;
-    uint64_t metaBytes = 0;
-    if (qcom_mdt_metadata_size(&image, &metaBytes) || !metaBytes) return -EINVAL;
+    for (unsigned i = 0; i < image.count; ++i) {
+        if (!image.segment[i].load) continue;
+        if (qcom_mdt_place(&image, i, HOUJI_IRIS_REGION_BASE, HOUJI_IRIS_REGION_BYTES, &offsets[i]))
+            return -ENOMEM;
+    }
+    const uint64_t metaBytes = qcom_mdt_metadata_size(&image);
+    if (!metaBytes) return -EINVAL;
 
     Window region = {};
     IOBufferMemoryDescriptor *meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
@@ -391,7 +406,7 @@ int loadFirmwareImage()
         void *va = meta->getBytesNoCopy();
         if (!phys || (phys & 4095) || contiguous < metaBytes || !va) {
             rc = -EINVAL;
-        } else if (qcom_mdt_copy_metadata(fwBytes, fwLen, &image, static_cast<uint8_t *>(va), metaBytes)) {
+        } else if (qcom_mdt_metadata(&image, &MemReader::read, &slice, static_cast<uint8_t *>(va), metaBytes)) {
             rc = -EINVAL;
         } else {
             cleanToPoc(va, metaBytes);

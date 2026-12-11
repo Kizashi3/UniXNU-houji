@@ -658,15 +658,15 @@ index e48077a..435f105 100644
 +		uint64_t big = idle_map & 0xFCULL;
 +		return big ? (63 - __builtin_clzll(big)) : -1;
 +	}
-+	if (sched_pri <= BASEPRI_DEFAULT) {
++	if (sched_pri <= BASEPRI_UTILITY) {
 +		if (idle_map & 0x03ULL) return lsb_first(idle_map & 0x03ULL);
 +		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
 +		if (idle_map & 0x60ULL) return lsb_first(idle_map & 0x60ULL);
 +		return (idle_map & 0x80ULL) ? 7 : lsb_first(idle_map);
 +	}
-+	if (houji_sched_qos == 1u || sched_pri < BASEPRI_FOREGROUND || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
++	if (sched_pri < BASEPRI_FOREGROUND || (is_kernel && sched_pri <= BASEPRI_KERNEL)) {
++		if (idle_map & 0x60ULL) return 63 - __builtin_clzll(idle_map & 0x60ULL);
 +		if (idle_map & 0x1CULL) return lsb_first(idle_map & 0x1CULL);
-+		if (idle_map & 0x60ULL) return lsb_first(idle_map & 0x60ULL);
 +		if (idle_map & 0x80ULL) return 7;
 +		return lsb_first(idle_map);
 +	}
@@ -677,7 +677,7 @@ index e48077a..435f105 100644
  /* TODO: enable this, to 50us (less than the deferred IPI latency, to beat a spill) */
  TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 0); /* microseconds */
  static uint64_t nonurgent_preemption_timer_abs = 0;
-@@ -5836,6 +5915,40 @@ choose_processor(
+@@ -5836,6 +5915,39 @@ choose_processor(
  					 * that needn't be avoided, don't continue running on the same core.
  					 */
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
@@ -696,17 +696,16 @@ index e48077a..435f105 100644
 +								if (processor->cpu_id < 2 && (idle_map & 0xFCULL)) {
 +									picked = 63 - __builtin_clzll(idle_map & 0xFCULL);
 +								}
-+							} else if (thread->sched_pri <= BASEPRI_DEFAULT) {
++							} else if (thread->sched_pri <= BASEPRI_UTILITY) {
 +								if (processor->cpu_id >= 2 && (idle_map & 0x03ULL)) {
 +									picked = houji_pick_idle_cpu(idle_map & 0x03ULL, thread->sched_pri, houji_is_kern, false);
 +								}
-+							} else if (houji_sched_qos == 1u || thread->sched_pri < BASEPRI_FOREGROUND || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
-+								if (processor->cpu_id == 7 || processor->cpu_id < 2) {
-+									picked = houji_pick_idle_cpu(idle_map & 0x7CULL, thread->sched_pri, houji_is_kern, false);
-+									if (picked < 0 && processor->cpu_id < 2 && (idle_map & 0x80ULL)) {
-+										picked = 7;
-+									}
++							} else if (thread->sched_pri < BASEPRI_FOREGROUND || (houji_is_kern && thread->sched_pri <= BASEPRI_KERNEL)) {
++								if (processor->cpu_id < 2 && (idle_map & 0xFCULL)) {
++									picked = houji_pick_idle_cpu(idle_map & 0xFCULL, thread->sched_pri, houji_is_kern, false);
 +								}
++							} else if (processor->cpu_id != 7 && (idle_map & 0x80ULL)) {
++								picked = 7;
 +							} else if (processor->cpu_id < 2) {
 +								picked = houji_pick_idle_cpu(idle_map & 0xFCULL, thread->sched_pri, houji_is_kern, false);
 +							}
@@ -718,7 +717,7 @@ index e48077a..435f105 100644
  						return processor;
  					}
  				}
-@@ -5977,6 +6090,13 @@ no_available_cpus:
+@@ -5977,6 +6089,13 @@ no_available_cpus:
  		 * Choose an idle processor, in pset traversal order
  		 */
  		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);

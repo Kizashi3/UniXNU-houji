@@ -24,7 +24,7 @@ extern "C" void thread_deallocate(thread_t);
 extern "C" void houji_native_touch_static_init(void) __asm__("__GLOBAL__sub_I_HoujiNativeTouch.cpp");
 extern "C" void houji_pmic_buttons_start(void);
 extern "C" void houji_panel_power_start(void);
-extern "C" void houji_dvfs_touch(void) __attribute__((weak));
+extern "C" void houji_dvfs_touch(void);
 
 namespace {
 
@@ -464,7 +464,7 @@ extern "C" void houji_native_touch_report(const uint8_t *frame, unsigned size)
     HoujiTouchContact contacts[kHoujiTouchContacts] = {};
     unsigned count = 0;
     if (decodeHoujiTouchReport(frame, size, contacts, count)) {
-        if (count > 0 && houji_dvfs_touch) {
+        if (count > 0) {
             houji_dvfs_touch();
         }
         if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
@@ -481,7 +481,7 @@ extern "C" IOReturn houji_native_touch_inject(const HoujiTouchContact *contacts,
     if (count > kHoujiTouchContacts || (count > 0 && !contacts)) {
         return kIOReturnBadArgument;
     }
-    if (count > 0 && houji_dvfs_touch) {
+    if (count > 0) {
         houji_dvfs_touch();
     }
     if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
