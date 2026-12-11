@@ -121,6 +121,26 @@ def patch_unixnu_scripts_for_ios18(unixnu: Path):
     if "T4: Second arm of a diamond tail-call" not in t and t4_anchor in t:
         p.write_text(t.replace(t4_anchor, t4_code, 1))
 
+    # 5. NativeAdrenoMetalPlugin.mm: disable hardcoded iPadOS 27 (24A446) QuartzCore
+    #    writeTask + 30s reader pthread (on iOS 18.6.2 22G100 it corrupts 3 bytes via
+    #    wrong slide and then SIGSEGVs backboardd every 30s dereferencing 0x1e9021680+gSlide!).
+    p = unixnu / "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+    t = p.read_text()
+    old_24a446 = """#if !TARGET_OS_OSX
+        // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446)."""
+    new_24a446 = """#if 0 // Disabled on iOS 18.6.2 (22G100): hardcoded iPadOS 27 (24A446) QuartzCore addresses SIGSEGV backboardd every 30s
+        // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446)."""
+    assert old_24a446 in t, "iPadOS 27 24A446 QuartzCore anchor not found in NativeAdrenoMetalPlugin.mm"
+    p.write_text(t.replace(old_24a446, new_24a446, 1))
+
+    # 6. NativeBridgeMetalFrontend.mm: disable hardcoded 21H461 QuartzCore raw pointer read in diagnostics
+    p = unixnu / "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm"
+    t = p.read_text()
+    old_21h461 = '  if(dladdr((void *)options,&info) && info.dli_fname && strstr(info.dli_fname,"/QuartzCore") && (uintptr_t)info.dli_fbase==header) {'
+    new_21h461 = '  if(false && dladdr((void *)options,&info) && info.dli_fname && strstr(info.dli_fname,"/QuartzCore") && (uintptr_t)info.dli_fbase==header) {'
+    if old_21h461 in t:
+        p.write_text(t.replace(old_21h461, new_21h461, 1))
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
