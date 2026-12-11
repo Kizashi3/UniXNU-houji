@@ -124,7 +124,6 @@ def compile_unit(record: dict, src: Path, dst: Path, extra_flags: list[str], cxx
 
 
 def main() -> None:
-    sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     objcopy = find_llvm_objcopy()
     print('HOUJI IRIS33: building code-only libHoujiIris.a (vpu33_4v.mbn embedded post-prelink as __IRIS_FW)', flush=True)
 
@@ -132,25 +131,29 @@ def main() -> None:
     qcom_iris = iris_root / 'qcom-iris'
     linux_iris = iris_root / 'linux'
     plat_dir = iris_root / 'platform'
-    sm8550_dir = DEVICE / 'drivers/NativeUfs/sm8550'
-    armsmmu_dir = DEVICE / 'drivers/NativeUfs/armsmmu'
-    battery_dir = DEVICE / 'drivers/NativeUfs/battery'
-    osfmk_inc = ROOT / 'src/xnu/osfmk'
+    batt_dir = DEVICE / 'drivers/NativeUfs/battery'
+    sm8550_dir = DEVICE / 'vendor/gpu/Sm8550Platform'
+    armsmmu_dir = UNIXNU / 'kits/ArmSmmu4K'
+    osfmk_inc = ROOT / '.cache/xnu-work/osfmk'
 
     c_includes = [
-        '-I', str(plat_dir),
         '-I', str(qcom_iris / 'include'),
         '-I', str(qcom_iris / 'src'),
+        '-I', str(qcom_iris / 'shim'),
         '-I', str(linux_iris),
-        '-I', str(battery_dir),
+        '-I', str(plat_dir),
+        '-I', str(batt_dir),
         '-I', str(sm8550_dir),
         '-I', str(armsmmu_dir),
+        '-I', str(osfmk_inc),
     ]
     cpp_includes = [
-        '-I', str(plat_dir),
         '-I', str(qcom_iris / 'include'),
         '-I', str(qcom_iris / 'kernel'),
-        '-I', str(battery_dir),
+        '-I', str(qcom_iris / 'shim'),
+        '-I', str(linux_iris),
+        '-I', str(plat_dir),
+        '-I', str(batt_dir),
         '-I', str(sm8550_dir),
         '-I', str(armsmmu_dir),
         '-I', str(osfmk_inc),
