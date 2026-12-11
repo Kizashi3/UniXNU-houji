@@ -669,7 +669,7 @@ index edd260b..86b459f 100644
 + cb.xr10Internal=YES;
 + const uint64_t t0=nowUs();
 + const bool ok=xr10GpuDispatch((id<MTLCommandBuffer>)cb,gXr10Gpu.dec,nt);
-+ [cb commit];
++ [(id<MTLCommandBuffer>)cb commit];
 + if(!ok){nt.xr10HasSyncedSeed=NO;return false;}
 + xr10NoteTiming(2,nowUs()-t0,(uint64_t)nt.descriptor.width*nt.descriptor.height);
 + gXr10ShadowUploads.fetch_add(1,std::memory_order_relaxed);
