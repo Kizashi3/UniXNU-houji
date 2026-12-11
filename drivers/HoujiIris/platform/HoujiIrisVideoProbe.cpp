@@ -410,8 +410,7 @@ int loadFirmwareImage()
         fwSeg.vmaddr < gVirtBase || fwSeg.vmsize < fwSeg.filesize ||
         fwSeg.vmaddr - gVirtBase > gPhysSize ||
         fwSeg.vmsize > gPhysSize - (fwSeg.vmaddr - gVirtBase)) {
-        IOLog("HOUJI-IRIS33: __IRIS_FW segment missing or invalid (found=%u size=%llu)
-",
+        IOLog("HOUJI-IRIS33: __IRIS_FW segment missing or invalid (found=%u size=%llu)\n",
               foundSeg ? 1u : 0u, (unsigned long long)fwSeg.filesize);
         return -ENOENT;
     }
@@ -433,14 +432,12 @@ int loadFirmwareImage()
     SHA256_Update(&shaCtx, fwBytes, fwLen);
     SHA256_Final(digest, &shaCtx);
     if (memcmp(digest, kExpectedSha256, sizeof digest) != 0) {
-        IOLog("HOUJI-IRIS33: __IRIS_FW sha256 mismatch (len=%u)
-", fwLen);
+        IOLog("HOUJI-IRIS33: __IRIS_FW sha256 mismatch (len=%u)\n", fwLen);
         fwMap->release();
         fwMem->release();
         return -EFTYPE;
     }
-    IOLog("HOUJI-IRIS33: __IRIS_FW mapped read-only (%u B, phys=%#llx, sha256 OK)
-",
+    IOLog("HOUJI-IRIS33: __IRIS_FW mapped read-only (%u B, phys=%#llx, sha256 OK)\n",
           fwLen, (unsigned long long)fwPhys);
 
     struct MemSlice { const uint8_t *data; uint64_t len; };
