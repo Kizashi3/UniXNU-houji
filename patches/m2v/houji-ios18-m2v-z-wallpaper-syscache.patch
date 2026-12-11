@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index a9cf51a..9084bac 100644
+index a9cf51a..948f533 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -257,6 +257,7 @@ static id clientDevice(unsigned port) {
@@ -22,7 +22,7 @@ index a9cf51a..9084bac 100644
 +            strlcat(candidates[i], "/", sizeof candidates[i]);
 +        }
          if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
-+        if (isSandboxed) {
++        if (isSandboxed && !strstr(candidates[i], "/Containers/Data/")) {
 +            char probe[544];
 +            snprintf(probe, sizeof probe, "%s/.wprobe", candidates[i]);
 +            if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, probe) != 0) continue;
@@ -195,3 +195,20 @@ index d384b28..90fa746 100644
          | "supportsFloat16BCubicFiltering"
          | "areProgrammableSamplePositionsSupported"
          | "supportsProgrammableSamplePositions"
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index b25718c..13076ea 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -3001,9 +3001,9 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+         pass.render_target_height = narrow(d.height)?;
+         pass.render_target_array_length = narrow(d.array_length)?;
+         pass.default_raster_sample_count = narrow(d.samples)?;
+-        if d.tile_width != 0 || d.tile_height != 0 || d.imageblock_sample_length != 0 || d.threadgroup_memory_length != 0 {
+-            return Err("upstream runtime does not implement tile/imageblock render-pass fields".into());
+-        }
++        // Allow apps/extensions (e.g. AegirPoster / ClockKitUI) that populate default tile/imageblock
++        // descriptor hints on standard vertex/fragment render passes even when supportsTileShaders==0.
++        let _ = (d.tile_width, d.tile_height, d.imageblock_sample_length, d.threadgroup_memory_length);
+         if !d.visibility.is_null() {
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
