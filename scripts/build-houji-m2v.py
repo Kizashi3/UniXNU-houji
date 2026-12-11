@@ -141,6 +141,14 @@ def patch_unixnu_scripts_for_ios18(unixnu: Path):
     if old_21h461 in t:
         p.write_text(t.replace(old_21h461, new_21h461, 1))
 
+    # 7. Apply houji device patches onto drivers/AdrenoMetal (XR10 IOSurface shadow, CIKernel headers, kSurfaceFlush=false, triple-buffer)
+    patch_dir = Path(__file__).resolve().parents[1] / "patches/m2v"
+    if patch_dir.is_dir():
+        adreno = unixnu / "drivers/AdrenoMetal"
+        for pf in sorted(patch_dir.glob("*.patch")):
+            print(f"[m2v] Applying device patch {pf.name}...", flush=True)
+            run(["git", "-C", str(adreno), "apply", str(pf)])
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)

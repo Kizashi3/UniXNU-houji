@@ -135,9 +135,11 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		/* boot67: Frame-1 120 Hz touch floor (770 MHz -> ~5.4 ms Settings HW time, zero cold-start drops). */
 		floor = houjiGpuAtLeast(770000ULL, cap);
 		p->reason = 2u;
-	} else if (active && busy >= 220u) {
-		/* Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations. */
-		floor = houjiGpuAtLeast(busy >= 350u ? 770000ULL : 629000ULL, cap);
+	} else if (active && busy >= 100u) {
+		/* boot73: Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations.
+		 * m2v + Turnip renders light 120 Hz frames in ~1.8-2.6 ms (18-30% busy at 903 MHz), so hold
+		 * >=629 MHz (>=770 MHz above 25% busy) while active frames arrive; idle (busy<10) still drops to 231 MHz. */
+		floor = houjiGpuAtLeast(busy >= 250u ? 770000ULL : 629000ULL, cap);
 		p->reason = 5u;
 	}
 	if (wake & 2u) {

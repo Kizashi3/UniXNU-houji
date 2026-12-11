@@ -7,12 +7,13 @@ on:
     paths:
       - '.github/workflows/houji-ios18-m2v.yml'
       - 'scripts/build-houji-m2v.py'
+      - 'patches/m2v/**'
   workflow_dispatch:
     inputs:
       runner:
         description: "macOS runner label"
         type: string
-        default: "macos-15-intel"
+        default: "macos-15"
       xcode:
         description: "Xcode version"
         type: string
@@ -55,7 +56,7 @@ jobs:
         working-directory: UniXNU
         run: |
           git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
-          for pr in 86 87 88 89; do
+          for pr in 85 86 87 88 89; do
             echo "Applying UniXNU/AdrenoMetal PR #$pr"
             curl -fsSL "https://github.com/UniXNU/AdrenoMetal/pull/${pr}.diff" -o "/tmp/adrenometal-pr${pr}.diff"
             git -C drivers/AdrenoMetal apply "/tmp/adrenometal-pr${pr}.diff"
