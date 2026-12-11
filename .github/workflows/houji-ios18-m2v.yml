@@ -1,0 +1,149 @@
+name: houji-ios18-m2v
+
+on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+    paths:
+      - '.github/workflows/houji-ios18-m2v.yml'
+      - 'scripts/build-houji-m2v.py'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        type: string
+        default: "macos-15-intel"
+      xcode:
+        description: "Xcode version"
+        type: string
+        default: "16.4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-ios18-m2v-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  MESA_COMMIT: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+  M2V_COMMIT: "87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
+
+jobs:
+  build-m2v:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out houji-ios18 device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (pinned) with Adreno740, AdrenoMetal, AdrenoPM4
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Initialize required UniXNU GPU submodules and apply AdrenoMetal PRs #86/#87/#88/#89
+        working-directory: UniXNU
+        run: |
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          for pr in 86 87 88 89; do
+            echo "Applying UniXNU/AdrenoMetal PR #$pr"
+            curl -fsSL "https://github.com/UniXNU/AdrenoMetal/pull/${pr}.diff" -o "/tmp/adrenometal-pr${pr}.diff"
+            git -C drivers/AdrenoMetal apply "/tmp/adrenometal-pr${pr}.diff"
+          done
+
+      - name: Restore cached prebuilt LLVM tools (macOS x86_64)
+        id: llvm-tools-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/llvm-tools
+          key: macos-${{ runner.arch }}-llvm23-tools-v1
+
+      - name: Select Xcode and install host tools (bison, glslang, shaderc, spirv-tools, meson, ninja, rust nightly)
+        run: |
+          PREFERRED="/Applications/Xcode_${{ inputs.xcode || '16.4' }}.app/Contents/Developer"
+          if [ -d "$PREFERRED" ]; then
+            echo "DEVELOPER_DIR=$PREFERRED" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$PREFERRED"
+          fi
+          xcodebuild -version || true
+          brew install bison glslang shaderc spirv-tools || true
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            python3 device/scripts/ci-install-llvm-x64.py "$HOME/llvm-tools"
+            echo "$HOME/llvm-tools/bin" >> "$GITHUB_PATH"
+          else
+            brew install llvm || true
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          fi
+          mkdir -p UniXNU/.cache
+          python3 -m venv UniXNU/.cache/mesa-venv
+          UniXNU/.cache/mesa-venv/bin/pip install --quiet meson ninja mako pyyaml packaging
+          echo "$GITHUB_WORKSPACE/UniXNU/.cache/mesa-venv/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup default nightly
+          rustc --version
+          cargo --version
+          glslangValidator --version || true
+          glslc --version || true
+
+      - name: Fetch pinned Mesa 85fda3b36405 and apply all 36 UniXNU Turnip Darwin patches
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          src = root / '.cache/mesa-work'
+          src.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', '-C', str(src), 'init'], check=True)
+          subprocess.run(['git', '-C', str(src), 'remote', 'add', 'origin', pins['mesa']['mirror']], check=True)
+          subprocess.run(['git', '-C', str(src), 'sparse-checkout', 'init', '--cone'], check=True)
+          subprocess.run(['git', '-C', str(src), 'sparse-checkout', 'set', '--cone'] + pins['mesa']['sparse_directories'], check=True)
+          subprocess.run(['git', '-C', str(src), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', pins['mesa']['commit']], check=True)
+          subprocess.run(['git', '-C', str(src), 'checkout', '--detach', pins['mesa']['commit']], check=True)
+          for p in pins['patches']:
+              print('Applying', p, flush=True)
+              subprocess.run(['git', '-C', str(src), 'apply', str(root / p)], check=True)
+          PY
+
+      - name: Fetch pinned UniXNU/metal2vulkan@87a869f7
+        working-directory: UniXNU
+        run: |
+          mkdir -p .cache/gpu-reference/metal2vulkan
+          git -C .cache/gpu-reference/metal2vulkan init
+          git -C .cache/gpu-reference/metal2vulkan remote add origin https://github.com/UniXNU/metal2vulkan.git
+          git -C .cache/gpu-reference/metal2vulkan fetch --depth 1 origin "$M2V_COMMIT"
+          git -C .cache/gpu-reference/metal2vulkan checkout --detach "$M2V_COMMIT"
+
+      - name: Build AdrenoMetal (m2v + Turnip) arm64e iOS 18.6.2 bundle and gpuaddon
+        run: |
+          python3 device/scripts/build-houji-m2v.py             --unixnu "$GITHUB_WORKSPACE/UniXNU"             --out "$RUNNER_TEMP/out-m2v"             --llvm-tools "$HOME/llvm-tools"
+          ls -lh "$RUNNER_TEMP/out-m2v" "$RUNNER_TEMP/out-m2v/NativeAdrenoMetal.bundle"
+
+      - name: Upload m2v + Turnip iOS 18.6.2 arm64e artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-ios18-m2v-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/out-m2v/houji-ios18-m2v.gpuaddon
+            ${{ runner.temp }}/out-m2v/trust.json
+            ${{ runner.temp }}/out-m2v/NativeAdrenoMetal.bundle/**
