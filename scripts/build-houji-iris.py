@@ -135,7 +135,7 @@ def main() -> None:
     sm8550_dir = DEVICE / 'drivers/NativeUfs/sm8550'
     armsmmu_dir = DEVICE / 'drivers/NativeUfs/armsmmu'
     battery_dir = DEVICE / 'drivers/NativeUfs/battery'
-    osfmk_inc = TREE / 'src/xnu/osfmk'
+    osfmk_inc = ROOT / 'src/xnu/osfmk'
 
     c_includes = [
         '-I', str(plat_dir),
@@ -203,9 +203,7 @@ def main() -> None:
     (OUT / 'build-report.json').write_text(json.dumps({
         'target': TRIPLE,
         'arch': ARCH,
-        'firmware_file': fw_path.name,
-        'firmware_bytes': len(fw_bytes),
-        'firmware_sha256': fw_sha,
+        'firmware_mode': 'post-prelink-__IRIS_FW',
         'objects': [o.name for o in objects],
         'archive_sha256': sha(archive),
     }, indent=2) + '\n', encoding='utf-8')
