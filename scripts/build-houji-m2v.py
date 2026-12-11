@@ -141,6 +141,21 @@ def patch_unixnu_scripts_for_ios18(unixnu: Path):
     if old_21h461 in t:
         p.write_text(t.replace(old_21h461, new_21h461, 1))
 
+    # 6b. gen-turnip-smoke-shaders.py: fall back to glslangValidator when glslc/spirv-val are absent (macos-15-intel).
+    if not shutil.which("glslc"):
+        gp = unixnu / "scripts/gen-turnip-smoke-shaders.py"
+        gt = gp.read_text()
+        gt = gt.replace(
+            "subprocess.run(['glslc', '--target-env=vulkan1.1', '-O', str(source), '-o', str(spv)], check=True)",
+            "subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.1', str(source), '-o', str(spv)], check=True)",
+        )
+        if not shutil.which("spirv-val"):
+            gt = gt.replace(
+                "subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)",
+                "pass",
+            )
+        gp.write_text(gt)
+
     # 7. Apply houji device patches onto drivers/AdrenoMetal (XR10 IOSurface shadow, CIKernel headers, kSurfaceFlush=false, triple-buffer)
     patch_dir = Path(__file__).resolve().parents[1] / "patches/m2v"
     if patch_dir.is_dir():
