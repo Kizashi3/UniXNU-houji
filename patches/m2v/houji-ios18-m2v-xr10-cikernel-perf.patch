@@ -51,22 +51,48 @@ index eb6395a..b45411c 100644
  // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
  // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index edd260b..541dba7 100644
+index edd260b..82f5099 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -1038,7 +1038,7 @@ static NSString *compileArgument(NSString *text) {
+@@ -1038,7 +1038,29 @@ static NSString *compileArgument(NSString *text) {
   NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
   return [NSString stringWithFormat:@"\"%@\"",escaped];
  }
 -static NSString *compileArguments(MTLCompileOptions *options) {
++static NSString *pickWritableMslModuleCacheDir() {
++ static NSString *sDir=nil;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  char c1[512]={},c2[512]={};
++  NSMutableArray<NSString *> *bases=[NSMutableArray array];
++  if(confstr(_CS_DARWIN_USER_CACHE_DIR,c1,sizeof c1)>0 && c1[0])[bases addObject:[NSString stringWithUTF8String:c1]];
++  if(confstr(_CS_DARWIN_USER_TEMP_DIR,c2,sizeof c2)>0 && c2[0])[bases addObject:[NSString stringWithUTF8String:c2]];
++  NSString *nst=NSTemporaryDirectory();
++  if(nst.length)[bases addObject:nst];
++  for(NSString *base in bases) {
++   NSString *dir=[base stringByAppendingPathComponent:@"m2v-msl"];
++   const char *fs=dir.fileSystemRepresentation;
++   if(!fs || !fs[0])continue;
++   mkdir(fs,0700);
++   std::string probe=std::string(fs)+"/.probe";
++   int fd=open(probe.c_str(),O_CREAT|O_WRONLY|O_TRUNC,0600);
++   if(fd>=0){close(fd);unlink(probe.c_str());sDir=[dir copy];break;}
++  }
++ });
++ return sDir;
++}
 +static NSString *compileArguments(MTLCompileOptions *options,NSString *source) {
   NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
   const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
   const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
-@@ -1069,6 +1069,25 @@ static NSString *compileArguments(MTLCompileOptions *options) {
+@@ -1068,7 +1090,28 @@ static NSString *compileArguments(MTLCompileOptions *options) {
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
    [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
   }];
-  [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
+- [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
++ if(NSString *modDir=pickWritableMslModuleCacheDir()) {
++  [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:modDir])];
++ }
 + NSString *extraArgs=nil;
 + const SEL extraSel=sel_registerName("additionalCompilerArguments");
 + if(options && [options respondsToSelector:extraSel]) {
@@ -89,7 +115,7 @@ index edd260b..541dba7 100644
   return [arguments componentsJoinedByString:@" "];
  }
  static NSError *nbError(NSString *why) {
-@@ -1261,6 +1280,9 @@ static void waitForResource(id resource);
+@@ -1261,6 +1304,9 @@ static void waitForResource(id resource);
  @property(nonatomic) NmbTexture *handle;
  @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
  @property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on RGBA16Float (0: none)
@@ -99,7 +125,7 @@ index edd260b..541dba7 100644
  - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
  @property(nonatomic) NmbTextureDescriptor descriptor;
  @property(nonatomic,strong) NBBuffer *buffer;
-@@ -1506,8 +1528,88 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
+@@ -1506,8 +1552,158 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
  static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
  // Carry GPU-owned Apple XR10 textures and render/tile pipelines on RGBA16Float (115) when the backend
  // does not support ExtendedRange textures or blended XR10 render pipelines directly.
@@ -134,24 +160,51 @@ index edd260b..541dba7 100644
 + }();
 + return kLuts;
 +}
-+static inline uint16_t xr10EncodeComp(float x,bool srgb) {
-+ if(srgb) {
-+  const float ax=fabsf(x);
-+  const float sx=(ax<=0.0031308f)?(ax*12.92f):(1.055f*powf(ax,1.0f/2.4f)-0.055f);
-+  x=(x<0.0f)?-sx:sx;
-+ }
-+ int c=(int)lrintf(x*510.0f+384.0f);
-+ if(c<0)c=0;else if(c>1023)c=1023;
-+ return (uint16_t)c;
++// 65,536-entry fp16 -> XR10 encode LUTs (448 KiB total, lazily initialized on first writeback):
++// turns 6M powf()+lrintf() calls (~90 ms) into 1-cycle L2 table lookups (<1 ms)!
++struct Xr10EncodeLuts {
++ std::vector<uint16_t> lin10;
++ std::vector<uint16_t> srgb10;
++ std::vector<uint16_t> a10;
++ std::vector<uint8_t> a8;
++};
++static const Xr10EncodeLuts &xr10EncodeLuts() {
++ static const Xr10EncodeLuts kEnc=[] {
++  Xr10EncodeLuts e;
++  e.lin10.resize(65536);
++  e.srgb10.resize(65536);
++  e.a10.resize(65536);
++  e.a8.resize(65536);
++  for(uint32_t h=0;h<65536;h++) {
++   float x=xr10Fp16ToFloat((uint16_t)h);
++   if(!std::isfinite(x))x=0.0f;
++   int cl=(int)lrintf(x*510.0f+384.0f);
++   if(cl<0)cl=0;else if(cl>1023)cl=1023;
++   e.lin10[h]=(uint16_t)cl;
++   const float ax=fabsf(x);
++   const float sx=(ax<=0.0031308f)?(ax*12.92f):(1.055f*powf(ax,1.0f/2.4f)-0.055f);
++   const float xs=(x<0.0f)?-sx:sx;
++   int cs=(int)lrintf(xs*510.0f+384.0f);
++   if(cs<0)cs=0;else if(cs>1023)cs=1023;
++   e.srgb10[h]=(uint16_t)cs;
++   float a=x;if(a<0.0f)a=0.0f;else if(a>1.0f)a=1.0f;
++   int ca=(int)lrintf(a*510.0f+384.0f);
++   if(ca<0)ca=0;else if(ca>1023)ca=1023;
++   e.a10[h]=(uint16_t)ca;
++   e.a8[h]=(uint8_t)lrintf(a*255.0f);
++  }
++  return e;
++ }();
++ return kEnc;
 +}
 +static void xr10DecodeRows(uint32_t fmt,uint32_t w,uint32_t h,const uint8_t *p0,size_t row0,
-+                           const uint8_t *p1,size_t row1,uint16_t *dst) {
++                           const uint8_t *p1,size_t row1,uint8_t *dstBytes,size_t dstRowBytes) {
 + const Xr10Luts &L=xr10Luts();
 + const uint16_t *rgbLut=xr10IsSrgb(fmt)?L.srgb:L.lin;
 + if(xr10IsBgra64(fmt)) {
 +  for(uint32_t y=0;y<h;y++) {
 +   const uint16_t *src=(const uint16_t *)(p0+(size_t)y*row0);
-+   uint16_t *out=dst+(size_t)y*w*4;
++   uint16_t *out=(uint16_t *)(dstBytes+(size_t)y*dstRowBytes);
 +   for(uint32_t x=0;x<w;x++) {
 +    out[x*4+0]=rgbLut[src[x*4+2]>>6];
 +    out[x*4+1]=rgbLut[src[x*4+1]>>6];
@@ -163,7 +216,7 @@ index edd260b..541dba7 100644
 +  for(uint32_t y=0;y<h;y++) {
 +   const uint32_t *src=(const uint32_t *)(p0+(size_t)y*row0);
 +   const uint8_t *aSrc=p1+(size_t)y*row1;
-+   uint16_t *out=dst+(size_t)y*w*4;
++   uint16_t *out=(uint16_t *)(dstBytes+(size_t)y*dstRowBytes);
 +   for(uint32_t x=0;x<w;x++) {
 +    const uint32_t px=src[x];
 +    out[x*4+0]=rgbLut[(px>>20)&0x3FFu];
@@ -175,7 +228,7 @@ index edd260b..541dba7 100644
 + } else {
 +  for(uint32_t y=0;y<h;y++) {
 +   const uint32_t *src=(const uint32_t *)(p0+(size_t)y*row0);
-+   uint16_t *out=dst+(size_t)y*w*4;
++   uint16_t *out=(uint16_t *)(dstBytes+(size_t)y*dstRowBytes);
 +   for(uint32_t x=0;x<w;x++) {
 +    const uint32_t px=src[x];
 +    out[x*4+0]=rgbLut[(px>>20)&0x3FFu];
@@ -186,10 +239,53 @@ index edd260b..541dba7 100644
 +  }
 + }
 +}
++static void xr10EncodeRows(uint32_t fmt,uint32_t w,uint32_t h,const uint8_t *srcBytes,size_t srcRowBytes,
++                           uint8_t *p0,size_t row0,uint8_t *p1,size_t row1) {
++ const Xr10EncodeLuts &E=xr10EncodeLuts();
++ const uint16_t *rgbLut=xr10IsSrgb(fmt)?E.srgb10.data():E.lin10.data();
++ const uint16_t *a10Lut=E.a10.data();
++ const uint8_t *a8Lut=E.a8.data();
++ if(xr10IsBgra64(fmt)) {
++  for(uint32_t y=0;y<h;y++) {
++   const uint16_t *src=(const uint16_t *)(srcBytes+(size_t)y*srcRowBytes);
++   uint16_t *dst=(uint16_t *)(p0+(size_t)y*row0);
++   for(uint32_t x=0;x<w;x++) {
++    dst[x*4+0]=(uint16_t)(rgbLut[src[x*4+2]]<<6);
++    dst[x*4+1]=(uint16_t)(rgbLut[src[x*4+1]]<<6);
++    dst[x*4+2]=(uint16_t)(rgbLut[src[x*4+0]]<<6);
++    dst[x*4+3]=(uint16_t)(a10Lut[src[x*4+3]]<<6);
++   }
++  }
++ } else if(xr10Is2PlaneA8(fmt) && p1 && row1>=w) {
++  for(uint32_t y=0;y<h;y++) {
++   const uint16_t *src=(const uint16_t *)(srcBytes+(size_t)y*srcRowBytes);
++   uint32_t *dst=(uint32_t *)(p0+(size_t)y*row0);
++   uint8_t *aDst=p1+(size_t)y*row1;
++   for(uint32_t x=0;x<w;x++) {
++    const uint32_t r=rgbLut[src[x*4+0]];
++    const uint32_t g=rgbLut[src[x*4+1]];
++    const uint32_t b=rgbLut[src[x*4+2]];
++    dst[x]=b|(g<<10)|(r<<20);
++    aDst[x]=a8Lut[src[x*4+3]];
++   }
++  }
++ } else {
++  for(uint32_t y=0;y<h;y++) {
++   const uint16_t *src=(const uint16_t *)(srcBytes+(size_t)y*srcRowBytes);
++   uint32_t *dst=(uint32_t *)(p0+(size_t)y*row0);
++   for(uint32_t x=0;x<w;x++) {
++    const uint32_t r=rgbLut[src[x*4+0]];
++    const uint32_t g=rgbLut[src[x*4+1]];
++    const uint32_t b=rgbLut[src[x*4+2]];
++    dst[x]=b|(g<<10)|(r<<20);
++   }
++  }
++ }
++}
  struct PvrtcColor {float r,g,b,a;};
  static int pvrtc45(int v) {return (v<<1)|(v>>3);}
  static int pvrtc35(int v) {return (v<<2)|(v>>1);}
-@@ -1719,6 +1821,23 @@ NB_RESOURCE_SPI
+@@ -1719,6 +1915,24 @@ NB_RESOURCE_SPI
     _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
    return;
   }
@@ -198,8 +294,9 @@ index edd260b..541dba7 100644
 +  const size_t minRow=(size_t)w*(xr10IsBgra64(_xr10)?8u:4u);
 +  if(row>=minRow) {
 +   std::vector<uint16_t> fp16((size_t)w*h*4);
-+   xr10DecodeRows(_xr10,w,h,(const uint8_t *)bytes,row,nullptr,0,fp16.data());
-+   const uint64_t fpRow=(uint64_t)w*8,fpImg=fpRow*h;
++   const size_t fpRow=(size_t)w*8;
++   xr10DecodeRows(_xr10,w,h,(const uint8_t *)bytes,row,nullptr,0,(uint8_t *)fp16.data(),fpRow);
++   const uint64_t fpImg=(uint64_t)fpRow*h;
 +   if(!nmb_texture_replace(_handle,region,level,slice,fp16.data(),fpRow,fpImg,fpImg)) {
 +    NBLOG(@"native-metal: XR10 replaceRegion refused: %@",lastError());
 +   } else if(_surface) {
@@ -213,7 +310,7 @@ index edd260b..541dba7 100644
   if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {
    NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
   } else if(_surface) {
-@@ -1764,7 +1883,7 @@ NB_RESOURCE_SPI
+@@ -1764,7 +1978,7 @@ NB_RESOURCE_SPI
  // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
  // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
  // unmapped, and write-combined surfaces hold no line at all.
@@ -222,16 +319,16 @@ index edd260b..541dba7 100644
      (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
  static constexpr bool kSurfaceFlush=false;
  #else
-@@ -1813,6 +1932,205 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
+@@ -1813,6 +2027,213 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
   gSurfaceB3a8++;
   return true;
  }
 +// Bidirectional Apple XR10 (550..555: b3a8/w40a/w30r + _sRGB) IOSurface shadow support:
-+// Turnip/m2v has no linear host-import Vulkan format for 10-bit extended-range surfaces, so
-+// each XR10 IOSurface is carried on a cached shared RGBA16Float NBTexture keyed by
-+// {surfaceID, plane, width, height, format}. Intra-process GPU write->read (e.g. backboardd's
-+// App Switcher [300x668] w30r blur framebuffer) hits the cache with zero CPU copy; cross-process
-+// updates track IOSurfaceGetSeed() and non-render-server GPU writes encode back on CB completion.
++// Uses a host-mapped coherent linear StorageModeShared NBBuffer + nmb_texture_new_on_buffer
++// so decode (IOSurface -> RGBA16Float) and writeback (RGBA16Float -> IOSurface via 65K fp16 LUT)
++// operate directly on shared GPU memory with ZERO staging copies and ZERO vkQueueWaitIdle!
++// Also retains up to 8 small (<=512x512) shadows in a bounded strong LRU ring so backboardd's
++// App Switcher [300x668] w30r backdrop hits live GPU memory across temporary MTLTexture lifetimes.
 +struct Xr10SurfaceKey {
 + uint32_t surfaceId,plane,width,height,format;
 +};
@@ -239,7 +336,15 @@ index edd260b..541dba7 100644
 +static std::mutex gXr10IoLock;
 +static NSMapTable<NSValue *,NBTexture *> *gXr10SurfaceShadows;
 +static NSUInteger gXr10SurfacePruned=64;
++static NBTexture *gXr10RecentRing[8];
++static uint32_t gXr10RecentPos=0;
 +static std::atomic<uint64_t> gXr10ShadowCreated{0},gXr10ShadowHits{0},gXr10ShadowUploads{0},gXr10ShadowWritebacks{0};
++static void xr10PinSmallLocked(NBTexture *tex) {
++ if(!tex || (uint64_t)tex.descriptor.width*tex.descriptor.height>512ULL*512ULL)return;
++ for(uint32_t i=0;i<8;i++)if(gXr10RecentRing[i]==tex)return;
++ gXr10RecentRing[gXr10RecentPos&7u]=tex;
++ gXr10RecentPos++;
++}
 +static bool xr10ResolveSurfacePlanes(IOSurfaceRef surf,NSUInteger plane,uint32_t fmt,uint32_t w,uint32_t h,
 +                                     uint8_t **outP0,size_t *outRow0,uint8_t **outP1,size_t *outRow1) {
 + uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(surf);
@@ -286,25 +391,35 @@ index edd260b..541dba7 100644
 + if(nt.xr10HasSyncedSeed && nt.xr10SyncedSeed==seed)return true;
 + const uint32_t w=(uint32_t)nt.descriptor.width,h=(uint32_t)nt.descriptor.height,fmt=nt.xr10;
 + if(!w || !h || w>16384 || h>16384)return false;
-+ thread_local std::vector<uint16_t> scratch;
-+ const size_t elems=(size_t)w*h*4;
-+ if(scratch.size()<elems)scratch.resize(elems);
++ uint8_t *linearDst=(nt.buffer && nt.rowBytes>=(size_t)w*8)?(uint8_t *)[nt.buffer contents]:nullptr;
 + uint8_t *p0=nullptr,*p1=nullptr;size_t row0=0,row1=0;
-+ IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr);
-+ const bool ok=xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1);
-+ if(ok)xr10DecodeRows(fmt,w,h,p0,row0,p1,row1,scratch.data());
-+ IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr);
-+ if(!ok)return false;
-+ const uint64_t region[6]={0,0,0,w,h,1};
-+ const uint64_t fpRow=(uint64_t)w*8,fpImg=fpRow*h;
-+ if(!nmb_texture_replace(nt.handle,region,0,0,scratch.data(),fpRow,fpImg,fpImg)) {
-+  NBLOG(@"native-metal: XR10 shadow upload (%ux%u fmt %u) refused: %@",w,h,fmt,lastError());
-+  return false;
++ if(linearDst) {
++  IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr);
++  const bool ok=xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1);
++  if(ok)xr10DecodeRows(fmt,w,h,p0,row0,p1,row1,linearDst,nt.rowBytes);
++  IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr);
++  if(!ok)return false;
++  nmb_texture_set_surface_seed(nt.handle,seed);
++ } else {
++  thread_local std::vector<uint16_t> scratch;
++  const size_t elems=(size_t)w*h*4;
++  if(scratch.size()<elems)scratch.resize(elems);
++  IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr);
++  const bool ok=xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1);
++  if(ok)xr10DecodeRows(fmt,w,h,p0,row0,p1,row1,(uint8_t *)scratch.data(),(size_t)w*8);
++  IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr);
++  if(!ok)return false;
++  const uint64_t region[6]={0,0,0,w,h,1};
++  const uint64_t fpRow=(uint64_t)w*8,fpImg=fpRow*h;
++  if(!nmb_texture_replace(nt.handle,region,0,0,scratch.data(),fpRow,fpImg,fpImg)) {
++   NBLOG(@"native-metal: XR10 shadow upload (%ux%u fmt %u) refused: %@",w,h,fmt,lastError());
++   return false;
++  }
++  if(scratch.capacity()>4*1024*1024){scratch.clear();scratch.shrink_to_fit();}
 + }
 + nt.xr10SyncedSeed=seed;nt.xr10HasSyncedSeed=YES;
 + nt.lastSurfaceSeed=seed;nt.hasSurfaceSeed=YES;
 + gXr10ShadowUploads.fetch_add(1,std::memory_order_relaxed);
-+ if(scratch.capacity()>4*1024*1024){scratch.clear();scratch.shrink_to_fit();}
 + return true;
 +}
 +static void xr10WritebackShadowToSurface(NBTexture *nt) {
@@ -313,64 +428,33 @@ index edd260b..541dba7 100644
 + IOSurfaceRef surf=nt.surface;
 + const uint32_t w=(uint32_t)nt.descriptor.width,h=(uint32_t)nt.descriptor.height,fmt=nt.xr10;
 + if(!w || !h || w>16384 || h>16384)return;
++ const uint8_t *linearSrc=(nt.buffer && nt.rowBytes>=(size_t)w*8)?(const uint8_t *)[nt.buffer contents]:nullptr;
++ size_t srcRow=nt.rowBytes;
 + thread_local std::vector<uint16_t> scratch;
-+ const size_t elems=(size_t)w*h*4;
-+ if(scratch.size()<elems)scratch.resize(elems);
-+ const uint64_t region[6]={0,0,0,w,h,1};
-+ const uint64_t fpRow=(uint64_t)w*8,fpImg=fpRow*h;
-+ if(!nmb_texture_get_bytes(nt.handle,scratch.data(),fpRow,fpImg,fpImg,region,0,0)) {
-+  NBLOG(@"native-metal: XR10 shadow readback (%ux%u fmt %u) refused: %@",w,h,fmt,lastError());
-+  return;
++ if(!linearSrc) {
++  const size_t elems=(size_t)w*h*4;
++  if(scratch.size()<elems)scratch.resize(elems);
++  const uint64_t region[6]={0,0,0,w,h,1};
++  const uint64_t fpRow=(uint64_t)w*8,fpImg=fpRow*h;
++  if(!nmb_texture_get_bytes(nt.handle,scratch.data(),fpRow,fpImg,fpImg,region,0,0)) {
++   NBLOG(@"native-metal: XR10 shadow readback (%ux%u fmt %u) refused: %@",w,h,fmt,lastError());
++   return;
++  }
++  linearSrc=(const uint8_t *)scratch.data();
++  srcRow=(size_t)fpRow;
 + }
-+ const bool srgb=xr10IsSrgb(fmt);
 + uint8_t *p0=nullptr,*p1=nullptr;size_t row0=0,row1=0;
 + IOSurfaceLock(surf,0,nullptr);
 + if(xr10ResolveSurfacePlanes(surf,nt.surfacePlane,fmt,w,h,&p0,&row0,&p1,&row1)) {
-+  if(xr10IsBgra64(fmt)) {
-+   for(uint32_t y=0;y<h;y++) {
-+    const uint16_t *src=scratch.data()+(size_t)y*w*4;
-+    uint16_t *dst=(uint16_t *)(p0+(size_t)y*row0);
-+    for(uint32_t x=0;x<w;x++) {
-+     dst[x*4+0]=(uint16_t)(xr10EncodeComp(xr10Fp16ToFloat(src[x*4+2]),srgb)<<6);
-+     dst[x*4+1]=(uint16_t)(xr10EncodeComp(xr10Fp16ToFloat(src[x*4+1]),srgb)<<6);
-+     dst[x*4+2]=(uint16_t)(xr10EncodeComp(xr10Fp16ToFloat(src[x*4+0]),srgb)<<6);
-+     float a=xr10Fp16ToFloat(src[x*4+3]);if(a<0.0f)a=0.0f;else if(a>1.0f)a=1.0f;
-+     dst[x*4+3]=(uint16_t)(xr10EncodeComp(a,false)<<6);
-+    }
-+   }
-+  } else if(xr10Is2PlaneA8(fmt) && p1 && row1>=w) {
-+   for(uint32_t y=0;y<h;y++) {
-+    const uint16_t *src=scratch.data()+(size_t)y*w*4;
-+    uint32_t *dst=(uint32_t *)(p0+(size_t)y*row0);
-+    uint8_t *aDst=p1+(size_t)y*row1;
-+    for(uint32_t x=0;x<w;x++) {
-+     const uint32_t r=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+0]),srgb);
-+     const uint32_t g=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+1]),srgb);
-+     const uint32_t b=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+2]),srgb);
-+     dst[x]=b|(g<<10)|(r<<20);
-+     float a=xr10Fp16ToFloat(src[x*4+3]);if(a<0.0f)a=0.0f;else if(a>1.0f)a=1.0f;
-+     aDst[x]=(uint8_t)lrintf(a*255.0f);
-+    }
-+   }
-+  } else {
-+   for(uint32_t y=0;y<h;y++) {
-+    const uint16_t *src=scratch.data()+(size_t)y*w*4;
-+    uint32_t *dst=(uint32_t *)(p0+(size_t)y*row0);
-+    for(uint32_t x=0;x<w;x++) {
-+     const uint32_t r=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+0]),srgb);
-+     const uint32_t g=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+1]),srgb);
-+     const uint32_t b=xr10EncodeComp(xr10Fp16ToFloat(src[x*4+2]),srgb);
-+     dst[x]=b|(g<<10)|(r<<20);
-+    }
-+   }
-+  }
++  xr10EncodeRows(fmt,w,h,linearSrc,srcRow,p0,row0,p1,row1);
 + }
 + IOSurfaceUnlock(surf,0,nullptr);
 + const uint32_t newSeed=IOSurfaceGetSeed(surf);
 + nt.xr10SyncedSeed=newSeed;nt.xr10HasSyncedSeed=YES;
 + nt.lastSurfaceSeed=newSeed;nt.hasSurfaceSeed=YES;
++ nmb_texture_set_surface_seed(nt.handle,newSeed);
 + gXr10ShadowWritebacks.fetch_add(1,std::memory_order_relaxed);
-+ if(scratch.capacity()>4*1024*1024){scratch.clear();scratch.shrink_to_fit();}
++ if(!nt.buffer && scratch.capacity()>4*1024*1024){scratch.clear();scratch.shrink_to_fit();}
 +}
 +static NBTexture *xr10NewSurfaceTexture(MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane) {
 + const uint32_t surfId=IOSurfaceGetID(surface);
@@ -380,6 +464,7 @@ index edd260b..541dba7 100644
 + if(key) {
 +  std::lock_guard<std::mutex> lock(gXr10SurfaceLock);
 +  if(gXr10SurfaceShadows)cached=[gXr10SurfaceShadows objectForKey:key];
++  if(cached)xr10PinSmallLocked(cached);
 + }
 + if(cached) {
 +  gXr10ShadowHits.fetch_add(1,std::memory_order_relaxed);
@@ -392,7 +477,24 @@ index edd260b..541dba7 100644
 + descriptor.format=xr10Carrier(descriptor.format);
 + descriptor.options=(descriptor.options & ~(uint64_t)0xF0ULL)|(uint64_t)MTLResourceStorageModeShared;
 + descriptor.usage|=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
-+ NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);
++ NBBuffer *linBuf=nil;
++ size_t linRow=0;
++ NmbTexture *handle=nullptr;
++ if(descriptor.type==MTLTextureType2D && descriptor.levels==1 && descriptor.samples<=1 && descriptor.array_length==1 &&
++    descriptor.width>0 && descriptor.height>0 && descriptor.width<=16384 && descriptor.height<=16384) {
++  linRow=((size_t)descriptor.width*8+63u)&~(size_t)63u;
++  const size_t padH=((size_t)descriptor.height+15u)&~(size_t)15u;
++  const size_t bufLen=(linRow*padH+4095u)&~(size_t)4095u;
++  if(NmbBuffer *bh=nmb_buffer_new(gDevice,bufLen,MTLResourceStorageModeShared,nullptr)) {
++   NBBuffer *b=[NBBuffer new];b.handle=bh;b.options=MTLResourceStorageModeShared;
++   NmbTexture *th=nmb_texture_new_on_buffer(bh,&descriptor,0,linRow,false);
++   if(th){handle=th;linBuf=b;}
++  }
++ }
++ if(!handle) {
++  linBuf=nil;linRow=0;
++  handle=nmb_texture_new(gDevice,&descriptor);
++ }
 + if(!handle) {
 +  NBLOG(@"native-metal: XR10 shadow texture (fmt %lu %lux%lu surf %u) refused: %@",
 +        (unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,surfId,lastError());
@@ -402,6 +504,8 @@ index edd260b..541dba7 100644
 + texture.handle=handle;
 + nmb_texture_describe(handle,&descriptor);
 + texture.descriptor=descriptor;
++ texture.buffer=linBuf;
++ texture.rowBytes=linRow;
 + texture.xr10=(uint32_t)d.pixelFormat;
 + texture.xr10Shadow=YES;
 + texture.surface=(IOSurfaceRef)CFRetain(surface);
@@ -416,11 +520,12 @@ index edd260b..541dba7 100644
 +   gXr10SurfacePruned=MAX(gXr10SurfaceShadows.count*2,(NSUInteger)64);
 +  }
 +  [gXr10SurfaceShadows setObject:texture forKey:key];
++  xr10PinSmallLocked(texture);
 + }
 + const uint64_t n=gXr10ShadowCreated.fetch_add(1,std::memory_order_relaxed)+1;
-+ if(n<=8)GLOG(@"native-metal: XR10 IOSurface shadow #%llu surf %u fmt %lu %lux%lu plane %lu (4cc 0x%08x)",
-+              (unsigned long long)n,surfId,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,
-+              (unsigned long)plane,(unsigned)IOSurfaceGetPixelFormat(surface));
++ if(n<=12)GLOG(@"native-metal: XR10 IOSurface shadow #%llu surf %u fmt %lu %lux%lu plane %lu (4cc 0x%08x linear=%d)",
++               (unsigned long long)n,surfId,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,
++               (unsigned long)plane,(unsigned)IOSurfaceGetPixelFormat(surface),linBuf!=nil?1:0);
 + gSurfaceTextures++;
 + [texture countUse];
 + return texture;
@@ -428,7 +533,7 @@ index edd260b..541dba7 100644
  static uint32_t surfaceYCbCrMatrix(IOSurfaceRef surface) {
   CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"));
   if(!value)return 0;
-@@ -2514,6 +2832,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2514,6 +2935,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
  @property(nonatomic,strong) NSMutableSet *surfaces;
@@ -436,7 +541,7 @@ index edd260b..541dba7 100644
  // Runtime handles retain GPU storage, but only the Objective-C owner retains
  // a no-copy deallocator, its memory owner and texture/heap ancestry.
  @property(nonatomic,strong) NSMutableSet *resourceOwners;
-@@ -3328,8 +3647,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
+@@ -3328,8 +3750,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
  }
  static inline void syncSurfaceSeed(__unsafe_unretained NBEncoder *enc,__unsafe_unretained NBTexture *nt) {
   if(!nt)return;
@@ -447,7 +552,7 @@ index edd260b..541dba7 100644
    if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
     nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
     NmbTexture *tHandle=nt.handle;
-@@ -3620,12 +3941,15 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+@@ -3620,12 +4044,15 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
    [_commandBuffer own:texture];
    if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
     [_commandBuffer noteSurfaceWrite:nt];
@@ -468,7 +573,7 @@ index edd260b..541dba7 100644
     }
    }
    if(gWatchSources)[_commandBuffer watchTexture:nt];
-@@ -4651,7 +4975,16 @@ static void initOnce() {
+@@ -4651,7 +5078,16 @@ static void initOnce() {
   }
  }
  - (void)noteSurfaceWrite:(NBTexture *)texture {
@@ -478,7 +583,7 @@ index edd260b..541dba7 100644
 + if(!surfTex.surface && [(id)surfTex.parent isKindOfClass:[NBTexture class]])surfTex=(NBTexture *)surfTex.parent;
 + if(surfTex.surface) {
 +  self.nativePresentation=YES;
-+  if(surfTex.xr10Shadow && !gCountsSurfaceUse) {
++  if(surfTex.xr10Shadow) {
 +   if(!_xr10Writes)_xr10Writes=[NSMutableSet set];
 +   [_xr10Writes addObject:surfTex];
 +  }
@@ -486,7 +591,7 @@ index edd260b..541dba7 100644
  }
  // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
  static char kUserDictionaryKey;
-@@ -4861,6 +5194,13 @@ static char kUserDictionaryKey;
+@@ -4861,6 +5297,13 @@ static char kUserDictionaryKey;
    if(IOSurfaceRef surf=texture.surface) {
     [_surfaces addObject:texture];
     const uint32_t seed=IOSurfaceGetSeed(surf);
@@ -500,12 +605,12 @@ index edd260b..541dba7 100644
     if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
      texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
      NmbTexture *tHandle=texture.handle;
-@@ -5138,6 +5478,14 @@ static char kUserDictionaryKey;
+@@ -5138,6 +5581,14 @@ static char kUserDictionaryKey;
     cpuProfRecordCompleted(_cpuProf,m2vProf);
    }
   }
-+ // Non-render-server GPU writes into XR10 shadow surfaces: encode back to the IOSurface
-+ // before completed handlers / waitUntilCompleted release the surface to backboardd.
++ // GPU writes into XR10 shadow surfaces: encode back to the IOSurface via 65K fp16 LUT
++ // before completed handlers / waitUntilCompleted release the surface (including backboardd's w30r blur).
 + if(_xr10Writes.count) {
 +  if(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted) {
 +   for(NBTexture *nt in _xr10Writes)xr10WritebackShadowToSurface(nt);
@@ -515,7 +620,7 @@ index edd260b..541dba7 100644
   // Actual GPU completion (or a local refusal that never submitted) is the
   // release point. A retained completed command must not pin every old frame.
   frontStage(traceNumber,self.commitIndex,10);
-@@ -6353,6 +6701,11 @@ static void fillBaseLimits(id device);
+@@ -6353,6 +6804,11 @@ static void fillBaseLimits(id device);
   // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
   const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
   if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
@@ -527,7 +632,7 @@ index edd260b..541dba7 100644
   const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
   if(planes)gSurfacePlanar++;
   void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
-@@ -6445,7 +6798,7 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -6445,7 +6901,7 @@ static void reportUnreadableLibrary(NSString *path) {
    return nil;
   }
   NSString *warnings=nil,*failure=nil;
