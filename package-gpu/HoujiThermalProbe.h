@@ -348,11 +348,11 @@ static inline uint8_t
 houji_thermal_level_step(HoujiThermalLevelState *st,
     const int32_t group_mc[HOUJI_TG_COUNT], int32_t batt_mc)
 {
-	/* boot70: SM8650 4nm die silicon peaks 70-82 C during brief cool-chassis (30 C batt)
-	 * UI/Safari bursts; trip Fair/Serious/Critical only on sustained heat or skin/batt rise. */
-	static const int32_t kCpuTrips[3] = {85000, 92000, 98000};
+	/* boot71: SM8650 4nm die silicon routinely peaks 85-92 C during brief cool-chassis (30 C batt)
+	 * Safari/App Library bursts (HW LMh begins at 95-100 C); keep batt/skin trips at 39/42/45 C. */
+	static const int32_t kCpuTrips[3] = {93000, 98000, 103000};
 	static const int32_t kCpuHyst[3]  = {6000, 6000, 6000};
-	static const int32_t kGpuTrips[3] = {74000, 82000, 89000};
+	static const int32_t kGpuTrips[3] = {82000, 88000, 94000};
 	static const int32_t kGpuHyst[3]  = {5000, 5000, 6000};
 	static const int32_t kBatTrips[3] = {39000, 42000, 45000};
 	static const int32_t kBatHyst[3]  = {1500, 1500, 1500};

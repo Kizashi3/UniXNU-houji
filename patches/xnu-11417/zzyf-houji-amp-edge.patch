@@ -14,19 +14,20 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1355,6 +1355,36 @@ sched_clutch_bucket_init(
+@@ -1355,6 +1355,37 @@ sched_clutch_bucket_init(
  	priority_queue_init(&clutch_bucket->scb_thread_runq);
  	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
  }
 +
 +#if CONFIG_SCHED_EDGE
 +/*
-+ * houji: route FIXPRI/FG/IN/DF buckets to the SM8650 P-cluster (A720+X4) and UT/BG buckets to E-cluster (A520).
++ * houji: route FIXPRI/FG/IN/DF/UT buckets to the SM8650 P-cluster (6x A720+X4) and only BG to E-cluster (2x A520)
++ * so Safari/WebKit utility threads, App Library, and Today View widgets never saturate the 2 tiny in-order A520s.
 + */
 +static uint32_t
 +sched_edge_default_preferred_cluster(sched_bucket_t bucket)
 +{
-+	if (bucket >= TH_BUCKET_SHARE_UT) {
++	if (bucket >= TH_BUCKET_SHARE_BG) {
 +		return pset0.pset_cluster_id;
 +	}
 +	const ml_topology_info_t *topology = ml_get_topology_info();

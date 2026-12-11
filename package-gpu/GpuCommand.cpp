@@ -51,7 +51,180 @@ namespace {
 // a6xx.xml (Linux v6.16), A7XX-only registers the A750 path uses beyond NativeAdrenoA740HwInit.h.
 constexpr uint32_t kRbbmClockCntlGlobal = 0x000ad, kRbbmCgcGlobalLoadCmd = 0x0011e, kRbbmCgcP2sTrigCmd = 0x0011f;
 constexpr uint32_t kRbbmCgcP2sStatus = 0x00122, kTpl1DbgEcoCntl1 = 0x0b602;
+constexpr uint32_t kGbifScacheCntl0 = 0x03c01, kGbifScacheCntl1 = 0x03c02; // a6xx.xml GBIF_SCACHE_CNTL0/1
 constexpr uint32_t kGmuCgcMode = 0x00020202;   // a6xx_catalog.c A750 gmu_cgc_mode
+
+// SM8650 (pineapple / houji) LLCC v5.0 4-bank system-level cache activation (sm8650.dtsi @ 0x25000000,
+// broadcast @ 0x25800000): SCID 9 Graphics (3096 KiB) + SCID 11 GPUHTW (512 KiB).
+// Boot-arg kill-switch: houji-gpu-llcc=0 (default 1).
+struct HoujiLlccSliceState {
+	unsigned stage;
+	uint32_t version, banks, config, ways, before, after, route[2];
+};
+HoujiLlccSliceState gLlccGfx{}, gLlccHtw{};
+
+struct HoujiLlccMap {
+	IOMemoryMap *map = nullptr;
+	uintptr_t va = 0;
+	~HoujiLlccMap() { if (map) map->release(); }
+	bool open(uint64_t phys, bool writable) {
+		IODeviceMemory *m = IODeviceMemory::withRange(phys, 0x1000ULL);
+		if (!m) return false;
+		map = m->map(kIOMapAnywhere | kIOMapInhibitCache | (writable ? 0 : kIOMapReadOnly));
+		m->release();
+		va = map ? static_cast<uintptr_t>(map->getVirtualAddress()) : 0;
+		return va != 0;
+	}
+	uint32_t rd(uint32_t off) const {
+		const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(va + off);
+		__asm__ volatile("dmb oshld" ::: "memory");
+		return v;
+	}
+	void wr(uint32_t off, uint32_t val) const {
+		__asm__ volatile("dmb oshst" ::: "memory");
+		*reinterpret_cast<volatile uint32_t *>(va + off) = val;
+	}
+};
+
+void activateGpuLlccSlice(HoujiLlccSliceState &s, uint32_t slice, bool walk)
+{
+	constexpr uint64_t kBase = 0x25000000ULL;
+	constexpr uint64_t kBroadcast = 0x25800000ULL;
+	const uint32_t capacityKiB = walk ? 512u : 3096u;
+	const uint32_t attr = ((capacityKiB * 1024u / 4u / 64u) << 16) | (1u << 4) | (walk ? (1u << 3) : 0u);
+	s = {};
+	s.stage = 1;
+	HoujiLlccMap common;
+	if (!common.open(kBase + 0x34000ULL, false)) return;
+	s.version = common.rd(0x0u);
+	s.banks = common.rd(0xcu) >> 28;
+	if ((s.version >> 24) != 5u || s.banks != 4u) return;
+
+	HoujiLlccMap configs[4], states[4];
+	bool active = true;
+	unsigned emptyBanks = 0;
+	const uint32_t bit = 1u << slice;
+	constexpr uint32_t kRegs[] = {0xf00, 0xf0c, 0xf10, 0xf14, 0xf18, 0xf1c,
+	                              0xf20, 0xf24, 0xf28, 0xf30, 0xf2c};
+	constexpr unsigned kRegCount = sizeof(kRegs) / sizeof(kRegs[0]);
+	uint32_t original[kRegCount]{}, wanted[kRegCount]{};
+
+	for (unsigned i = 0; i < 4u; ++i) {
+		if (!configs[i].open(kBase + (uint64_t)i * 0x200000ULL + 0x21000ULL, false)) return;
+		if (!states[i].open(kBase + (uint64_t)i * 0x200000ULL + (uint64_t)slice * 0x1000ULL, false)) return;
+		s.config = configs[i].rd(4u + slice * 8u);
+		s.ways = configs[i].rd(0x100u + slice * 4u);
+		s.before = states[i].rd(4u);
+		const uint32_t lowAttr = configs[i].rd(slice * 8u);
+		if (lowAttr != 0u || ((s.before & 3u) != 1u && (s.before & 3u) != 2u)) return;
+		const bool empty = (!s.config && !s.ways && (s.before & 3u) == 2u);
+		if (empty) {
+			++emptyBanks;
+		} else if (s.config != attr || s.ways != 0xffffffu) {
+			return;
+		}
+		for (unsigned j = 0; j < kRegCount; ++j) {
+			const uint32_t obs = configs[i].rd(kRegs[j]);
+			if ((obs == 0xffffffffu && kRegs[j] != 0xf30u) || (i > 0u && original[j] != obs)) return;
+			original[j] = obs;
+			wanted[j] = (!walk && kRegs[j] == 0xf2cu) ? (obs | bit) : (obs & ~bit);
+			if (!empty && obs != wanted[j]) return;
+		}
+		active = active && ((s.before & 3u) == 1u);
+	}
+	if (emptyBanks) {
+		if (emptyBanks != 4u) return;
+		HoujiLlccMap bcastCfg;
+		if (!bcastCfg.open(kBroadcast + 0x21000ULL, true)) return;
+		for (unsigned j = 0; j < kRegCount; ++j) {
+			if (bcastCfg.rd(kRegs[j]) != original[j]) return;
+		}
+		bcastCfg.wr(4u + slice * 8u, attr);
+		bcastCfg.wr(0x100u + slice * 4u, 0xffffffu);
+		for (unsigned j = 0; j < kRegCount; ++j) {
+			if (original[j] != wanted[j]) bcastCfg.wr(kRegs[j], wanted[j]);
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		bool verified = true;
+		for (unsigned i = 0; i < 4u && verified; ++i) {
+			s.config = configs[i].rd(4u + slice * 8u);
+			s.ways = configs[i].rd(0x100u + slice * 4u);
+			verified = (s.config == attr && s.ways == 0xffffffu);
+			for (unsigned j = 0; j < kRegCount && verified; ++j) {
+				if (configs[i].rd(kRegs[j]) != wanted[j]) verified = false;
+			}
+		}
+		if (!verified) {
+			for (unsigned j = 0; j < kRegCount; ++j) {
+				if (original[j] != wanted[j]) bcastCfg.wr(kRegs[j], original[j]);
+			}
+			bcastCfg.wr(0x100u + slice * 4u, 0u);
+			bcastCfg.wr(4u + slice * 8u, 0u);
+			__asm__ volatile("dsb sy" ::: "memory");
+			return;
+		}
+	}
+	s.stage = 2;
+	s.after = s.before;
+	if (!active) {
+		HoujiLlccMap bcastCtl;
+		if (!bcastCtl.open(kBroadcast + (uint64_t)slice * 0x1000ULL, true)) return;
+		bcastCtl.wr(0u, 3u);
+		__asm__ volatile("dsb sy" ::: "memory");
+		bcastCtl.wr(0u, 2u);
+		__asm__ volatile("dsb sy" ::: "memory");
+		for (unsigned us = 0; us < 100u; ++us) {
+			active = true;
+			for (unsigned i = 0; i < 4u; ++i) {
+				s.after = states[i].rd(4u);
+				active = active && ((s.after & 0x13u) == 0x11u);
+			}
+			if (active) break;
+			IODelay(1);
+		}
+		if (!active) return;
+		bcastCtl.wr(8u, 1u);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	s.stage = 3;
+}
+
+void configureGpuLlcc()
+{
+	unsigned enabled = 1u;
+	PE_parse_boot_argn("houji-gpu-llcc", &enabled, sizeof(enabled));
+	if (!enabled) {
+		IOLog("HOUJI-LLCC: disabled by boot-arg houji-gpu-llcc=0\n");
+		return;
+	}
+	activateGpuLlccSlice(gLlccGfx, 9u, false);
+	if (gLlccGfx.stage == 3u) {
+		constexpr uint32_t kGfxSlice = 9u;
+		const uint32_t route0 = (kGfxSlice << 10) | (1u << 8);
+		const uint32_t route1 = kGfxSlice * 0x2108421u;
+		const uint32_t prev0 = gpuRead(kGbifScacheCntl0);
+		const uint32_t prev1 = gpuRead(kGbifScacheCntl1);
+		if (prev0 != 0xffffffffu && prev1 != 0xffffffffu) {
+			gpuWrite(kGbifScacheCntl1, route1);
+			gpuWrite(kGbifScacheCntl0, route0);
+			__asm__ volatile("dsb sy" ::: "memory");
+			gLlccGfx.route[0] = gpuRead(kGbifScacheCntl0);
+			gLlccGfx.route[1] = gpuRead(kGbifScacheCntl1);
+			if (gLlccGfx.route[0] == route0 && gLlccGfx.route[1] == route1) {
+				gLlccGfx.stage = 4u;
+				activateGpuLlccSlice(gLlccHtw, 11u, true);
+			} else {
+				gpuWrite(kGbifScacheCntl0, prev0);
+				gpuWrite(kGbifScacheCntl1, prev1);
+				__asm__ volatile("dsb sy" ::: "memory");
+			}
+		}
+	}
+	IOLog("HOUJI-LLCC: gfx=stage%u(v=%x b=%u cfg=%x ways=%x st=%x->%x r0=%x r1=%x) htw=stage%u(st=%x->%x)\n",
+	    gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.config, gLlccGfx.ways,
+	    gLlccGfx.before, gLlccGfx.after, gLlccGfx.route[0], gLlccGfx.route[1],
+	    gLlccHtw.stage, gLlccHtw.before, gLlccHtw.after);
+}
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...)
@@ -199,6 +372,11 @@ bool hwInit()
 	// a6xx_set_ubwc_config, a740 family: UBWC 4.0, hbb 16, AMSBC, rgb565 predicator, uavflagprd_inv 2, macrotile.
 	gpuWrite(A740_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));
 	gpuWrite(A740_TPL1_NC_MODE_CNTL, 3u << 1);
+	// A750 TPL1 bicubic filter weights (saved/restored by IFPC pwrup list 0xb608..0xb60c).
+	gpuWrite(0x0b609u, 0x3fe05ff4u);
+	gpuWrite(0x0b60au, 0x3fa0ebeeu);
+	gpuWrite(0x0b60bu, 0x3f5193edu);
+	gpuWrite(0x0b60cu, 0x3f0243f0u);
 	gpuWrite(A740_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
 	for (uint32_t pipe = 1; pipe <= 2; ++pipe) {   // PIPE_BR, PIPE_BV
 		gpuWrite(A740_CP_APERTURE_CNTL_HOST, pipe << 12);
@@ -207,6 +385,7 @@ bool hwInit()
 	gpuWrite(A740_CP_APERTURE_CNTL_HOST, 0);
 	gpuWrite(A740_UCHE_MODE_CNTL, 3u << 21);
 	gpuWrite(A740_RBBM_NC_MODE_CNTL, 1);
+	configureGpuLlcc();
 	// A7XX_INT_MASK; polled, not attached. When IFPC is wanted, mask completion IRQs
 	// (CP_CACHE_FLUSH_TS bit 20 | CP_RB_DONE_TS bit 17) so latched fence completions
 	// do not pin the RBBM interrupt line high and block GMU IFPC power-collapse.

@@ -81,8 +81,8 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		busy = 1000u;
 	}
 	unsigned want = n - 1u;
-	const unsigned burstThr = floor > 0u ? 650u : 920u;
-	const uint64_t scale = floor > 0u ? 165ULL : 120ULL;
+	const unsigned burstThr = floor > 0u ? 650u : 780u;
+	const uint64_t scale = floor > 0u ? 165ULL : 135ULL;
 	if (busy < burstThr) {
 		const uint64_t need = (uint64_t)khz[cur] * busy * scale / 100000ULL;
 		want = floor;
@@ -90,8 +90,9 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 			++want;
 		}
 	} else if (floor == 0u && (uint64_t)khz[cur] * 2ULL < (uint64_t)khz[n - 1u]) {
+		/* boot71: Safari tap / JS / App Library cold burst from 499 MHz jumps directly to >=80% OPP. */
 		uint64_t need = (uint64_t)khz[cur] * 2ULL;
-		const uint64_t mid = (uint64_t)khz[n - 1u] * 65ULL / 100ULL;
+		const uint64_t mid = (uint64_t)khz[n - 1u] * 80ULL / 100ULL;
 		if (need < mid) {
 			need = mid;
 		}
@@ -108,7 +109,7 @@ houjiDvfsChoose(const uint32_t *khz, unsigned n, unsigned cur,
 		*low = 0u;
 		return cur;
 	}
-	const unsigned hold = floor > 0u ? 6u : 1u;
+	const unsigned hold = floor > 0u ? 6u : (busy >= 200u ? 2u : 1u);
 	if (++*low < hold) {
 		return cur;
 	}

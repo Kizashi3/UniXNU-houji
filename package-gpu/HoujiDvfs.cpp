@@ -161,7 +161,7 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			const int trip = (i < 4u) ? 850 : 780;
+			const int trip = (i < 4u) ? 910 : 820;
 			if (ok && t >= trip) {
 				++g.hot;
 			}
@@ -744,6 +744,7 @@ worker(void *, wait_result_t)
 		const bool blank = (houji_panel_is_blank() != 0);
 		const bool dispWaitActive = !blank && (dispWaitAgeNs < 60000000ULL);
 		const bool boosted = !blank && (touchAgeNs < 400000000ULL);
+		const bool postTap = !blank && (touchAgeNs < 1200000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
 		const bool bootBoostActive = bootBoost && !bootBoostDone && !blank && curNs < 120000000000ULL &&
 		    nextSubmits < 80ULL && pressure < 3u;
@@ -771,7 +772,8 @@ worker(void *, wait_result_t)
 			}
 			// boot66: PELT-like EWMA smoothing suppresses 20 ms single-tick frequency thrashing
 			// while fast-attacking on sustained load or active touch/framing bursts.
-			if (highStreak[id] >= 2u || ((boosted || framing) && busy[id] > ewmaBusy[id])) {
+			if (highStreak[id] >= 2u || ((boosted || framing || postTap) && busy[id] > ewmaBusy[id]) ||
+			    (busy[id] >= 550u && busy[id] > ewmaBusy[id])) {
 				ewmaBusy[id] = (ewmaBusy[id] + busy[id] * 3u) / 4u;
 			} else {
 				ewmaBusy[id] = (ewmaBusy[id] * 3u + busy[id]) / 4u;
@@ -787,7 +789,12 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
-			const bool coolBurst = (!blank && pressure <= 1u && (boosted || framing) && (w.load >= 150u || ((id == 2u || id == 3u) && boosted)));
+			/* boot71: unlock full P-core turbo for all 3 P-clusters on touch/frame, during 1.2s post-tap
+			 * Safari/App Library reaction bursts, and on sustained cool P-core load (>=45%). */
+			const bool coolBurst = (!blank && pressure <= 1u && (
+			    ((boosted || framing) && (w.load >= 150u || (id != 0u && boosted))) ||
+			    (postTap && id != 0u && w.load >= 180u) ||
+			    (pressure == 0u && id != 0u && w.load >= 450u)));
 			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
@@ -849,14 +856,12 @@ worker(void *, wait_result_t)
 				wantL3 = 0u;
 			} else if (bootBoostActive) {
 				wantL3 = gL3.n - 1u;
-			} else if (framing || boosted || dispWaitActive || maxPBusy >= 250u) {
-				if (framing || boosted || dispWaitActive) {
-					// boot65: Adreno 750 IO-coherent GPU accesses snoop CPU L3 over ACE-Lite;
-					// hold L3 steady at full non-throttled OPP (2035 MHz) during active frames
-					// so GPU memory throughput never stalls on 364 MHz L3 (boot64 +0.95 ms/f fix).
+			} else if (framing || boosted || dispWaitActive || (postTap && maxPBusy >= 150u) || maxPBusy >= 200u) {
+				if (framing || boosted || dispWaitActive || (postTap && maxPBusy >= 250u)) {
+					// boot65/71: hold L3 at full OPP during active frames and post-tap Safari/UI bursts.
 					wantL3 = gL3.n - 1u;
 				} else {
-					wantL3 = (maxPBusy >= 700u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 700ULL);
+					wantL3 = (maxPBusy >= 550u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 550ULL);
 				}
 				if (pressure >= 1u) {
 					const uint32_t capKhz = (pressure >= 2u) ? 1344000u : 1728000u;
@@ -898,8 +903,10 @@ worker(void *, wait_result_t)
 						wantDdr = (pressure == 0u) ? 9u : (pressure == 1u ? 7u : 4u);
 					} else if (framing || boosted || dispWaitActive) {
 						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u);
-					} else if (maxP >= 400u) {
-						wantDdr = (maxP >= 750u && pressure <= 1u) ? 7u : 4u;
+					} else if (postTap && maxP >= 150u) {
+						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u);
+					} else if (maxP >= 250u) {
+						wantDdr = (maxP >= 600u && pressure == 0u) ? 8u : ((maxP >= 450u && pressure <= 1u) ? 6u : 4u);
 					}
 				}
 				if (wantDdr > gDdr.cur) {
