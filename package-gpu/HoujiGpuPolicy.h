@@ -189,9 +189,9 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	/* Exit high-voltage turbo (> 680 MHz) briskly (hold=2, step=2 active / 4 idle);
-	 * keep smooth 1-OPP step-down at <= 680 MHz during active scrolling. */
-	const unsigned hold = (cur > 8u) ? 2u : 3u;
+	/* boot70: Hold active touch/scroll GPU clocks steady for 50 ms (hold=5) to prevent
+	 * mid-swipe 903<->629 MHz sawtoothing; exit briskly once idle (quiet>=6 -> 231 MHz + IFPC). */
+	const unsigned hold = (active || queued || touch) ? 5u : ((cur > 8u) ? 2u : 3u);
 	if (++p->low < hold) {
 		return cur;
 	}

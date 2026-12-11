@@ -161,7 +161,7 @@ worker(void *, wait_result_t)
 			if (!ok) {
 				++g.invalid;
 			}
-			const int trip = (i < 4u) ? 820 : 780;
+			const int trip = (i < 4u) ? 850 : 780;
 			if (ok && t >= trip) {
 				++g.hot;
 			}
@@ -746,7 +746,7 @@ worker(void *, wait_result_t)
 		const bool boosted = !blank && (touchAgeNs < 400000000ULL);
 		const unsigned pressure = houji_thermal_pressure_level();
 		const bool bootBoostActive = bootBoost && !bootBoostDone && !blank && curNs < 120000000000ULL &&
-		    nextSubmits < 80ULL && pressure < 2u;
+		    nextSubmits < 80ULL && pressure < 3u;
 		if (bootBoostPrev && !bootBoostActive) {
 			bootBoostDone = true;
 			IOLog("HOUJI CPU DVFS: boot-boost ended t=%llus submits=%llu pressure=%u\n",
@@ -787,7 +787,7 @@ worker(void *, wait_result_t)
 				stMax[id] = stateKhz;
 			}
 			unsigned floor = 0u;
-			const bool coolBurst = (!blank && pressure == 0u && (boosted || framing) && (w.load >= 150u || (id == 3u && boosted)));
+			const bool coolBurst = (!blank && pressure <= 1u && (boosted || framing) && (w.load >= 150u || ((id == 2u || id == 3u) && boosted)));
 			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
 				quiet[id] = 4u;
@@ -859,7 +859,7 @@ worker(void *, wait_result_t)
 					wantL3 = (maxPBusy >= 700u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 700ULL);
 				}
 				if (pressure >= 1u) {
-					const uint32_t capKhz = (pressure >= 2u) ? 1152000u : 1344000u;
+					const uint32_t capKhz = (pressure >= 2u) ? 1344000u : 1728000u;
 					unsigned maxIdx = 0u;
 					while (maxIdx + 1u < gL3.n && gL3.khz[maxIdx + 1u] <= capKhz) ++maxIdx;
 					if (wantL3 > maxIdx) wantL3 = maxIdx;
@@ -895,11 +895,11 @@ worker(void *, wait_result_t)
 				unsigned wantDdr = 0u;
 				if (!blank) {
 					if (boosted && framing) {
-						wantDdr = (pressure == 0u) ? 9u : (pressure == 1u ? 5u : 3u);
+						wantDdr = (pressure == 0u) ? 9u : (pressure == 1u ? 7u : 4u);
 					} else if (framing || boosted || dispWaitActive) {
-						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 4u : 2u);
+						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u);
 					} else if (maxP >= 400u) {
-						wantDdr = (maxP >= 750u && pressure == 0u) ? 7u : 4u;
+						wantDdr = (maxP >= 750u && pressure <= 1u) ? 7u : 4u;
 					}
 				}
 				if (wantDdr > gDdr.cur) {
@@ -1501,7 +1501,7 @@ worker(void *, wait_result_t)
 		if (!thermal) {
 			thermal = 1u;
 		}
-		static const unsigned kPressureGpuCap[4] = {HOUJI_GPU_OPP_COUNT, 9u, 6u, 4u};
+		static const unsigned kPressureGpuCap[4] = {HOUJI_GPU_OPP_COUNT, 11u, 8u, 5u};
 		const unsigned pressure = houji_thermal_pressure_level();
 		const unsigned pCap = kPressureGpuCap[pressure < 4u ? pressure : 3u];
 		if (pCap < thermal) {

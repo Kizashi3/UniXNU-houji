@@ -73,7 +73,7 @@ NativeAdrenoRing gRing1;
 NativeAdrenoCpInit gCpInit;
 bool gIrqWanted = true;
 bool gPreemptWanted = true;
-unsigned gPreemptMode = 2;
+unsigned gPreemptMode = 1;
 unsigned gPauseUs = 1000;
 volatile bool gIrqAttached = false;
 volatile uint32_t gIrqCount = 0;
@@ -553,7 +553,7 @@ commandStart(bool zap)
 		unsigned irqEn = 1;
 		PE_parse_boot_argn("houji-gpu-irq", &irqEn, sizeof(irqEn));
 		gIrqWanted = irqEn != 0;
-		unsigned preempt = 2;
+		unsigned preempt = 1;
 		PE_parse_boot_argn("gpu-preempt", &preempt, sizeof(preempt));
 		gPreemptWanted = gIrqWanted && (preempt == 1 || preempt == 2);
 		gPreemptMode = preempt == 2 ? 2u : 1u;

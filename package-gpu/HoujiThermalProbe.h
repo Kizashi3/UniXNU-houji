@@ -348,11 +348,13 @@ static inline uint8_t
 houji_thermal_level_step(HoujiThermalLevelState *st,
     const int32_t group_mc[HOUJI_TG_COUNT], int32_t batt_mc)
 {
-	static const int32_t kCpuTrips[3] = {68000, 76000, 86000};
-	static const int32_t kCpuHyst[3]  = {5000, 5000, 6000};
-	static const int32_t kGpuTrips[3] = {62000, 70000, 80000};
+	/* boot70: SM8650 4nm die silicon peaks 70-82 C during brief cool-chassis (30 C batt)
+	 * UI/Safari bursts; trip Fair/Serious/Critical only on sustained heat or skin/batt rise. */
+	static const int32_t kCpuTrips[3] = {85000, 92000, 98000};
+	static const int32_t kCpuHyst[3]  = {6000, 6000, 6000};
+	static const int32_t kGpuTrips[3] = {74000, 82000, 89000};
 	static const int32_t kGpuHyst[3]  = {5000, 5000, 6000};
-	static const int32_t kBatTrips[3] = {37000, 40000, 43000};
+	static const int32_t kBatTrips[3] = {39000, 42000, 45000};
 	static const int32_t kBatHyst[3]  = {1500, 1500, 1500};
 
 	if (!st || !group_mc) {
@@ -374,8 +376,8 @@ houji_thermal_level_step(HoujiThermalLevelState *st,
 		}
 	}
 	if (best > st->level && best < HOUJI_TL_CRITICAL) {
-		/* Require 2 consecutive samples (~1 s) to rise to Fair/Serious so 0.5 s bursts do not chatter. */
-		if (++st->rise_count < 2u) {
+		/* Require 6 consecutive samples (~3 s) to rise to Fair/Serious so brief UI/app bursts never chatter. */
+		if (++st->rise_count < 6u) {
 			return st->level;
 		}
 		st->rise_count = 0u;
