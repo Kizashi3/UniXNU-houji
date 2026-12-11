@@ -76,13 +76,13 @@ jobs:
             export DEVELOPER_DIR="$PREFERRED"
           fi
           xcodebuild -version || true
-          brew install bison glslang shaderc spirv-tools || true
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install --force-bottle bison glslang shaderc spirv-tools
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           if [ "$(uname -m)" = "x86_64" ]; then
             python3 device/scripts/ci-install-llvm-x64.py "$HOME/llvm-tools"
             echo "$HOME/llvm-tools/bin" >> "$GITHUB_PATH"
           else
-            brew install llvm || true
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install --force-bottle llvm
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           fi
           mkdir -p UniXNU/.cache
