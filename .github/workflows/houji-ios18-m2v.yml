@@ -54,7 +54,7 @@ jobs:
       - name: Initialize required UniXNU GPU submodules and apply AdrenoMetal PRs #86/#87/#88/#89
         working-directory: UniXNU
         run: |
-          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
           for pr in 86 87 88 89; do
             echo "Applying UniXNU/AdrenoMetal PR #$pr"
             curl -fsSL "https://github.com/UniXNU/AdrenoMetal/pull/${pr}.diff" -o "/tmp/adrenometal-pr${pr}.diff"
