@@ -31,7 +31,7 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
   MESA_COMMIT: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
-  NATIVEMETAL_COMMIT: "3298298925130320d81d55c24c2dfd23f257b363"
+  NATIVEMETAL_COMMIT: "8a563a882c5ce6e5c9dd337d7d55296d0350c248"
 
 jobs:
   build-nativemetal:
@@ -55,8 +55,8 @@ jobs:
       - name: Check out NativeMetal PR #71 (A750 GMEM+VSC LRZ, SYSMEM FastSync, planner opts)
         uses: actions/checkout@v4
         with:
-          repository: breezeczz/NativeMetal
-          ref: 3298298925130320d81d55c24c2dfd23f257b363
+          repository: zus12873/NativeMetal
+          ref: 8a563a882c5ce6e5c9dd337d7d55296d0350c248
           path: NativeMetal
           persist-credentials: false
 
