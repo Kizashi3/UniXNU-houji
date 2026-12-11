@@ -792,8 +792,7 @@ worker(void *, wait_result_t)
 			/* boot71: unlock full P-core turbo for all 3 P-clusters on touch/frame, during 1.2s post-tap
 			 * Safari/App Library reaction bursts, and on sustained cool P-core load (>=45%). */
 			const bool coolBurst = (!blank && pressure <= 1u && (
-			    ((boosted || framing) && (w.load >= 150u || (id != 0u && boosted))) ||
-			    (postTap && id != 0u && w.load >= 180u) ||
+			    ((boosted || framing || postTap) && w.load >= 280u) ||
 			    (pressure == 0u && id != 0u && w.load >= 450u)));
 			const unsigned activeN = (bootBoostActive || gCpuTurbo || coolBurst) ? w.n : w.effN;
 			if (blank) {
@@ -857,11 +856,14 @@ worker(void *, wait_result_t)
 			} else if (bootBoostActive) {
 				wantL3 = gL3.n - 1u;
 			} else if (framing || boosted || dispWaitActive || (postTap && maxPBusy >= 150u) || maxPBusy >= 200u) {
-				if (framing || boosted || dispWaitActive || (postTap && maxPBusy >= 250u)) {
-					// boot65/71: hold L3 at full OPP during active frames and post-tap Safari/UI bursts.
+				if (maxPBusy >= 400u || (postTap && maxPBusy >= 320u)) {
 					wantL3 = gL3.n - 1u;
+				} else if (maxPBusy >= 220u) {
+					wantL3 = (gL3.n - 1u) * 3u / 4u;
+				} else if (framing || boosted || dispWaitActive) {
+					wantL3 = (gL3.n - 1u) / 2u;
 				} else {
-					wantL3 = (maxPBusy >= 550u) ? (gL3.n - 1u) : (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 550ULL);
+					wantL3 = (unsigned)((uint64_t)maxPBusy * (gL3.n - 1u) / 550ULL);
 				}
 				if (pressure >= 1u) {
 					const uint32_t capKhz = (pressure >= 2u) ? 1344000u : 1728000u;
@@ -900,11 +902,15 @@ worker(void *, wait_result_t)
 				unsigned wantDdr = 0u;
 				if (!blank) {
 					if (boosted && framing) {
-						wantDdr = (pressure == 0u) ? 9u : (pressure == 1u ? 7u : 4u);
+						wantDdr = (maxP >= 350u)
+						    ? ((pressure == 0u) ? 9u : (pressure == 1u ? 7u : 4u))
+						    : ((pressure == 0u) ? 5u : 4u);
 					} else if (framing || boosted || dispWaitActive) {
-						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u);
-					} else if (postTap && maxP >= 150u) {
-						wantDdr = (pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u);
+						wantDdr = (maxP >= 350u)
+						    ? ((pressure == 0u) ? 7u : (pressure == 1u ? 5u : 3u))
+						    : ((pressure == 0u) ? 4u : 3u);
+					} else if (postTap && maxP >= 200u) {
+						wantDdr = (pressure == 0u) ? 6u : (pressure == 1u ? 4u : 3u);
 					} else if (maxP >= 250u) {
 						wantDdr = (maxP >= 600u && pressure == 0u) ? 8u : ((maxP >= 450u && pressure <= 1u) ? 6u : 4u);
 					}

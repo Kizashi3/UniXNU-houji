@@ -1,0 +1,197 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index a9cf51a..9084bac 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -257,6 +257,7 @@ static id clientDevice(unsigned port) {
+     id device = nil;
+     const char *lastError = "";
+     unsigned usable = 0;
++    const bool isSandboxed = sandbox_check(getpid(), nullptr, 0) == 1;
+     for (unsigned i : {2u, 0u, 1u}) {
+         if (device) break;
+         if (!candidates[i][0]) continue;
+@@ -264,8 +265,18 @@ static id clientDevice(unsigned port) {
+         // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
+         // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
+         // limit within seconds).
+-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
++        if (i == 0) {
++            strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]);
++            if (!isSandboxed || sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, candidates[i]) == 0)
++                mkdir(candidates[i], 0700);
++            strlcat(candidates[i], "/", sizeof candidates[i]);
++        }
+         if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
++        if (isSandboxed) {
++            char probe[544];
++            snprintf(probe, sizeof probe, "%s/.wprobe", candidates[i]);
++            if (sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, probe) != 0) continue;
++        }
+         mkdir(candidates[i], 0700);
+         if (access(candidates[i], W_OK) != 0) continue;
+         ++usable;
+@@ -279,7 +290,9 @@ static id clientDevice(unsigned port) {
+     }
+     if (!device && !usable) {
+         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
+-        const char *path = candidates[0][0] ? candidates[0] : candidates[1][0] ? candidates[1] : "/var/mobile/tmp/m2v";
++        const char *path = (access(systemcache::kReaderPath, R_OK) == 0)
++            ? systemcache::kReaderPath
++            : (candidates[0][0] ? candidates[0] : candidates[1][0] ? candidates[1] : "/var/mobile/tmp/m2v");
+         @try {
+             device = native_bridge_metal_open(turnip, path, registryID, nullptr);
+         } @catch (NSException *exception) {
+@@ -581,7 +594,11 @@ static id deviceForPort(unsigned port) {
+             return device;
+         }
+ #else
+-        if (!nativeIsRenderServer()) return device = clientDevice(port);
++        if (!nativeIsRenderServer()) {
++            if (!bootArgSet("gpu-prime-system=0"))
++                native_bridge_metal_system_cache(systemcache::kReaderPath, systemcache::kOwners, 2, false);
++            return device = clientDevice(port);
++        }
+ #endif
+         // The discovery releases the accelerator port when it is done; the monitor and the scanout client keep using it.
+         if (void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL)) {
+@@ -707,11 +724,9 @@ static id deviceForPort(unsigned port) {
+             strlcat(candidates[4], "/", sizeof candidates[4]);
+         }
+         strlcpy(candidates[5], sharedShaderCacheDirectory().c_str(), sizeof candidates[5]);
+-#if TARGET_OS_OSX
+         // First the system shader cache's directory, where the kernel made it for this process (marker 0x6816): what the render
+         // server compiles and primes there, every process reads (SharedShaderCache.h). Not with gpu-prime-system=0.
+         if (!bootArgSet("gpu-prime-system=0")) strlcpy(candidates[6], systemcache::writerDirectory().c_str(), sizeof candidates[6]);
+-#endif
+         static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};
+         for (unsigned i : order) {
+             if (device) break;
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 7efd323..d6bed4c 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -864,10 +864,20 @@ static NSString *shaderCachePath(NSString *name) {
+   if(!shared.empty())[roots addObject:@(shared.c_str())];
+   if(!gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
+   if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
++  const bool isSandboxed=sandbox_check(getpid(),nullptr,0)==1;
+   for(NSString *root in roots) {
+    NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
++   const char *fs=path.fileSystemRepresentation;
++   if(!fs || !fs[0])continue;
++   if(isSandboxed) {
++    std::string probe=std::string(fs)+"/.probe";
++    if(sandbox_check(getpid(),"file-write-create",1|0x40000000,probe.c_str())!=0)continue;
++   }
+    if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
+-      access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
++      access(fs,W_OK)==0){
++    if(gSystemCacheState==2)chmod(fs,0755);
++    directory=path;break;
++   }
+   }
+  });
+  if(!directory)return nil;
+@@ -911,7 +921,9 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
+  uint8_t *bytes=(uint8_t *)file.mutableBytes;
+  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
+  NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
+- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
++ bool wrote=[file writeToFile:temporary atomically:NO];
++ if(wrote && gSystemCacheState==2)chmod(temporary.fileSystemRepresentation,0644);
++ if(!wrote || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
+   unlink(temporary.fileSystemRepresentation);
+ }
+ // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
+@@ -1048,12 +1060,14 @@ static NSString *pickWritableMslModuleCacheDir() {
+   if(confstr(_CS_DARWIN_USER_TEMP_DIR,c2,sizeof c2)>0 && c2[0])[bases addObject:[NSString stringWithUTF8String:c2]];
+   NSString *nst=NSTemporaryDirectory();
+   if(nst.length)[bases addObject:nst];
++  const bool isSandboxed=sandbox_check(getpid(),nullptr,0)==1;
+   for(NSString *base in bases) {
+    NSString *dir=[base stringByAppendingPathComponent:@"m2v-msl"];
+    const char *fs=dir.fileSystemRepresentation;
+    if(!fs || !fs[0])continue;
+-   mkdir(fs,0700);
+    std::string probe=std::string(fs)+"/.probe";
++   if(isSandboxed && sandbox_check(getpid(),"file-write-create",1|0x40000000,probe.c_str())!=0)continue;
++   mkdir(fs,0700);
+    int fd=open(probe.c_str(),O_CREAT|O_WRONLY|O_TRUNC,0600);
+    if(fd>=0){close(fd);unlink(probe.c_str());sDir=[dir copy];break;}
+   }
+@@ -7678,6 +7692,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
++#if TARGET_OS_OSX
+  const bool renderStderr=diagOn() && nativeIsRenderServer();
+  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
+   const std::string path=gCacheRoot+"/runtime-stderr.log";
+@@ -7687,6 +7702,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
+   }
+  }
++#endif
+  gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
+  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
+  if(diagOn() && loader) {
+@@ -7744,13 +7760,15 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    journal(hdr);
+    journalFlush();
+   }
+- } else if(cache && logGpuOn()) {
++ } else if(cache && *cache && logGpuOn()) {
+   // The render server's journal lies beside its frame trace where that directory exists (macOS: the test run reads it back from there).
+   std::string directory=cache;
+   if(nativeIsRenderServer() && (mkdir("/private/var/tmp/NativeAdrenoMetal.trace",0755)==0 || errno==EEXIST) &&
+      access("/private/var/tmp/NativeAdrenoMetal.trace",W_OK)==0)directory="/private/var/tmp/NativeAdrenoMetal.trace";
+-  gJournalPath=directory+"/pipelines-"+std::to_string(getpid())+".log";gJournalBegan=nowUs();
+-  if(directory!=cache)unlink(gJournalPath.c_str());   // one boot's journal: the render server has the same pid at every boot
++  if(access(directory.c_str(),W_OK)==0) {
++   gJournalPath=directory+"/pipelines-"+std::to_string(getpid())+".log";gJournalBegan=nowUs();
++   if(directory!=cache)unlink(gJournalPath.c_str());   // one boot's journal: the render server has the same pid at every boot
++  }
+  }
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).
+diff --git a/SharedShaderCache.h b/SharedShaderCache.h
+index 5492786..0ffb20d 100644
+--- a/SharedShaderCache.h
++++ b/SharedShaderCache.h
+@@ -54,9 +54,15 @@ inline std::string sharedShaderCacheDirectory() {
+ // runtime's system layer, bridge patch 0036). An entry is then checked as one of the process's own cache is (name, build, key,
+ // profile, checksum). gpu-prime-system=0 turns all of it off.
+ namespace systemcache {
++#if TARGET_OS_OSX
+ static const char kWriterPath[] = "/private/var/tmp/NativeAdrenoMetal.cache";
+ static const char kReaderPath[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
+ static const uint32_t kOwners[] = {0, 88};   // the superuser and _windowserver
++#else
++static const char kWriterPath[] = "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v-sys";
++static const char kReaderPath[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
++static const uint32_t kOwners[] = {0, 501};  // root and mobile (backboardd)
++#endif
+ // The directory this process fills, when the kernel made it for this process's user (or this process is the superuser): never
+ // made here, since /private/var/tmp takes anyone's directories.
+ inline std::string writerDirectory() {
+diff --git a/bridge/NativeMetalCapabilities.rs b/bridge/NativeMetalCapabilities.rs
+index d384b28..90fa746 100644
+--- a/bridge/NativeMetalCapabilities.rs
++++ b/bridge/NativeMetalCapabilities.rs
+@@ -217,7 +217,7 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+         "supportsVertexAmplificationCount:" => (arg == 1) as u64,
+         // Keep the frontend's existing OS compatibility families, plus Mac1/Mac2/Common3 when enabled (m2v-mac-family=1).
+         "supportsFamily:" => supports_family(arg, mac_family_enabled()) as u64,
+-        "isFramebufferReadSupported" => 1,
++        "isFramebufferReadSupported" | "supportsExtendedXR10Formats" => 1,
+         "isRGB10A2GammaSupported"
+         | "supportsMemorylessRenderTargets"
+         | "supportsTileShaders"
+@@ -225,7 +225,6 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+         | "supportsNonSquareTileShaders"
+         | "supportsYCBCRFormats12"
+         | "supportsYCBCRPackedFormats12"
+-        | "supportsExtendedXR10Formats"
+         | "supportsFloat16BCubicFiltering"
+         | "areProgrammableSamplePositionsSupported"
+         | "supportsProgrammableSamplePositions"

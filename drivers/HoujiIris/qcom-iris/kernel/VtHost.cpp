@@ -2227,6 +2227,16 @@ bool hevcOffered() {
     return offered != 0;
 }
 
+bool hevcEncoderOffered() {
+    static int offered = -1;
+    if (offered < 0) {
+        int value = 0;
+        PE_parse_boot_argn("vt-hevc-enc", &value, sizeof value);
+        offered = value != 0;
+    }
+    return offered != 0;
+}
+
 void decoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
@@ -2273,7 +2283,8 @@ void encoderList(Client *c, const Header &h) {
                                    p->integer(400), p->string(codecs[i].id)};
             entries[i] = p->dict(keys, values, 5);
         }
-        const int list = p->array(entries, VtEncoder && encoderDevice() != ~0u ? 2 : 0);
+        // vt-hevc-enc=0 (default): leave hvc1 encoder unlisted so CMPhoto/ImageIO HEIC uses Apple's encoder instead of -12900.
+        const int list = p->array(entries, (VtEncoder && encoderDevice() != ~0u) ? (hevcEncoderOffered() ? 2 : 1) : 0);
         Writer w(buffer, 4096);
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.plist(cc(",enc"), *p, list);

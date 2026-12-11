@@ -111,16 +111,14 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	}
 	const unsigned load = busy > p->filtered ? busy : p->filtered;
 	const uint64_t curKhz = houjiGpuOppFreqKhz(cur);
-	/* Responsive 120 Hz GPU target (boot61): target ~50% util during sustained UI/scroll
-	 * so CPU+DPU-interleaved 120 Hz frames (50-65% GPU busy) immediately climb into
-	 * 680-903 MHz instead of getting frequency-trapped at 422 MHz (70 FPS); still
-	 * drops promptly to 231 MHz + bw=0 + IFPC when idle. */
-	uint64_t need = (load >= 420u) ? (curKhz * load / 480ULL) : (curKhz * load / 580ULL);
-	if (busy >= 800u || (queued >= 2u && busy >= 650u)) {
+	/* boot80 m2v-tuned 120 Hz GPU policy: light m2v+Turnip frames take 1.5-3.0 ms and stay
+	 * 120 Hz at 500-578 MHz (low-V efficiency rail, ~2x lower power/heat than 903 MHz);
+	 * heavy blur / 3D / multi-pass scenes (>=42% busy or queued>=2) still jump to 770-903 MHz in 10 ms. */
+	uint64_t need = (load >= 420u) ? (curKhz * load / 500ULL) : (curKhz * load / 620ULL);
+	if (busy >= 750u || (queued >= 2u && busy >= 580u)) {
 		need = houjiGpuOppFreqKhz(cap);
 	} else if (busy >= 450u) {
-		/* boot67: Heavy blur / 3D / multi-pass 120 Hz frame -> jump straight to 840..903 MHz headroom. */
-		uint64_t burst = (busy >= 550u) ? 903000ULL : 840000ULL;
+		uint64_t burst = (busy >= 580u) ? 903000ULL : 834000ULL;
 		if (need < burst) {
 			need = burst;
 		}
@@ -132,30 +130,34 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 	unsigned floor = 1u;
 	p->reason = 1u;
 	if (touch && (active || queued)) {
-		/* boot67: Frame-1 120 Hz touch floor (770 MHz -> ~5.4 ms Settings HW time, zero cold-start drops). */
-		floor = houjiGpuAtLeast(770000ULL, cap);
+		const uint64_t tKhz = (busy >= 420u) ? 770000ULL : ((busy >= 280u) ? 680000ULL : 578000ULL);
+		floor = houjiGpuAtLeast(tKhz, cap);
 		p->reason = 2u;
 	} else if (active && busy >= 100u) {
-		/* boot73: Preserve smooth 120 Hz momentum during post-touch inertia flings and blur animations.
-		 * m2v + Turnip renders light 120 Hz frames in ~1.8-2.6 ms (18-30% busy at 903 MHz), so hold
-		 * >=629 MHz (>=770 MHz above 25% busy) while active frames arrive; idle (busy<10) still drops to 231 MHz. */
-		floor = houjiGpuAtLeast(busy >= 250u ? 770000ULL : 629000ULL, cap);
+		const uint64_t aKhz = (busy >= 400u) ? 770000ULL : ((busy >= 250u) ? 629000ULL : 500000ULL);
+		floor = houjiGpuAtLeast(aKhz, cap);
 		p->reason = 5u;
 	}
 	if (wake & 2u) {
-		const unsigned f = houjiGpuAtLeast(770000ULL, cap);
+		const unsigned f = houjiGpuAtLeast(578000ULL, cap);
 		if (f > floor) {
 			floor = f;
 		}
 		p->reason = 7u;
 	}
 	if (wake & 1u) {
-		/* boot67: DPU is stalled on GPU fence during >=22 Hz animation; boost immediately to 770..903 MHz. */
-		uint64_t khz = curKhz * 3ULL / 2ULL;
-		if (khz < 770000ULL) {
-			khz = 770000ULL;
-		} else if (khz > 903000ULL) {
+		/* boot80: Load-proportional DPU fence-wait floor — stops light 12-25% busy frames from
+		 * ratcheting curKhz*1.5 into 903 MHz max turbo (was 85% atMax-ms in boot79!), while
+		 * still boosting heavy frames immediately to 770-903 MHz. */
+		uint64_t khz = 500000ULL;
+		if (busy >= 550u) {
 			khz = 903000ULL;
+		} else if (busy >= 420u) {
+			khz = 770000ULL;
+		} else if (busy >= 300u) {
+			khz = 680000ULL;
+		} else if (busy >= 180u || touch) {
+			khz = 578000ULL;
 		}
 		const unsigned f = houjiGpuAtLeast(khz, cap);
 		if (f > floor) {
@@ -191,9 +193,7 @@ houjiGpuChoose(HoujiGpuGovernorPolicy *p, unsigned cur, unsigned cap, unsigned b
 		p->low = 0u;
 		return cur;
 	}
-	/* boot70: Hold active touch/scroll GPU clocks steady for 50 ms (hold=5) to prevent
-	 * mid-swipe 903<->629 MHz sawtoothing; exit briskly once idle (quiet>=6 -> 231 MHz + IFPC). */
-	const unsigned hold = (active || queued || touch) ? 5u : ((cur > 8u) ? 2u : 3u);
+	const unsigned hold = (active || queued || touch) ? 4u : ((cur > 8u) ? 2u : 3u);
 	if (++p->low < hold) {
 		return cur;
 	}

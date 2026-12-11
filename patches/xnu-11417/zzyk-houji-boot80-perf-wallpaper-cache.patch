@@ -1,0 +1,332 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0c96f88..b1873e0 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6190,6 +6190,58 @@ exec_extract_strings(struct image_params *imgp)
+ 				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nosurfcomp=1 nodetached=%u triplebuf=%u\n",
+ 				    allow_detached == 0 ? 1u : 0u, triple_buf != 0 ? 1u : 0u);
+ 			}
++		} else {
++			unsigned ca_env = 1;
++			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
++			if (ca_env != 0 && imgp->ip_argspace >= 256) {
++				const char *ep = imgp->ip_strings;
++				size_t elen = slen;
++				if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
++					ep += 16;
++					elen -= 16;
++				}
++				const char *slash = ep;
++				for (size_t si = 0; si < elen; ++si) {
++					if (ep[si] == '/') {
++						slash = ep + si + 1;
++					}
++				}
++				const bool match_ui =
++				    (strncmp(ep, "/Applications/", 14) == 0) ||
++				    (strncmp(ep, "/System/Applications/", 21) == 0) ||
++				    (strncmp(ep, "/var/containers/Bundle/", 23) == 0) ||
++				    (strncmp(ep, "/private/var/containers/Bundle/", 31) == 0) ||
++				    (strncmp(ep, "/System/Library/ExtensionKit/", 29) == 0) ||
++				    (strncmp(ep, "/System/Library/CoreServices/", 29) == 0) ||
++				    (strcmp(slash, "SpringBoard") == 0) ||
++				    (strcmp(slash, "splashboardd") == 0) ||
++				    (strcmp(slash, "PosterBoard") == 0) ||
++				    (strcmp(slash, "SBRendererService") == 0) ||
++				    (strcmp(slash, "WidgetRenderer_Default") == 0) ||
++				    (strcmp(slash, "iconservicesagent") == 0);
++				if (match_ui) {
++					static const char kUiNoComp[] = "CA_DISABLE_FRAMEBUFFER_COMPRESSION=1";
++					static const char kUiNoSurfComp[] = "CA_DISABLE_IOSURFACE_COMPRESSION=1";
++					const char *ui_vars[2] = { kUiNoComp, kUiNoSurfComp };
++					for (size_t ci = 0; ci < 2; ++ci) {
++						error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ui_vars[ci]), UIO_SYSSPACE, TRUE);
++						if (error) {
++							goto bad;
++						}
++						if (imgp->ip_argspace < new_ptr_size) {
++							error = E2BIG;
++							goto bad;
++						}
++						imgp->ip_argspace -= new_ptr_size;
++						imgp->ip_envc++;
++					}
++					static uint32_t houji_ca_ui_logs = 0;
++					uint32_t cseq = os_atomic_inc_orig(&houji_ca_ui_logs, relaxed);
++					if (cseq < 16u) {
++						printf("HOUJI-CA-UI-ENV #%u: %s\n", cseq + 1u, slash);
++					}
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -7901,6 +7953,113 @@ done:
+ 		kfree_data(path, 256);
+ 	}
+ }
++static void
++houji_clean_matching_dir(proc_t p, user_addr_t scratch, const char *dir,
++    const char *prefix, const char *suffix, int depth, int *removed, int *budget)
++{
++	if (depth > 7 || *budget <= 0) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(dir, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return;
++	}
++	const size_t kMaxEntries = 128;
++	const size_t kNameCap = 256;
++	char (*names)[256] = kalloc_data(kMaxEntries * kNameCap, Z_WAITOK);
++	uint8_t *types = kalloc_data(kMaxEntries, Z_WAITOK);
++	char *buffer = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	size_t found = 0;
++	if (names && types && uio) {
++		int eof = 0;
++		while (!eof && found < kMaxEntries) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++			int entries = 0;
++			if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < kMaxEntries;) {
++				const struct dirent *entry = (const struct dirent *)(buffer + at);
++				if (!entry->d_reclen) {
++					break;
++				}
++				const int dot = entry->d_name[0] == '.' &&
++				    (entry->d_namlen == 1 || (entry->d_namlen == 2 && entry->d_name[1] == '.'));
++				if (!dot && entry->d_namlen > 0 && entry->d_namlen < kNameCap) {
++					memcpy(names[found], entry->d_name, entry->d_namlen);
++					names[found][entry->d_namlen] = 0;
++					types[found] = entry->d_type;
++					found++;
++				}
++				at += entry->d_reclen;
++			}
++		}
++	}
++	if (uio) {
++		uio_free(uio);
++	}
++	if (buffer) {
++		kfree_data(buffer, 4096);
++	}
++	vnode_put(vp);
++
++	char *child = kalloc_data(1024, Z_WAITOK);
++	if (names && types && child) {
++		const size_t pre_len = strlen(prefix);
++		const size_t suf_len = strlen(suffix);
++		for (size_t i = 0; i < found && *budget > 0; ++i) {
++			int n = snprintf(child, 1024, "%s/%s", dir, names[i]);
++			if (n <= 0 || n >= 1020) {
++				continue;
++			}
++			uint8_t dt = types[i];
++			if (dt == DT_UNKNOWN) {
++				vnode_t cvp = NULLVP;
++				if (vnode_lookup(child, VNODE_LOOKUP_NOFOLLOW, &cvp, ctx) == 0) {
++					enum vtype vt = vnode_vtype(cvp);
++					dt = (vt == VDIR) ? DT_DIR : ((vt == VREG) ? DT_REG : DT_UNKNOWN);
++					vnode_put(cvp);
++				}
++			}
++			if (dt == DT_DIR) {
++				houji_clean_matching_dir(p, scratch, child, prefix, suffix, depth + 1, removed, budget);
++			} else if (dt == DT_REG) {
++				const size_t nlen = strlen(names[i]);
++				const bool pre_ok = (pre_len == 0) || (nlen >= pre_len && strncmp(names[i], prefix, pre_len) == 0);
++				const bool suf_ok = (suf_len == 0) || (nlen >= suf_len && strcmp(names[i] + nlen - suf_len, suffix) == 0);
++				if (pre_ok && suf_ok) {
++					struct unlink_args ureq = {.path = scratch + 0xc00};
++					int32_t ures = 0;
++					if (!copyout(child, ureq.path, (size_t)n + 1) && !unlink(p, &ureq, &ures)) {
++						(*removed)++;
++						(*budget)--;
++					}
++				}
++			}
++		}
++	}
++	if (child) {
++		kfree_data(child, 1024);
++	}
++	if (types) {
++		kfree_data(types, kMaxEntries);
++	}
++	if (names) {
++		kfree_data(names, kMaxEntries * kNameCap);
++	}
++}
++
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7909,6 +8068,27 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
++	{
++		uint32_t prime_sys = 1;
++		PE_parse_boot_argn("gpu-prime-system", &prime_sys, sizeof(prime_sys));
++		if (prime_sys != 0) {
++			if (!native_gpu_addon_parents(p, scratch, "/private/var/ngpu/addons/NativeAdrenoMetal.cache/.keep")) {
++				vnode_t mpvp = NULLVP;
++				vfs_context_t mctx = vfs_context_current();
++				if (!vnode_lookup("/private/var/ngpu/addons/NativeAdrenoMetal.cache", VNODE_LOOKUP_NOFOLLOW, &mpvp, mctx)) {
++					if (vnode_vtype(mpvp) == VDIR) {
++						struct vnode_attr mva;
++						VATTR_INIT(&mva);
++						VATTR_SET(&mva, va_uid, 0);
++						VATTR_SET(&mva, va_gid, 0);
++						VATTR_SET(&mva, va_mode, 0755);
++						(void)vnode_setattr(mpvp, &mva, mctx);
++					}
++					vnode_put(mpvp);
++				}
++			}
++		}
++	}
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+@@ -8106,6 +8286,88 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		}
+ 	}
+ 
++	/* HOUJI-SYS-SHADER-CACHE: iOS read-only shared system shader cache.
++	 * backboardd (uid 501) writes compiled shaders & pipelines into m2v-sys (0755/0644),
++	 * exposed read-only at /System/Library/Extensions/NativeAdrenoMetal.cache so every
++	 * sandboxed client (SBRendererService, PosterBoard, *Poster*, WidgetRenderer, WebKit.GPU)
++	 * gets instant cache hits with zero sandbox denials. Disable via gpu-prime-system=0. */
++	{
++		uint32_t prime_sys = 1;
++		PE_parse_boot_argn("gpu-prime-system", &prime_sys, sizeof(prime_sys));
++		if (prime_sys != 0 && native_gpu_addon_stage == 5) {
++			static const char sys_src[] = "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v-sys";
++			static const char sys_dst[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
++			int derr = native_gpu_addon_parents(p, scratch,
++			    "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v-sys/.keep");
++			int aerr = derr;
++			if (!derr) {
++				vnode_t svp = NULLVP;
++				vfs_context_t sctx = vfs_context_current();
++				aerr = vnode_lookup(sys_src, VNODE_LOOKUP_NOFOLLOW, &svp, sctx);
++				if (!aerr) {
++					if (vnode_vtype(svp) != VDIR) {
++						aerr = ENOTDIR;
++					} else {
++						struct vnode_attr sva;
++						VATTR_INIT(&sva);
++						VATTR_SET(&sva, va_uid, 501);
++						VATTR_SET(&sva, va_gid, 501);
++						VATTR_SET(&sva, va_mode, 0755);
++						aerr = vnode_setattr(svp, &sva, sctx);
++					}
++					vnode_put(svp);
++				}
++			}
++			int berr = aerr;
++			if (!aerr) {
++				struct mount_args req = {.type = scratch + 0x400, .path = scratch + 0x420,
++				    .flags = MNT_RDONLY, .data = scratch + 0x500};
++				int32_t res = 0;
++				if (!(berr = copyout("bindfs", req.type, 7)) &&
++				    !(berr = copyout(sys_dst, req.path, sizeof(sys_dst))) &&
++				    !(berr = copyout(sys_src, req.data, sizeof(sys_src)))) {
++					native_bindfs_boot_mount = 1;
++					berr = mount(p, &req, &res);
++					native_bindfs_boot_mount = 0;
++				}
++			}
++			printf("HOUJI-SYS-SHADER-CACHE: dir=%d attr=%d bind=%d\n", derr, aerr, berr);
++		}
++	}
++
++	/* HOUJI-CLEAN-GPU-CACHES (opt-in boot-arg houji-clean-gpu-caches=1, default 0):
++	 * One-time cleanup of stale pre-boot79 SplashBoard .ktx snapshots (corrupted before
++	 * the 64B cache-line fix) and stale NativeMetal-watermarked PosterBoard SNAPSHOT_*.atx caches. */
++	{
++		uint32_t clean_gpu = 0;
++		PE_parse_boot_argn("houji-clean-gpu-caches", &clean_gpu, sizeof(clean_gpu));
++		if (clean_gpu != 0) {
++			int ktx_rm = 0, atx_rm = 0, budget = 2048;
++			houji_clean_matching_dir(p, scratch, "/private/var/mobile/Library/SplashBoard/Snapshots",
++			    "", ".ktx", 0, &ktx_rm, &budget);
++			char (*apps)[64] = kalloc_data(128 * 64, Z_WAITOK);
++			char *apath = kalloc_data(512, Z_WAITOK);
++			if (apps && apath) {
++				unsigned napps = 0;
++				if (!native_ls_store_names("/private/var/mobile/Containers/Data/Application", "", apps, 128, &napps)) {
++					for (unsigned ai = 0; ai < napps && budget > 0; ++ai) {
++						snprintf(apath, 512, "/private/var/mobile/Containers/Data/Application/%s/Library/SplashBoard/Snapshots", apps[ai]);
++						houji_clean_matching_dir(p, scratch, apath, "", ".ktx", 0, &ktx_rm, &budget);
++						snprintf(apath, 512, "/private/var/mobile/Containers/Data/Application/%s/Library/Application Support/PRBPosterExtensionDataStore", apps[ai]);
++						houji_clean_matching_dir(p, scratch, apath, "SNAPSHOT_", ".atx", 0, &atx_rm, &budget);
++					}
++				}
++			}
++			if (apath) {
++				kfree_data(apath, 512);
++			}
++			if (apps) {
++				kfree_data(apps, 128 * 64);
++			}
++			printf("HOUJI-CLEAN-GPU-CACHES: ktx=%d atx=%d\n", ktx_rm, atx_rm);
++		}
++	}
++
+ 	{
+ 		uint32_t kb_geom = 1;
+ 		PE_parse_boot_argn("houji-kb-geom", &kb_geom, sizeof(kb_geom));
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 4138c59..5096bab 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3225,10 +3225,16 @@ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+ 		 * iconservicesagent 6 MB) once Mesa Turnip + metal2vulkan load. */
+ 		const char *houji_name = proc_best_name(p);
+ 		int32_t houji_floor = 0;
+-		if (strncmp(houji_name, "SBRenderer", 10) == 0 ||
+-		    strncmp(houji_name, "PosterBoard", 11) == 0) {
+-			houji_floor = 96;
+-		} else if (strncmp(houji_name, "WidgetRenderer", 14) == 0) {
++		bool houji_is_poster = false;
++		for (const char *hq = houji_name; hq && *hq; ++hq) {
++			if (strncmp(hq, "Poster", 6) == 0) {
++				houji_is_poster = true;
++				break;
++			}
++		}
++		if (houji_is_poster ||
++		    strncmp(houji_name, "SBRenderer", 10) == 0 ||
++		    strncmp(houji_name, "WidgetRenderer", 14) == 0) {
+ 			houji_floor = 128;
+ 		} else if (strncmp(houji_name, "iconservices", 12) == 0) {
+ 			houji_floor = 64;
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 73ad0a9..54d07c5 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -72,7 +72,7 @@
+ #endif
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE config_ledger_interval_max ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
+ #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
