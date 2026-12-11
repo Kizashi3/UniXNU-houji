@@ -25,7 +25,7 @@ index 0000000..587fcd2
 +#  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
 +#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
 +#  KERNEL_RELEASE = [ KERNEL_BASE ]
-+#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
 +#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 +#  BSD_EXTRAS_BASE = [ ]
 +#  BSD_EXTRAS_DEV = [ config_coredump ]
@@ -54,11 +54,11 @@ index 0000000..587fcd2
 +#  MULTIPATH =      [ multipath mptcp ]
 +#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
 +#  IOKIT_RELEASE =  [ IOKIT_BASE ]
-+#  IOKIT_DEV =      [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
 +#  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
 +#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 config_img4 ]
 +#  LIBKERN_RELEASE =[ LIBKERN_BASE ]
-+#  LIBKERN_DEV =    [ LIBKERN_BASE ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
 +#  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
 +
 +#if SOC_IS_VIRTUALIZED
@@ -72,7 +72,7 @@ index 0000000..587fcd2
 +
 +#  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
 +#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
-+#  PERF_DBG_DEV =   [ PERF_DBG_BASE ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE zleaks sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV ]
 +#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG ]
 +#  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV ]
 +#if SOC_IS_VIRTUALIZED
@@ -97,7 +97,7 @@ index 0000000..587fcd2
 +#endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
 +#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
 +#  VM_RELEASE =     [ VM_BASE ]
-+#  VM_DEV =         [ VM_BASE dynamic_codesigning ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
 +#  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
 +#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
 +#  SECURITY_BASE =    [ config_macf kernel_integrity config_secure_bsd_root reslide_shared_cache ]
