@@ -124,61 +124,33 @@ def compile_unit(record: dict, src: Path, dst: Path, extra_flags: list[str], cxx
 
 
 def main() -> None:
-    fw_path = resolve_video_firmware().resolve()
-    fw_bytes = fw_path.read_bytes()
-    if fw_bytes[:4] != b'\x7fELF':
-        raise SystemExit(f'{fw_path} is not an ELF/MBN image (magic={fw_bytes[:4]!r})')
-    fw_sha = hashlib.sha256(fw_bytes).hexdigest()
-    print(f'HOUJI IRIS33: embedding {fw_path.name} ({len(fw_bytes)} B, sha256={fw_sha[:16]}...)', flush=True)
-
     sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     objcopy = find_llvm_objcopy()
-
-    # 1. Assemble embedded firmware binary object (.incbin)
-    fw_asm = OUT / 'HoujiIrisFirmwareData.S'
-    fw_asm.write_text(
-        '.section __DATA,__const\n'
-        '.p2align 4\n'
-        '.globl _houji_iris_vpu33_fw\n'
-        '_houji_iris_vpu33_fw:\n'
-        f'  .incbin "{fw_path}"\n'
-        '.p2align 2\n'
-        '.globl _houji_iris_vpu33_fw_size\n'
-        '_houji_iris_vpu33_fw_size:\n'
-        f'  .long {len(fw_bytes)}\n',
-        encoding='utf-8',
-    )
-    fw_obj = OUT / 'HoujiIrisFirmwareData.o'
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', fw_asm, '-o', fw_obj])
-    check_object(fw_obj.read_bytes(), fw_obj.name)
+    print('HOUJI IRIS33: building code-only libHoujiIris.a (vpu33_4v.mbn embedded post-prelink as __IRIS_FW)', flush=True)
 
     iris_root = DEVICE / 'drivers/HoujiIris'
     qcom_iris = iris_root / 'qcom-iris'
     linux_iris = iris_root / 'linux'
     plat_dir = iris_root / 'platform'
-    batt_dir = DEVICE / 'drivers/NativeUfs/battery'
-    sm8550_dir = DEVICE / 'vendor/gpu/Sm8550Platform'
-    armsmmu_dir = UNIXNU / 'kits/ArmSmmu4K'
-    osfmk_inc = ROOT / '.cache/xnu-work/osfmk'
+    sm8550_dir = DEVICE / 'drivers/NativeUfs/sm8550'
+    armsmmu_dir = DEVICE / 'drivers/NativeUfs/armsmmu'
+    battery_dir = DEVICE / 'drivers/NativeUfs/battery'
+    osfmk_inc = TREE / 'src/xnu/osfmk'
 
     c_includes = [
+        '-I', str(plat_dir),
         '-I', str(qcom_iris / 'include'),
         '-I', str(qcom_iris / 'src'),
-        '-I', str(qcom_iris / 'shim'),
         '-I', str(linux_iris),
-        '-I', str(plat_dir),
-        '-I', str(batt_dir),
+        '-I', str(battery_dir),
         '-I', str(sm8550_dir),
         '-I', str(armsmmu_dir),
-        '-I', str(osfmk_inc),
     ]
     cpp_includes = [
+        '-I', str(plat_dir),
         '-I', str(qcom_iris / 'include'),
         '-I', str(qcom_iris / 'kernel'),
-        '-I', str(qcom_iris / 'shim'),
-        '-I', str(linux_iris),
-        '-I', str(plat_dir),
-        '-I', str(batt_dir),
+        '-I', str(battery_dir),
         '-I', str(sm8550_dir),
         '-I', str(armsmmu_dir),
         '-I', str(osfmk_inc),
@@ -187,7 +159,7 @@ def main() -> None:
     c_record = json.loads(C_RECIPE.read_text().strip().rstrip(','))
     cxx_record = json.loads(CXX_RECIPE.read_text().strip().rstrip(','))
 
-    objects: list[Path] = [fw_obj]
+    objects: list[Path] = []
 
     # 2. Compile C units (QcomIris core + iris_vpu_buffer + PadIrisClock + Sm8550AppsSmmu)
     c_sources = (

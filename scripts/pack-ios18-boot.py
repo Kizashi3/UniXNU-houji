@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--adt", type=Path, default=None)
     ap.add_argument("--gpu-addon", type=Path, default=None)
     ap.add_argument("--trust-cache", type=Path, default=None)
+    ap.add_argument("--iris-fw", type=Path, default=None,
+                    help="Optional Xiaomi 14 vpu33_4v.mbn to embed as __IRIS_FW (defaults to <work>/houji-vpu33_4v.mbn)")
     ap.add_argument("--variant", action="append", default=[],
                     help="Variant spec NAME:EXTRA_ARGS (repeatable). Default builds t1, t2, live.")
     args = ap.parse_args()
@@ -64,9 +66,10 @@ def main():
     k_pre = args.work / f"kernel-22G100-{args.tag}.macho"
     k_amfi = args.work / f"kernel-22G100-{args.tag}-amfi4k.macho"
     k_edge = args.work / f"kernel-22G100-{args.tag}-edge.macho"
+    k_wifi = args.work / f"kernel-22G100-{args.tag}-wifi.macho"
     k_final = args.work / f"kernel-22G100-{args.tag}-final.macho"
 
-    for p in (k_pre, k_amfi, k_edge, k_final, k_final.with_suffix(".json")):
+    for p in (k_pre, k_amfi, k_edge, k_wifi, k_wifi.with_suffix(".json"), k_final, k_final.with_suffix(".json"), k_final.with_suffix(".iris.json")):
         if p.exists():
             p.unlink()
 
@@ -101,13 +104,25 @@ def main():
     if "PASS:" not in r_edge.stdout:
         raise SystemExit("ABORT: patch-22g100-edge-latch.py did not report PASS!")
 
+    iris_fw = args.iris_fw or (args.work / "houji-vpu33_4v.mbn")
+    has_iris_loader = b"HOUJI-IRIS33: __IRIS_FW mapped read-only" in mach.read_bytes()
     print("=== [4/5] Embed WCN7850 Wi-Fi firmware ===", flush=True)
     run_checked([
         sys.executable, str(args.repo / "scripts/embed-wifi-firmware.py"),
         "--kernel", str(k_edge),
         "--pack", str(args.work / "houji-wcn7850.gwfw"),
-        "--out", str(k_final),
+        "--out", str(k_wifi if has_iris_loader else k_final),
     ])
+    if has_iris_loader:
+        if not iris_fw.is_file():
+            raise SystemExit(f"ABORT: Kernel expects __IRIS_FW but missing {iris_fw}")
+        print("=== [4b/5] Embed Xiaomi 14 Iris33 VPU3.3 firmware (__IRIS_FW) ===", flush=True)
+        run_checked([
+            sys.executable, str(args.repo / "scripts/embed-iris-firmware.py"),
+            "--kernel", str(k_wifi),
+            "--fw", str(iris_fw),
+            "--out", str(k_final),
+        ])
 
     variants = []
     if args.variant:

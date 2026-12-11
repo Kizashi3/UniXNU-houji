@@ -11,6 +11,8 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <mach-o/loader.h>
+#include <libkern/crypto/sha2.h>
 #include "HoujiIrisInputs.h"
 #include "PadIrisHfi.h"
 #include "PadQualcommScm.h"
@@ -31,8 +33,8 @@ int armcpu_spi_mask(uint32_t, bool);
 int vt_paravirt_attach(void);
 IOLock *houji_rpmh_tcs2_lock(void);
 
-extern const uint8_t houji_iris_vpu33_fw[];
-extern const uint32_t houji_iris_vpu33_fw_size;
+extern unsigned long gPhysBase, gPhysSize, gVirtBase;
+extern const struct mach_header_64 _mh_execute_header;
 
 extern volatile uint32_t iris_media_stats[14];
 extern volatile uint32_t vt_paravirt_stage;
@@ -363,9 +365,83 @@ int loadFirmwareImage()
             return -EBUSY;
         }
     }
-    const uint8_t *fwBytes = houji_iris_vpu33_fw;
-    const uint32_t fwLen = houji_iris_vpu33_fw_size;
-    if (!fwBytes || fwLen < 4096u) return -ENOENT;
+    static const uint8_t kExpectedSha256[32] = {
+        0x34, 0xa2, 0x3b, 0x36, 0xdb, 0xfe, 0x88, 0xc9,
+        0xc1, 0x99, 0x53, 0x4a, 0x47, 0x34, 0x65, 0x4d,
+        0xe9, 0x95, 0xce, 0x06, 0x8d, 0xcb, 0xfc, 0xa0,
+        0x26, 0x40, 0xbb, 0x38, 0xa7, 0xac, 0x44, 0x87,
+    };
+    const struct mach_header_64 *cands[2] = {
+        &_mh_execute_header,
+        reinterpret_cast<const struct mach_header_64 *>(gVirtBase),
+    };
+    struct segment_command_64 fwSeg;
+    bzero(&fwSeg, sizeof fwSeg);
+    bool foundSeg = false;
+    for (unsigned ci = 0; ci < 2 && !foundSeg; ++ci) {
+        const struct mach_header_64 *h = cands[ci];
+        if (!h || h->magic != MH_MAGIC_64 || h->ncmds > 512 || h->sizeofcmds > 0x40000) continue;
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(h + 1);
+        size_t left = h->sizeofcmds;
+        bool bad = false;
+        for (unsigned i = 0; i < h->ncmds; ++i) {
+            if (left < sizeof(struct load_command)) { bad = true; break; }
+            struct load_command lc;
+            memcpy(&lc, p, sizeof lc);
+            if (lc.cmdsize < 8 || lc.cmdsize > left || (lc.cmdsize & 7)) { bad = true; break; }
+            if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(struct segment_command_64)) {
+                struct segment_command_64 seg;
+                memcpy(&seg, p, sizeof seg);
+                if (!strncmp(seg.segname, "__IRIS_FW", 16)) {
+                    if (foundSeg || lc.cmdsize != sizeof(seg) || seg.nsects || seg.flags ||
+                        seg.initprot != VM_PROT_READ || seg.maxprot != VM_PROT_READ) {
+                        bad = true; break;
+                    }
+                    fwSeg = seg;
+                    foundSeg = true;
+                }
+            }
+            p += lc.cmdsize;
+            left -= lc.cmdsize;
+        }
+        if (bad || left) foundSeg = false;
+    }
+    if (!foundSeg || fwSeg.filesize < 4096u || fwSeg.filesize > (8u * 1024u * 1024u) ||
+        fwSeg.vmaddr < gVirtBase || fwSeg.vmsize < fwSeg.filesize ||
+        fwSeg.vmaddr - gVirtBase > gPhysSize ||
+        fwSeg.vmsize > gPhysSize - (fwSeg.vmaddr - gVirtBase)) {
+        IOLog("HOUJI-IRIS33: __IRIS_FW segment missing or invalid (found=%u size=%llu)
+",
+              foundSeg ? 1u : 0u, (unsigned long long)fwSeg.filesize);
+        return -ENOENT;
+    }
+    const uint64_t fwPhys = gPhysBase + (fwSeg.vmaddr - gVirtBase);
+    IOMemoryDescriptor *fwMem = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(fwPhys), static_cast<IOByteCount>(fwSeg.filesize), kIODirectionIn);
+    if (!fwMem) return -ENOMEM;
+    IOMemoryMap *fwMap = fwMem->map(kIOMapReadOnly | kIOMapCopybackCache);
+    if (!fwMap || !fwMap->getVirtualAddress() || fwMap->getLength() < fwSeg.filesize) {
+        if (fwMap) fwMap->release();
+        fwMem->release();
+        return -ENOMEM;
+    }
+    const uint8_t *fwBytes = reinterpret_cast<const uint8_t *>(fwMap->getVirtualAddress());
+    const uint32_t fwLen = static_cast<uint32_t>(fwSeg.filesize);
+    uint8_t digest[32];
+    SHA256_CTX shaCtx;
+    SHA256_Init(&shaCtx);
+    SHA256_Update(&shaCtx, fwBytes, fwLen);
+    SHA256_Final(digest, &shaCtx);
+    if (memcmp(digest, kExpectedSha256, sizeof digest) != 0) {
+        IOLog("HOUJI-IRIS33: __IRIS_FW sha256 mismatch (len=%u)
+", fwLen);
+        fwMap->release();
+        fwMem->release();
+        return -EFTYPE;
+    }
+    IOLog("HOUJI-IRIS33: __IRIS_FW mapped read-only (%u B, phys=%#llx, sha256 OK)
+",
+          fwLen, (unsigned long long)fwPhys);
 
     struct MemSlice { const uint8_t *data; uint64_t len; };
     struct MemReader {
@@ -378,17 +454,24 @@ int loadFirmwareImage()
     };
     MemSlice slice = {fwBytes, fwLen};
     QcomMdtImage image = {};
-    if (qcom_mdt_parse(&image, fwLen, &MemReader::read, &slice)) return -EINVAL;
+    if (qcom_mdt_parse(&image, fwLen, &MemReader::read, &slice)) {
+        fwMap->release(); fwMem->release(); return -EINVAL;
+    }
     const uint64_t span = qcom_mdt_span(&image);
-    if (!span || span > HOUJI_IRIS_REGION_BYTES) return -ENOMEM;
+    if (!span || span > HOUJI_IRIS_REGION_BYTES) {
+        fwMap->release(); fwMem->release(); return -ENOMEM;
+    }
     uint64_t offsets[QCOM_MDT_MAX_SEGMENTS] = {};
     for (unsigned i = 0; i < image.count; ++i) {
         if (!image.segment[i].load) continue;
-        if (qcom_mdt_place(&image, i, HOUJI_IRIS_REGION_BASE, HOUJI_IRIS_REGION_BYTES, &offsets[i]))
-            return -ENOMEM;
+        if (qcom_mdt_place(&image, i, HOUJI_IRIS_REGION_BASE, HOUJI_IRIS_REGION_BYTES, &offsets[i])) {
+            fwMap->release(); fwMem->release(); return -ENOMEM;
+        }
     }
     const uint64_t metaBytes = qcom_mdt_metadata_size(&image);
-    if (!metaBytes) return -EINVAL;
+    if (!metaBytes) {
+        fwMap->release(); fwMem->release(); return -EINVAL;
+    }
 
     Window region = {};
     IOBufferMemoryDescriptor *meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
@@ -441,6 +524,8 @@ int loadFirmwareImage()
         rc = -EIO;
     if (rc && initialized)
         scmCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID);
+    fwMap->release();
+    fwMem->release();
     return rc;
 }
 
@@ -758,8 +843,8 @@ void probeWorker(void *, wait_result_t)
     }
     // Wait briefly so USB DWC3 (bank 68) and Wi-Fi (bank 69) settle their SMMU/TCS-2 boot init.
     IOSleep(2500);
-    IOLog("HOUJI-IRIS33: starting SM8650 VPU3.3 bring-up (fw=%u B, region=%#x/%#x)\n",
-          houji_iris_vpu33_fw_size, HOUJI_IRIS_REGION_BASE, HOUJI_IRIS_REGION_BYTES);
+    IOLog("HOUJI-IRIS33: starting SM8650 VPU3.3 bring-up (segment=__IRIS_FW, region=%#x/%#x)\n",
+          HOUJI_IRIS_REGION_BASE, HOUJI_IRIS_REGION_BYTES);
     if (!startPlatform()) {
         IOLog("HOUJI-IRIS33: startPlatform FAILED stage=%d err=%d cb=%u smmu_st=%d\n",
               houji_video_stats[0], houji_video_stats[1],

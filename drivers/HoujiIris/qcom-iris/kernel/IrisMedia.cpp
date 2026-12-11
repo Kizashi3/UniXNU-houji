@@ -88,17 +88,23 @@ struct Note {   /* what the event thread hands to the sink */
     uint32_t event;
 };
 
-Media gTable[MaxSessions];
+Media *gTable = nullptr;
 uint32_t gNextId = 1;
-Note gRing[RingSize];
+Note *gRing = nullptr;
 uint32_t gHead, gTail;          /* under the device's lock */
 bool gThreadStarted;
 void (*gSink[IrisMediaDevices])(void *, const uint8_t *, uint32_t);
 void *gSinkContext[IrisMediaDevices];
 
 IOLock *lock() { return QcomIrisDeviceLock(); }
+bool ensureTables() {
+    if (!gTable) gTable = static_cast<Media *>(IOMallocZero(sizeof(Media) * MaxSessions));
+    if (!gRing) gRing = static_cast<Note *>(IOMallocZero(sizeof(Note) * RingSize));
+    return gTable && gRing;
+}
 Media *find(uint32_t id) {
-    for (Media &m : gTable) if (m.used && m.id == id) return &m;
+    if (!gTable) return nullptr;
+    for (unsigned i = 0; i < MaxSessions; ++i) if (gTable[i].used && gTable[i].id == id) return &gTable[i];
     return nullptr;
 }
 Media *ofIris(struct qcom_iris_session *is) {
@@ -116,6 +122,7 @@ void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
 
 /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
 void note(const Note &n) {
+    if (!gRing) return;
     if (gHead - gTail >= RingSize) {
         Media *m = find(n.session);
         if (m) m->failed = true;
@@ -144,7 +151,7 @@ void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
     for (;;) {
-        while (gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
+        while (!gRing || gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
         const Note n = gRing[gTail++ % RingSize];
         void (*sink)(void *, const uint8_t *, uint32_t) = n.device < IrisMediaDevices ? gSink[n.device] : nullptr;
         void *context = n.device < IrisMediaDevices ? gSinkContext[n.device] : nullptr;
@@ -547,6 +554,7 @@ const char *iris_media_card(unsigned device) {
 void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, uint32_t), void *context) {
     if (device >= IrisMediaDevices || !QcomIrisDeviceReady()) return;
     IOLockLock(lock());
+    ensureTables();
     gSink[device] = sink;
     gSinkContext[device] = context;
     const bool start = !gThreadStarted;
@@ -562,7 +570,9 @@ int iris_media_open(unsigned device, uint32_t *session) {
     if (!iris_media_is_up(device) || !session) return Enodev;
     IOLockLock(lock());
     Media *m = nullptr;
-    for (Media &candidate : gTable) if (!candidate.used) { m = &candidate; break; }
+    if (ensureTables()) {
+        for (unsigned i = 0; i < MaxSessions; ++i) if (!gTable[i].used) { m = &gTable[i]; break; }
+    }
     if (m) {
         memset(m, 0, sizeof *m);
         m->used = true;
