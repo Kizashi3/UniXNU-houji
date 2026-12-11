@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index eb6395a..3d85ed7 100644
+index eb6395a..a9cf51a 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -239,7 +239,9 @@ static id clientDevice(unsigned port) {
@@ -13,14 +13,14 @@ index eb6395a..3d85ed7 100644
  #if TARGET_OS_OSX
      if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
          const std::string root = systemcache::writerDirectory();
-@@ -506,6 +508,7 @@ static id deviceForPort(unsigned port) {
-         if (bootArgSet("wallpaper-freeze=1")) setenv("NATIVE_METAL_FREEZE_WALLPAPER", "1", 1);
+@@ -507,6 +509,7 @@ static id deviceForPort(unsigned port) {
          // log-gpu=1: the GPU stack's log lines (NSLog, the pipeline journal); off without it.
          if (bootArgSet("log-gpu=1")) setenv("SHENG_LOG_GPU", "1", 1);
-+        if (bootArgSet("xr10-gpu=0")) setenv("NATIVE_METAL_XR10_GPU", "0", 1);
          else unsetenv("SHENG_LOG_GPU");
++        if (bootArgSet("xr10-gpu=0")) setenv("NATIVE_METAL_XR10_GPU", "0", 1);
  #if TARGET_OS_OSX
          // ci-mps=0 selects Core Image's own blur kernels. Core Image reads this at its first blur;
+         // an explicit environment value takes precedence.
 @@ -903,17 +906,15 @@ static id deviceForPort(unsigned port) {
  }
  @end
@@ -59,7 +59,7 @@ index eb6395a..3d85ed7 100644
  // refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
  // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index edd260b..86b459f 100644
+index edd260b..c43f644 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -1038,7 +1038,29 @@ static NSString *compileArgument(NSString *text) {
@@ -123,7 +123,7 @@ index edd260b..86b459f 100644
   return [arguments componentsJoinedByString:@" "];
  }
  static NSError *nbError(NSString *why) {
-@@ -1261,6 +1304,12 @@ static void waitForResource(id resource);
+@@ -1261,6 +1304,13 @@ static void waitForResource(id resource);
  @property(nonatomic) NmbTexture *handle;
  @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
  @property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on RGBA16Float (0: none)
@@ -133,10 +133,11 @@ index edd260b..86b459f 100644
 +@property(nonatomic,strong) NBBuffer *xr10SurfBuf;   // the XR10 IOSurface's own pages, for the GPU conversion kernels
 +@property(nonatomic) uint32_t xr10Off0,xr10Row0,xr10Off1,xr10Row1;
 +@property(nonatomic) uint64_t xr10ClientUsage;
++@property(nonatomic,weak) id xr10LastReader;
  - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
  @property(nonatomic) NmbTextureDescriptor descriptor;
  @property(nonatomic,strong) NBBuffer *buffer;
-@@ -1506,8 +1555,158 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
+@@ -1506,8 +1556,158 @@ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
  static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
  // Carry GPU-owned Apple XR10 textures and render/tile pipelines on RGBA16Float (115) when the backend
  // does not support ExtendedRange textures or blended XR10 render pipelines directly.
@@ -296,7 +297,7 @@ index edd260b..86b459f 100644
  struct PvrtcColor {float r,g,b,a;};
  static int pvrtc45(int v) {return (v<<1)|(v>>3);}
  static int pvrtc35(int v) {return (v<<2)|(v>>1);}
-@@ -1719,6 +1918,24 @@ NB_RESOURCE_SPI
+@@ -1719,6 +1919,24 @@ NB_RESOURCE_SPI
     _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
    return;
   }
@@ -321,7 +322,7 @@ index edd260b..86b459f 100644
   if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length)) {
    NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
   } else if(_surface) {
-@@ -1764,7 +1981,7 @@ NB_RESOURCE_SPI
+@@ -1764,7 +1982,7 @@ NB_RESOURCE_SPI
  // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
  // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
  // unmapped, and write-combined surfaces hold no line at all.
@@ -330,7 +331,7 @@ index edd260b..86b459f 100644
      (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
  static constexpr bool kSurfaceFlush=false;
  #else
-@@ -1813,6 +2030,265 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
+@@ -1813,6 +2031,278 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4])
   gSurfaceB3a8++;
   return true;
  }
@@ -506,6 +507,7 @@ index edd260b..86b459f 100644
 + gXr10ShadowWritebacks.fetch_add(1,std::memory_order_relaxed);
 + if(!nt.buffer && scratch.capacity()>4*1024*1024){scratch.clear();scratch.shrink_to_fit();}
 +}
++static bool xr10GpuDecode(NBTexture *nt,id consumerCB);
 +static NBTexture *xr10NewSurfaceTexture(MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane) {
 + const uint32_t surfId=IOSurfaceGetID(surface);
 + const Xr10SurfaceKey rawKey={surfId,(uint32_t)plane,(uint32_t)d.width,(uint32_t)d.height,(uint32_t)d.pixelFormat};
@@ -519,18 +521,38 @@ index edd260b..86b459f 100644
 + if(cached) {
 +  gXr10ShadowHits.fetch_add(1,std::memory_order_relaxed);
 +  const uint32_t seed=IOSurfaceGetSeed(surface);
-+  if(!gXr10GpuReady.load() && (!cached.xr10HasSyncedSeed || cached.xr10SyncedSeed!=seed))xr10SyncSurfaceToShadow(cached);
++  if(!cached.xr10HasSyncedSeed || cached.xr10SyncedSeed!=seed) {
++   if(!xr10GpuDecode(cached,nil))xr10SyncSurfaceToShadow(cached);
++  }
 +  return cached;
 + }
 + NmbTextureDescriptor descriptor;
 + if(!textureDescriptor(d,&descriptor))return nil;
++ const uint32_t xrFmt=(uint32_t)d.pixelFormat;
++ // Resolve imported IOSurface buffer FIRST: when GPU XR10 is active, back the shadow with a native
++ // OPTIMAL (UBWC-tiled) GPU image rather than a linear buffer texture (eliminates over::record_side
++ // 76MB copybacks and improves Adreno 750 fragment cache locality).
++ NBBuffer *surfBuf=nil;
++ uint32_t off0=0,row0=0,off1=0,row1=0;
++ if(gXr10GpuReady.load()) {
++  uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(surface),*q0=nullptr,*q1=nullptr;size_t r0=0,r1=0;
++  const size_t page=(size_t)getpagesize(),alloc=IOSurfaceGetAllocSize(surface);
++  if(base && page && !((uintptr_t)base&(page-1)) && alloc &&
++     xr10ResolveSurfacePlanes(surface,plane,xrFmt,(uint32_t)descriptor.width,(uint32_t)descriptor.height,&q0,&r0,&q1,&r1) &&
++     r0<=UINT32_MAX && r1<=UINT32_MAX && alloc<=UINT32_MAX) {
++   if(NBBuffer *sb=surfaceBuffer(surface,base,(alloc+page-1)&~(page-1))) {
++    surfBuf=sb;off0=(uint32_t)(q0-base);row0=(uint32_t)r0;
++    if(q1){off1=(uint32_t)(q1-base);row1=(uint32_t)r1;}
++   }
++  }
++ }
 + descriptor.format=xr10Carrier(descriptor.format);
 + descriptor.options=(descriptor.options & ~(uint64_t)0xF0ULL)|(uint64_t)MTLResourceStorageModeShared;
-+ descriptor.usage|=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|(uint64_t)(gXr10GpuReady.load()?MTLTextureUsageShaderWrite:MTLTextureUsageUnknown);
++ descriptor.usage|=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|(uint64_t)(surfBuf?MTLTextureUsageShaderWrite:MTLTextureUsageUnknown);
 + NBBuffer *linBuf=nil;
 + size_t linRow=0;
 + NmbTexture *handle=nullptr;
-+ if(descriptor.type==MTLTextureType2D && descriptor.levels==1 && descriptor.samples<=1 && descriptor.array_length==1 &&
++ if(!surfBuf && descriptor.type==MTLTextureType2D && descriptor.levels==1 && descriptor.samples<=1 && descriptor.array_length==1 &&
 +    descriptor.width>0 && descriptor.height>0 && descriptor.width<=16384 && descriptor.height<=16384) {
 +  linRow=((size_t)descriptor.width*8+63u)&~(size_t)63u;
 +  const size_t padH=((size_t)descriptor.height+15u)&~(size_t)15u;
@@ -556,24 +578,16 @@ index edd260b..86b459f 100644
 + texture.descriptor=descriptor;
 + texture.buffer=linBuf;
 + texture.rowBytes=linRow;
-+ texture.xr10=(uint32_t)d.pixelFormat;
++ texture.xr10=xrFmt;
 + texture.xr10Shadow=YES;
 + texture.surface=(IOSurfaceRef)CFRetain(surface);
 + texture.surfacePlane=plane;
 + texture.xr10ClientUsage=d.usage;
-+ if(gXr10GpuReady.load()) {
-+  uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(surface),*q0=nullptr,*q1=nullptr;size_t r0=0,r1=0;
-+  const size_t page=(size_t)getpagesize(),alloc=IOSurfaceGetAllocSize(surface);
-+  if(base && page && !((uintptr_t)base&(page-1)) && alloc &&
-+     xr10ResolveSurfacePlanes(surface,plane,texture.xr10,(uint32_t)descriptor.width,(uint32_t)descriptor.height,&q0,&r0,&q1,&r1) &&
-+     r0<=UINT32_MAX && r1<=UINT32_MAX && alloc<=UINT32_MAX) {
-+   if(NBBuffer *sb=surfaceBuffer(surface,base,(alloc+page-1)&~(page-1))) {
-+    texture.xr10SurfBuf=sb;texture.xr10Off0=(uint32_t)(q0-base);texture.xr10Row0=(uint32_t)r0;
-+    if(q1){texture.xr10Off1=(uint32_t)(q1-base);texture.xr10Row1=(uint32_t)r1;}
-+   }
-+  }
++ if(surfBuf) {
++  texture.xr10SurfBuf=surfBuf;texture.xr10Off0=off0;texture.xr10Row0=row0;
++  texture.xr10Off1=off1;texture.xr10Row1=row1;
 + }
-+ if(!texture.xr10SurfBuf)xr10SyncSurfaceToShadow(texture);
++ if(!xr10GpuDecode(texture,nil))xr10SyncSurfaceToShadow(texture);
 + if(key) {
 +  std::lock_guard<std::mutex> lock(gXr10SurfaceLock);
 +  if(!gXr10SurfaceShadows)gXr10SurfaceShadows=[NSMapTable strongToWeakObjectsMapTable];
@@ -586,9 +600,9 @@ index edd260b..86b459f 100644
 +  xr10PinSmallLocked(texture);
 + }
 + const uint64_t n=gXr10ShadowCreated.fetch_add(1,std::memory_order_relaxed)+1;
-+ if(n<=12)GLOG(@"native-metal: XR10 IOSurface shadow #%llu surf %u fmt %lu %lux%lu plane %lu (4cc 0x%08x linear=%d)",
++ if(n<=12)GLOG(@"native-metal: XR10 IOSurface shadow #%llu surf %u fmt %lu %lux%lu plane %lu (4cc 0x%08x linear=%d gpu=%d)",
 +               (unsigned long long)n,surfId,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,
-+               (unsigned long)plane,(unsigned)IOSurfaceGetPixelFormat(surface),linBuf!=nil?1:0);
++               (unsigned long)plane,(unsigned)IOSurfaceGetPixelFormat(surface),linBuf!=nil?1:0,surfBuf!=nil?1:0);
 + gSurfaceTextures++;
 + [texture countUse];
 + return texture;
@@ -596,7 +610,7 @@ index edd260b..86b459f 100644
  static uint32_t surfaceYCbCrMatrix(IOSurfaceRef surface) {
   CFTypeRef value=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"));
   if(!value)return 0;
-@@ -2514,6 +2990,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2514,6 +3004,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
  @property(nonatomic,strong) NSMutableSet *surfaces;
@@ -606,7 +620,7 @@ index edd260b..86b459f 100644
  // Runtime handles retain GPU storage, but only the Objective-C owner retains
  // a no-copy deallocator, its memory owner and texture/heap ancestry.
  @property(nonatomic,strong) NSMutableSet *resourceOwners;
-@@ -2538,6 +3017,77 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2538,6 +3031,104 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @property(nonatomic,strong) NSMutableArray<NSString *> *dumpLog;   // its passes and first draws, as encoded (NBEncoder dumpDraw:)
  - (void)refuse:(NSString *)what;
  @end
@@ -658,44 +672,71 @@ index edd260b..86b459f 100644
 + [e endEncoding];
 + return true;
 +}
-+static bool xr10GpuDecode(NBTexture *nt,id<MTLCommandQueue> queue) {
-+ if(!gXr10GpuReady.load() || !nt.xr10SurfBuf)return false;
++static std::mutex gXr10DecodeRingLock;
++static id<MTLCommandBuffer> gXr10DecodeRing[2]={nil,nil};
++static uint32_t gXr10DecodeRingPos=0;
++static bool xr10GpuDecode(NBTexture *nt,id consumerCB) {
++ if(!gXr10GpuReady.load() || !nt.xr10SurfBuf || !gXr10Gpu.queue)return false;
++ // Never overwrite nt's shadow while a different earlier frame's command buffer is still reading it.
++ NBCommandBuffer *prev=(NBCommandBuffer *)nt.xr10LastReader;
++ if(prev && prev!=consumerCB && prev.committed && [(id<MTLCommandBuffer>)prev status]<MTLCommandBufferStatusCompleted)
++  [(id<MTLCommandBuffer>)prev waitUntilCompleted];
++ // Keep gXr10Gpu.queue's in_flight < 2 so m2v submit.rs room() is ALWAYS true and decodeCB never
++ // gets held in a batch group behind consumerCB; wait outside lock to prevent deadlocks.
++ id<MTLCommandBuffer> oldSlot=nil;
++ {
++  std::lock_guard<std::mutex> lock(gXr10DecodeRingLock);
++  oldSlot=gXr10DecodeRing[gXr10DecodeRingPos&1u];
++ }
++ if(oldSlot && oldSlot.status<MTLCommandBufferStatusCompleted)[oldSlot waitUntilCompleted];
 + const uint32_t seed=IOSurfaceGetSeed(nt.surface);
 + // Marked synced before encoding: the kernel's own setTexture must not come back here.
 + nt.xr10SyncedSeed=seed;nt.xr10HasSyncedSeed=YES;nt.lastSurfaceSeed=seed;nt.hasSurfaceSeed=YES;
-+ // The consumer's own queue: its FIFO puts the decode strictly ahead of the command buffer that samples the shadow.
-+ NBCommandBuffer *cb=(NBCommandBuffer *)[(queue?queue:gXr10Gpu.queue) commandBuffer];
++ // ALWAYS use dedicated gXr10Gpu.queue (NEVER consumerCB.queue!): QuartzCore calls [consumerCB enqueue]
++ // before encoding, which otherwise traps decodeCB strictly AFTER consumerCB in consumerCB.queue's FIFO!
++ // On gXr10Gpu.queue with in_flight < 2, decodeCB takes global commit seq S < consumerCB's seq S+1 and executes
++ // strictly before consumerCB on the single VkQueue, ending with m2v's full ALL_COMMANDS memory barrier.
++ NBCommandBuffer *cb=(NBCommandBuffer *)[gXr10Gpu.queue commandBuffer];
 + if(!cb){nt.xr10HasSyncedSeed=NO;return false;}
 + cb.xr10Internal=YES;
 + const uint64_t t0=nowUs();
 + const bool ok=xr10GpuDispatch((id<MTLCommandBuffer>)cb,gXr10Gpu.dec,nt);
 + [(id<MTLCommandBuffer>)cb commit];
 + if(!ok){nt.xr10HasSyncedSeed=NO;return false;}
++ {
++  std::lock_guard<std::mutex> lock(gXr10DecodeRingLock);
++  gXr10DecodeRing[gXr10DecodeRingPos&1u]=(id<MTLCommandBuffer>)cb;
++  gXr10DecodeRingPos++;
++ }
 + xr10NoteTiming(2,nowUs()-t0,(uint64_t)nt.descriptor.width*nt.descriptor.height);
 + gXr10ShadowUploads.fetch_add(1,std::memory_order_relaxed);
 + return true;
 +}
-+static void xr10SyncForUse(NBTexture *nt,id<MTLCommandQueue> queue) {
++static void xr10SyncForUse(NBTexture *nt,id consumerCB) {
 + if(!nt || !nt.xr10Shadow || !nt.surface)return;
++ NBCommandBuffer *cb=(NBCommandBuffer *)consumerCB;
++ if(cb && cb.xr10Internal)return;
 + const uint32_t seed=IOSurfaceGetSeed(nt.surface);
-+ if(nt.xr10HasSyncedSeed && nt.xr10SyncedSeed==seed)return;
-+ if(!xr10GpuDecode(nt,queue))xr10SyncSurfaceToShadow(nt);
++ if(!nt.xr10HasSyncedSeed || nt.xr10SyncedSeed!=seed) {
++  if(!xr10GpuDecode(nt,consumerCB))xr10SyncSurfaceToShadow(nt);
++ }
++ if(cb)nt.xr10LastReader=cb;
 +}
  // Diagnostic isolation: a completed wallpaper output remains visible while later
  // commands stay committed but unscheduled. PosterBoard is the manager, not a renderer.
  static bool freezeWallpaperOn() {
-@@ -3328,8 +3878,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
+@@ -3328,8 +3919,10 @@ static inline void encCheck(__unsafe_unretained NBEncoder *enc,bool ok,const cha
  }
  static inline void syncSurfaceSeed(__unsafe_unretained NBEncoder *enc,__unsafe_unretained NBTexture *nt) {
   if(!nt)return;
 + if(!nt.surface && [(id)nt.parent isKindOfClass:[NBTexture class]])nt=(NBTexture *)nt.parent;
   if(IOSurfaceRef surf=nt.surface) {
    const uint32_t seed=IOSurfaceGetSeed(surf);
-+  if(nt.xr10Shadow)xr10SyncForUse(nt,(id<MTLCommandQueue>)enc.commandBuffer.queue);
++  if(nt.xr10Shadow)xr10SyncForUse(nt,enc.commandBuffer);
    if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
     nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
     NmbTexture *tHandle=nt.handle;
-@@ -3618,14 +4170,20 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
+@@ -3618,14 +4211,20 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
    NBTexture *nt=(NBTexture *)texture;
    tHandle=nt.handle;
    [_commandBuffer own:texture];
@@ -715,19 +756,19 @@ index edd260b..86b459f 100644
 -   if(!nt.hasSurfaceSeed || nt.lastSurfaceSeed!=seed) {
 -    nt.hasSurfaceSeed=YES;nt.lastSurfaceSeed=seed;
 -    sendSeed=true;newSeed=seed;
-+   if(surfTex.xr10Shadow)xr10SyncForUse(surfTex,(id<MTLCommandQueue>)_commandBuffer.queue);
++   if(surfTex.xr10Shadow)xr10SyncForUse(surfTex,_commandBuffer);
 +   if(!surfTex.hasSurfaceSeed || surfTex.lastSurfaceSeed!=seed) {
 +    surfTex.hasSurfaceSeed=YES;surfTex.lastSurfaceSeed=seed;
 +    if(surfTex==nt){sendSeed=true;newSeed=seed;}
     }
    }
    if(gWatchSources)[_commandBuffer watchTexture:nt];
-@@ -4651,7 +5209,16 @@ static void initOnce() {
+@@ -4651,7 +5250,16 @@ static void initOnce() {
   }
  }
  - (void)noteSurfaceWrite:(NBTexture *)texture {
 - if(texture.surface)self.nativePresentation=YES;
-+ if(!texture)return;
++ if(!texture || _xr10Internal)return;
 + NBTexture *surfTex=texture;
 + if(!surfTex.surface && [(id)surfTex.parent isKindOfClass:[NBTexture class]])surfTex=(NBTexture *)surfTex.parent;
 + if(surfTex.surface) {
@@ -740,13 +781,13 @@ index edd260b..86b459f 100644
  }
  // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
  static char kUserDictionaryKey;
-@@ -4861,6 +5428,13 @@ static char kUserDictionaryKey;
+@@ -4861,6 +5469,13 @@ static char kUserDictionaryKey;
    if(IOSurfaceRef surf=texture.surface) {
     [_surfaces addObject:texture];
     const uint32_t seed=IOSurfaceGetSeed(surf);
 +   if(texture.xr10Shadow) {
 +    if(a.loadAction==MTLLoadActionLoad) {
-+     xr10SyncForUse(texture,(id<MTLCommandQueue>)self.queue);
++     xr10SyncForUse(texture,self);
 +    } else {
 +     texture.xr10SyncedSeed=seed;texture.xr10HasSyncedSeed=YES;
 +    }
@@ -754,7 +795,7 @@ index edd260b..86b459f 100644
     if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
      texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
      NmbTexture *tHandle=texture.handle;
-@@ -5138,6 +5712,25 @@ static char kUserDictionaryKey;
+@@ -5138,6 +5753,25 @@ static char kUserDictionaryKey;
     cpuProfRecordCompleted(_cpuProf,m2vProf);
    }
   }
@@ -780,7 +821,7 @@ index edd260b..86b459f 100644
   // Actual GPU completion (or a local refusal that never submitted) is the
   // release point. A retained completed command must not pin every old frame.
   frontStage(traceNumber,self.commitIndex,10);
-@@ -5203,6 +5796,20 @@ static char kUserDictionaryKey;
+@@ -5203,6 +5837,20 @@ static char kUserDictionaryKey;
  - (void)commit {
   MetalTimeScope mtlScope;
   if(self.committed){NBLOG(@"native-metal: commit twice");return;}
@@ -801,7 +842,7 @@ index edd260b..86b459f 100644
   self.committed=YES;
   self.committedUs=nowUs();
   commitCpu=threadCpuUs();commitTid=threadIdLow();
-@@ -6353,6 +6960,12 @@ static void fillBaseLimits(id device);
+@@ -6353,6 +7001,12 @@ static void fillBaseLimits(id device);
   // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
   const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
   if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
@@ -814,7 +855,7 @@ index edd260b..86b459f 100644
   const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
   if(planes)gSurfacePlanar++;
   void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
-@@ -6445,7 +7058,7 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -6445,7 +7099,7 @@ static void reportUnreadableLibrary(NSString *path) {
    return nil;
   }
   NSString *warnings=nil,*failure=nil;
