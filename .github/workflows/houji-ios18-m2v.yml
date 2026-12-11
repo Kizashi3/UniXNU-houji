@@ -136,8 +136,6 @@ jobs:
           git -C .cache/gpu-reference/metal2vulkan remote add origin https://github.com/UniXNU/metal2vulkan.git
           git -C .cache/gpu-reference/metal2vulkan fetch --depth 1 origin "$M2V_COMMIT"
           git -C .cache/gpu-reference/metal2vulkan checkout --detach "$M2V_COMMIT"
-          curl -fsSL "https://github.com/UniXNU/metal2vulkan/pull/2.diff" -o /tmp/m2v-pr2.diff
-          git -C .cache/gpu-reference/metal2vulkan apply /tmp/m2v-pr2.diff
 
       - name: Build AdrenoMetal (m2v + Turnip) arm64e iOS 18.6.2 bundle and gpuaddon
         run: |
