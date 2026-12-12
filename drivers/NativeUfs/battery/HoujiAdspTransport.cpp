@@ -374,7 +374,12 @@ int mapMpssMetadata() {
     const uint64_t base = (uint64_t)page << 12;
     if (!houji_mpss_low_unmanaged(base)) return -22;
     if (!mapWindow(gMpssLow, base, 0x8000, kIOMapWriteCombineCache)) return -12;
-    if (rd(gMpssLow, 0) != 0x5353504d || rd(gMpssLow, 4) != (uint32_t)base) {
+    const uint32_t magic = rd(gMpssLow, 0);
+    const uint32_t headerBase = rd(gMpssLow, 4);
+    const uint32_t metadataBytes = rd(gMpssLow, 8);
+    IOLog("HOUJI MPSS: low metadata page=0x%x base=0x%llx magic=0x%x header_base=0x%x size=0x%x\n",
+          page, (unsigned long long)base, magic, headerBase, metadataBytes);
+    if (magic != 0x5353504d || headerBase != (uint32_t)base) {
         unmap(gMpssLow);
         return -5;
     }
