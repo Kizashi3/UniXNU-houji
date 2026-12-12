@@ -1046,6 +1046,7 @@ int awaitMpssReady() {
 // independent, and log only status fields. All MPSS callbacks run on the same worker.
 enum {kMpssWds = 1, kMpssDms = 2, kMpssNas = 3, kMpssUim = 11, kMpssPdc = 36, kMpssPort = 0x4000};
 constexpr uint16_t kMpssSetOperatingMode = 0x002e;
+constexpr uint16_t kMpssSetFccAuthentication = 0x555f;
 constexpr uint16_t kMpssGetCardStatus = 0x002f;
 constexpr uint16_t kMpssChangeProvisioning = 0x0038;
 constexpr uint16_t kMpssGetNasPreference = 0x0034;
@@ -1061,12 +1062,14 @@ MpssQuery gMpssQueries[] = {
     {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, kMpssGetCardStatus, 0, 0, 0},
     {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0},
     {kMpssUim, kMpssChangeProvisioning, 0, 0, 0},
+    {kMpssDms, kMpssSetFccAuthentication, 0, 0, 0},
     {kMpssDms, kMpssSetOperatingMode, 0, 0, 0},
     {kMpssNas, kMpssGetNasPreference, 0, 0, 0}, {kMpssPdc, kMpssGetSelectedConfig, 0, 0, 0}
 };
 unsigned gMpssOperatingMode = 255, gMpssOnlineAttempts;
 bool gMpssOnlineAccepted;
 bool gMpssLowPowerRequested;
+bool gMpssFccAuthAttempted, gMpssFccAuthAccepted;
 uint8_t gMpssRequestedMode;
 uint16_t gMpssPrimaryGw = kMpssNoProvisioning;
 uint8_t gMpssSlot1Aid[32];
@@ -1240,6 +1243,11 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
             }
             return;
         }
+        if (query.service == kMpssDms && query.message == kMpssSetFccAuthentication) {
+            gMpssFccAuthAccepted = true;
+            IOLog("HOUJI CELL: DMS FCC authentication accepted\n");
+            return;
+        }
         if (query.service == kMpssUim && query.message == kMpssChangeProvisioning) {
             IOLog("HOUJI CELL: UIM slot 1 provisioning request accepted\n");
             return;
@@ -1296,6 +1304,7 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     gMpssHead = gMpssQueued = 0;
     gMpssHello = false;
     gMpssOperatingMode=255;gMpssOnlineAttempts=0;gMpssOnlineAccepted=false;
+    gMpssFccAuthAttempted=false;gMpssFccAuthAccepted=false;
     gMpssLowPowerRequested = false;
     gMpssPrimaryGw = kMpssNoProvisioning;
     gMpssSlot1AidLength = 0;
@@ -1515,8 +1524,11 @@ void queryMpssStatus() {
     int diagnostic = 0;
     const bool collectPreferences = PE_parse_boot_argn("houji-cell-diag", &diagnostic, sizeof diagnostic) &&
                                     diagnostic == 1 && (!provision || gMpssPrimaryGw == 0);
+    int fccAuth = 0;
+    const bool requestFccAuth = PE_parse_boot_argn("houji-cell-fcc", &fccAuth, sizeof fccAuth) && fccAuth == 1;
     for (auto &query : gMpssQueries) {
         const bool setMode = query.service == kMpssDms && query.message == kMpssSetOperatingMode;
+        const bool authenticateFcc = query.service == kMpssDms && query.message == kMpssSetFccAuthentication;
         const bool setProvision = query.service == kMpssUim && query.message == kMpssChangeProvisioning;
         const bool getNasPreference = query.service == kMpssNas && query.message == kMpssGetNasPreference;
         const bool getPdcConfig = query.service == kMpssPdc;
@@ -1524,6 +1536,10 @@ void queryMpssStatus() {
             IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
         query.transaction = 0;
         if (setProvision && (!provision || gMpssProvisionAttempted || !gMpssSlot1AidLength)) continue;
+        if (authenticateFcc && (!requestFccAuth || gMpssFccAuthAttempted ||
+            (gMpssOperatingMode != kMpssOffline && gMpssOperatingMode != kMpssLowPower) ||
+            (provision && gMpssPrimaryGw != 0))) continue;
+        if (setMode && requestFccAuth && !gMpssFccAuthAccepted) continue;
         if (getNasPreference && (!collectPreferences || gMpssNasPreferenceRequested)) continue;
         if (getPdcConfig && (!collectPreferences || gMpssPdcRequests >= 2)) continue;
         uint8_t mode = kMpssOnline;
@@ -1563,6 +1579,10 @@ void queryMpssStatus() {
             if (setProvision) {
                 gMpssProvisionAttempted = true;
                 IOLog("HOUJI CELL: UIM slot 1 provisioning requested\n");
+            }
+            if (authenticateFcc) {
+                gMpssFccAuthAttempted = true;
+                IOLog("HOUJI CELL: DMS FCC authentication requested\n");
             }
             if (setMode) {
                 gMpssRequestedMode = mode;
