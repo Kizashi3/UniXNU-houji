@@ -971,7 +971,39 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
 }
 
 void mpssGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    const uint32_t previous = gMpssQrtr.remote_count;
     qcom_qrtr_receive(&gMpssQrtr, data, length);
+    for (uint32_t i = previous; i < gMpssQrtr.remote_count; ++i) {
+        const auto &server = gMpssQrtr.remote[i];
+        IOLog("HOUJI CELL: server service=0x%x instance=0x%x node=%u port=%u\n",
+              server.service, server.instance, server.node, server.port);
+    }
+    if (length >= QCOM_QRTR_HEADER && data[0] == 1 && data[4] == QCOM_QRTR_DATA &&
+        gMpssQrtr.rx_unrouted && gMpssQrtr.rx_unrouted <= 8) {
+        QcomQmiMessage message = {};
+        if (!qcom_qmi_parse(data + QCOM_QRTR_HEADER, length - QCOM_QRTR_HEADER, &message))
+            IOLog("HOUJI CELL: unrouted QMI type=%u msg=0x%x bytes=%u\n",
+                  (unsigned)message.type, (unsigned)message.message, message.length);
+    }
+}
+
+void readMpssCrash() {
+    QcomSmemPartition part = {};
+    uint32_t at = 0, bytes = 0;
+    int rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part);
+    if (!rc) rc = qcom_smem_find(&gSmem, &part, 421, &at, &bytes);
+    IOLog("HOUJI CELL: MPSS crash item421 rc=%d bytes=%u\n", rc, bytes);
+    if (rc || !bytes) return;
+    char reason[256];
+    unsigned n = 0;
+    for (; n < sizeof reason - 1 && n < bytes; ++n) {
+        const unsigned index = at + n;
+        const uint8_t ch = (uint8_t)(rd(gSmemW, index & ~3u) >> ((index & 3) * 8));
+        if (!ch) break;
+        reason[n] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+    }
+    reason[n] = 0;
+    IOLog("HOUJI CELL: MPSS crash reason=%s\n", reason);
 }
 
 void queryMpssStatus() {
@@ -1007,6 +1039,10 @@ void serviceMpssGlink() {
     const int received = (state & kFatal) ? -EIO : qcom_glink_poll(&gMpssGlink);
     if (received < 0) {
         IOLog("HOUJI CELL: MPSS GLINK rc=%d state=0x%x\n", received, state);
+        if (state & kFatal) readMpssCrash();
+        IOLog("HOUJI CELL: link stats rx=%u bad=%u unrouted=%u tx=%u refused=%u opens=%s\n",
+              gMpssQrtr.rx_packets, gMpssQrtr.rx_bad, gMpssQrtr.rx_unrouted,
+              gMpssQrtr.tx_packets, gMpssQrtr.tx_refused, gMpssGlink.unknown_names);
         wr(gIpcc, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP));
         gMpssChannel = nullptr;
         return;
