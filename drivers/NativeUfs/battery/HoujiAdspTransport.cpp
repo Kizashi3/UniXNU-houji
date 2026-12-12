@@ -936,10 +936,12 @@ int awaitMpssReady() {
 
 // MPSS and LPASS use different SMEM partitions and GLINK rings. Keep their QRTR endpoints
 // independent, and log only status fields. All MPSS callbacks run on the same worker.
-enum {kMpssWds = 1, kMpssDms = 2, kMpssNas = 3, kMpssUim = 11, kMpssPort = 0x4000};
+enum {kMpssWds = 1, kMpssDms = 2, kMpssNas = 3, kMpssUim = 11, kMpssPdc = 36, kMpssPort = 0x4000};
 constexpr uint16_t kMpssSetOperatingMode = 0x002e;
 constexpr uint16_t kMpssGetCardStatus = 0x002f;
 constexpr uint16_t kMpssChangeProvisioning = 0x0038;
+constexpr uint16_t kMpssGetNasPreference = 0x0034;
+constexpr uint16_t kMpssGetSelectedConfig = 0x0022;
 constexpr uint16_t kMpssNoProvisioning = 0xffff;
 constexpr uint8_t kMpssOnline = 0, kMpssLowPower = 1, kMpssOffline = 3;
 struct MpssQuery {
@@ -951,7 +953,8 @@ MpssQuery gMpssQueries[] = {
     {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, kMpssGetCardStatus, 0, 0, 0},
     {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0},
     {kMpssUim, kMpssChangeProvisioning, 0, 0, 0},
-    {kMpssDms, kMpssSetOperatingMode, 0, 0, 0}
+    {kMpssDms, kMpssSetOperatingMode, 0, 0, 0},
+    {kMpssNas, kMpssGetNasPreference, 0, 0, 0}, {kMpssPdc, kMpssGetSelectedConfig, 0, 0, 0}
 };
 unsigned gMpssOperatingMode = 255, gMpssOnlineAttempts;
 bool gMpssOnlineAccepted;
@@ -961,6 +964,8 @@ uint16_t gMpssPrimaryGw = kMpssNoProvisioning;
 uint8_t gMpssSlot1Aid[32];
 uint8_t gMpssSlot1AidLength;
 bool gMpssProvisionAttempted;
+bool gMpssNasPreferenceRequested;
+uint8_t gMpssPdcRequests;
 QcomGlink gMpssGlink;
 QcomGlinkChannel *gMpssChannel;
 QcomQrtr gMpssQrtr;
@@ -1039,6 +1044,34 @@ int sendMpssQrtr(void *, const uint8_t *data, uint32_t length) {
 
 unsigned mpssLe16(const uint8_t *p) {return p[0] | (unsigned)p[1] << 8;}
 
+int64_t mpssScalar(const QcomQmiMessage &message, uint8_t tag, uint32_t width) {
+    uint32_t size = 0;
+    const uint8_t *value = qcom_qmi_tlv(&message, tag, &size);
+    if (!value || size != width || width > 4) return -1;
+    uint32_t result = 0;
+    for (uint32_t i = 0; i < width; ++i) result |= (uint32_t)value[i] << (8 * i);
+    return result;
+}
+
+int mpssConfigIdLength(const QcomQmiMessage &message, uint8_t tag) {
+    uint32_t size = 0;
+    const uint8_t *value = qcom_qmi_tlv(&message, tag, &size);
+    return value && size && (uint32_t)value[0] + 1 == size ? value[0] : -1;
+}
+
+void receiveMpssPdcIndication(const QcomQmiMessage &message, uint32_t node, uint32_t port) {
+    if (message.message != kMpssGetSelectedConfig || !gMpssPdcRequests) return;
+    for (const auto &query : gMpssQueries) {
+        if (query.service != kMpssPdc || query.node != node || query.port != port) continue;
+        const int64_t token = mpssScalar(message, 0x10, 4);
+        if (token < 1 || token > gMpssPdcRequests) return;
+        IOLog("HOUJI CELL: PDC type=%u result=%d active_id_bytes=%d pending_id_bytes=%d\n",
+              (unsigned)token - 1, (int)mpssScalar(message, 0x01, 2),
+              mpssConfigIdLength(message, 0x11), mpssConfigIdLength(message, 0x12));
+        return;
+    }
+}
+
 void updateMpssCardStatus(const uint8_t *value, uint32_t size) {
     gMpssPrimaryGw = kMpssNoProvisioning;
     gMpssSlot1AidLength = 0;
@@ -1064,7 +1097,9 @@ void updateMpssCardStatus(const uint8_t *value, uint32_t size) {
 
 void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length) {
     QcomQmiMessage message = {};
-    if (qcom_qmi_parse(data, length, &message) || message.type != QCOM_QMI_RESPONSE) return;
+    if (qcom_qmi_parse(data, length, &message)) return;
+    if (message.type == QCOM_QMI_INDICATION) receiveMpssPdcIndication(message, node, port);
+    if (message.type != QCOM_QMI_RESPONSE) return;
     for (auto &query : gMpssQueries) {
         if (!query.transaction || message.transaction != query.transaction || message.message != query.message ||
             node != query.node || port != query.port) continue;
@@ -1089,6 +1124,13 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
             IOLog("HOUJI CELL: UIM slot 1 provisioning request accepted\n");
             return;
         }
+        if (query.service == kMpssNas && query.message == kMpssGetNasPreference) {
+            IOLog("HOUJI CELL: NAS preferences emergency=%d rat_mask=%d selection=%d domain=%lld\n",
+                  (int)mpssScalar(message, 0x10, 1), (int)mpssScalar(message, 0x11, 2),
+                  (int)mpssScalar(message, 0x16, 1), (long long)mpssScalar(message, 0x18, 4));
+            return;
+        }
+        if (query.service == kMpssPdc) return; // Selected configs arrive in the token-matched indication.
         const uint8_t *value = qcom_qmi_tlv(&message, query.service == kMpssUim ? 0x10 : 0x01, &size);
         if (!value || !size) {
             IOLog("HOUJI CELL: QMI service=%u msg=0x%x missing status\n", query.service, message.message);
@@ -1136,6 +1178,8 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     gMpssPrimaryGw = kMpssNoProvisioning;
     gMpssSlot1AidLength = 0;
     gMpssProvisionAttempted = false;
+    gMpssNasPreferenceRequested = false;
+    gMpssPdcRequests = 0;
     for (auto &query : gMpssQueries) query.transaction = 0;
     if (!up) return;
     qcom_qrtr_init(&gMpssQrtr, 1, sendMpssQrtr, nullptr);
@@ -1201,13 +1245,20 @@ void queryMpssStatus() {
     int provisionSlot1 = 0;
     const bool provision = PE_parse_boot_argn("houji-uim-slot1", &provisionSlot1, sizeof provisionSlot1) &&
                            provisionSlot1 == 1;
+    int diagnostic = 0;
+    const bool collectPreferences = PE_parse_boot_argn("houji-cell-diag", &diagnostic, sizeof diagnostic) &&
+                                    diagnostic == 1 && (!provision || gMpssPrimaryGw == 0);
     for (auto &query : gMpssQueries) {
         const bool setMode = query.service == kMpssDms && query.message == kMpssSetOperatingMode;
         const bool setProvision = query.service == kMpssUim && query.message == kMpssChangeProvisioning;
+        const bool getNasPreference = query.service == kMpssNas && query.message == kMpssGetNasPreference;
+        const bool getPdcConfig = query.service == kMpssPdc;
         if (query.transaction)
             IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
         query.transaction = 0;
         if (setProvision && (!provision || gMpssProvisionAttempted || !gMpssSlot1AidLength)) continue;
+        if (getNasPreference && (!collectPreferences || gMpssNasPreferenceRequested)) continue;
+        if (getPdcConfig && (!collectPreferences || gMpssPdcRequests >= 2)) continue;
         uint8_t mode = kMpssOnline;
         if (setMode && !selectMpssMode(provision, mode)) continue;
         const int remote = qcom_qrtr_find_remote(&gMpssQrtr, query.service);
@@ -1229,9 +1280,19 @@ void queryMpssStatus() {
             request[5] = (uint8_t)(sizeof activation + aidLength);
             memcpy(request + QCOM_QMI_HEADER, activation, sizeof activation);
             memcpy(request + QCOM_QMI_HEADER + sizeof activation, gMpssSlot1Aid, aidLength);
+        } else if (getPdcConfig) {
+            const uint8_t type = gMpssPdcRequests; // Platform (0) then software (1).
+            const uint8_t selection[] = {0x01, 4, 0, type, 0, 0, 0, 0x10, 4, 0, (uint8_t)(type + 1), 0, 0, 0};
+            request[5] = sizeof selection;
+            memcpy(request + QCOM_QMI_HEADER, selection, sizeof selection);
         }
         const uint32_t bytes = QCOM_QMI_HEADER + request[5];
         if (!qcom_qrtr_send_data(&gMpssQrtr, kMpssPort, server.node, server.port, request, bytes)) {
+            if (getNasPreference) gMpssNasPreferenceRequested = true;
+            if (getPdcConfig) {
+                IOLog("HOUJI CELL: PDC selected config query type=%u\n", (unsigned)gMpssPdcRequests);
+                ++gMpssPdcRequests;
+            }
             if (setProvision) {
                 gMpssProvisionAttempted = true;
                 IOLog("HOUJI CELL: UIM slot 1 provisioning requested\n");
