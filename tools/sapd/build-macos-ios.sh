@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build houji on-device sapd (iOS 18.6.2 / 22G100 arm64 + Unicorn 2.1.4 + ipatool v2.7.0)
+# Build houji on-device sapd-ios (arm64 + Unicorn 2.1.4 + ipatool v2.7.0),
+# redwood_anisetted (arm64e + MIT apple-auth + MbedTLS v3.6.2 loopback 127.0.0.1:6969),
 # and libhouji-mescal.dylib (arm64e-apple-ios18.0) on macOS with Xcode 16.4.
 # All Mach-Os are signed with --pagesize 4096 for the native 4K userland ABI.
-# Zero Apple proprietary binaries are packaged in the output directory: sapd fetches
-# and caches the OS X 10.9 SAP assets on-device into /private/var/ngpu/sapd-home.
+# Zero Apple proprietary binaries are packaged in the output directory.
 set -euo pipefail
 
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -33,7 +33,7 @@ chmod -R u+w "$WORK/ipatool"
 mkdir -p "$WORK/ipatool/cmd/sapd"
 cp "$SRC_DIR/main.go" "$WORK/ipatool/cmd/sapd/main.go"
 
-echo "[2/6] Fetching and verifying Unicorn 2.1.4"
+echo "[2/6] Fetching and verifying Unicorn 2.1.4, MbedTLS v3.6.2, and MIT apple-auth"
 UNICORN_ARCHIVE="${UNICORN_TARBALL:-$WORK/unicorn-2.1.4.tar.gz}"
 if [ -z "${UNICORN_TARBALL:-}" ]; then
   curl -fsSL --retry 4 https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz -o "$UNICORN_ARCHIVE"
@@ -42,7 +42,24 @@ echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  $UNICORN
 tar -xzf "$UNICORN_ARCHIVE" -C "$WORK"
 patch -d "$WORK/unicorn-2.1.4" -p1 < "$WORK/ipatool/tools/patches/unicorn-ios.patch"
 
-echo "[3/6] Cross-compiling libunicorn.a for arm64-apple-ios18.0 (x86 target)"
+MBEDTLS_ARCHIVE="${MBEDTLS_TARBALL:-$WORK/mbedtls-3.6.2.tar.gz}"
+if [ -z "${MBEDTLS_TARBALL:-}" ]; then
+  curl -fsSL --retry 4 https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.2.tar.gz -o "$MBEDTLS_ARCHIVE"
+fi
+echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  $MBEDTLS_ARCHIVE" | shasum -a 256 -c -
+tar -xzf "$MBEDTLS_ARCHIVE" -C "$WORK"
+
+AA_SHA="795788e096daab1fe8958edca351c48095213926"
+AA_ARCHIVE="${APPLE_AUTH_TARBALL:-$WORK/apple-auth-$AA_SHA.tar.gz}"
+if [ -z "${APPLE_AUTH_TARBALL:-}" ]; then
+  curl -fsSL --retry 4 "https://github.com/apple-auth/apple-auth/archive/$AA_SHA.tar.gz" -o "$AA_ARCHIVE"
+fi
+echo "fb43feef5311faff9d46ccf2f6956b8ef90077f1e7022f39b72d217a98f58797  $AA_ARCHIVE" | shasum -a 256 -c -
+tar -xzf "$AA_ARCHIVE" -C "$WORK"
+mv "$WORK/apple-auth-$AA_SHA" "$WORK/apple-auth"
+patch -d "$WORK/apple-auth" -p1 < "$SRC_DIR/apple-auth-store-v1-md.patch"
+
+echo "[3/6] Cross-compiling libunicorn.a (arm64), libmbedcrypto.a (arm64e), libapple_auth.a (arm64e)"
 cat > "$WORK/ios-clang" <<WRAP
 #!/bin/sh
 exec xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
@@ -55,7 +72,11 @@ cat > "$WORK/ios-arm64e-clang" <<WRAP
 #!/bin/sh
 exec xcrun --sdk iphoneos clang -target arm64e-apple-ios18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
 WRAP
-chmod +x "$WORK/ios-clang" "$WORK/ios-clang++" "$WORK/ios-arm64e-clang"
+cat > "$WORK/ios-arm64e-clang++" <<WRAP
+#!/bin/sh
+exec xcrun --sdk iphoneos clang++ -target arm64e-apple-ios18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
+WRAP
+chmod +x "$WORK/ios-clang" "$WORK/ios-clang++" "$WORK/ios-arm64e-clang" "$WORK/ios-arm64e-clang++"
 
 cmake -S "$WORK/unicorn-2.1.4" -B "$WORK/build-unicorn-ios" -G Ninja \
   -DCMAKE_SYSTEM_NAME=Darwin \
@@ -72,9 +93,46 @@ cmake -S "$WORK/unicorn-2.1.4" -B "$WORK/build-unicorn-ios" -G Ninja \
   -DUNICORN_INSTALL=OFF
 cmake --build "$WORK/build-unicorn-ios" --parallel "${JOBS:-$(sysctl -n hw.ncpu)}"
 test -f "$WORK/build-unicorn-ios/libunicorn.a"
-ls -lh "$WORK/build-unicorn-ios/libunicorn.a"
 
-echo "[4/6] Cross-compiling sapd-ios (arm64) and libhouji-mescal.dylib (arm64e)"
+mkdir -p "$WORK/install-deps"
+cmake -S "$WORK/mbedtls-3.6.2" -B "$WORK/build-mbedtls" -G Ninja \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT="$SDK" \
+  -DCMAKE_OSX_ARCHITECTURES=arm64e \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  -DCMAKE_C_COMPILER="$WORK/ios-arm64e-clang" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_PROGRAMS=OFF \
+  -DENABLE_TESTING=OFF
+cmake --build "$WORK/build-mbedtls" --parallel "${JOBS:-$(sysctl -n hw.ncpu)}"
+cmake --install "$WORK/build-mbedtls" --prefix "$WORK/install-deps"
+test -f "$WORK/install-deps/lib/libmbedcrypto.a"
+
+cmake -S "$WORK/apple-auth" -B "$WORK/build-apple-auth" -G Ninja \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT="$SDK" \
+  -DCMAKE_OSX_ARCHITECTURES=arm64e \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  -DCMAKE_PREFIX_PATH="$WORK/install-deps" \
+  -DMbedTLS_INCLUDE_DIR="$WORK/install-deps/include" \
+  -DMbedTLS_CRYPTO_LIBRARY="$WORK/install-deps/lib/libmbedcrypto.a" \
+  -DMbedTLS_X509_LIBRARY="$WORK/install-deps/lib/libmbedx509.a" \
+  -DCMAKE_C_COMPILER="$WORK/ios-arm64e-clang" \
+  -DCMAKE_CXX_COMPILER="$WORK/ios-arm64e-clang++" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DAPPLE_AUTH_WITH_CLIENT=OFF \
+  -DAPPLE_AUTH_WITH_CURL=OFF \
+  -DAPPLE_AUTH_WITH_DOWNLOADS=OFF \
+  -DAPPLE_AUTH_BUILD_EXAMPLES=OFF
+cmake --build "$WORK/build-apple-auth" --parallel "${JOBS:-$(sysctl -n hw.ncpu)}"
+cmake --install "$WORK/build-apple-auth" --prefix "$WORK/install-deps"
+test -f "$WORK/install-deps/lib/libapple_auth.a"
+test -f "$WORK/install-deps/include/apple_auth/store_core.hpp"
+
+echo "[4/6] Cross-compiling sapd-ios (arm64), redwood_anisetted (arm64e), libhouji-mescal.dylib (arm64e)"
 (
   cd "$WORK/ipatool"
   CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$WORK/ios-clang" \
@@ -82,53 +140,59 @@ echo "[4/6] Cross-compiling sapd-ios (arm64) and libhouji-mescal.dylib (arm64e)"
     go build -trimpath -ldflags='-s -w' -o "$OUT_DIR/sapd-ios" ./cmd/sapd
 )
 
-"$WORK/ios-arm64e-clang" -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+"$WORK/ios-arm64e-clang++" -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
+  -DAPPLE_AUTH_STATIC_DEFINE \
+  -I"$WORK/install-deps/include" \
+  "$SRC_DIR/redwood_anisetted.mm" \
+  "$WORK/install-deps/lib/libapple_auth.a" \
+  "$WORK/install-deps/lib/libmbedx509.a" \
+  "$WORK/install-deps/lib/libmbedcrypto.a" \
+  -framework Foundation -framework Security \
+  -o "$OUT_DIR/redwood_anisetted"
+
+"$WORK/ios-arm64e-clang" -Os -Wall -Wextra -Werror -fobjc-arc -fblocks -dynamiclib \
   -install_name /System/Library/Extensions/libhouji-mescal.dylib \
-  -framework Foundation -lobjc \
+  -I"$SRC_DIR" \
+  -framework Foundation -framework CoreFoundation -framework Security -lobjc \
   -o "$OUT_DIR/libhouji-mescal.dylib" \
   "$SRC_DIR/inject_mescal.m"
 
 echo "[5/6] Signing with --pagesize 4096 and auditing Mach-O / ARC / CDHashes"
 codesign --force --sign - --pagesize 4096 --entitlements "$SRC_DIR/sapd-ent.plist" --identifier com.houji.sapd "$OUT_DIR/sapd-ios"
+codesign --force --sign - --pagesize 4096 --entitlements "$SRC_DIR/sapd-ent.plist" --identifier com.houji.anisetted "$OUT_DIR/redwood_anisetted"
 codesign --force --sign - --pagesize 4096 --identifier com.houji.mescal "$OUT_DIR/libhouji-mescal.dylib"
 
 codesign --verify --strict "$OUT_DIR/sapd-ios"
+codesign --verify --strict "$OUT_DIR/redwood_anisetted"
 codesign --verify --strict "$OUT_DIR/libhouji-mescal.dylib"
 
 nm -gU "$OUT_DIR/sapd-ios" | grep -q '_uc_version$'
 nm -gU "$OUT_DIR/sapd-ios" | grep -q '_uc_open$'
+! otool -L "$OUT_DIR/redwood_anisetted" | grep -q "PrivateFrameworks"
+! otool -L "$OUT_DIR/libhouji-mescal.dylib" | grep -q "PrivateFrameworks"
 
 # Verify ARC ownership in init-family hooks: must return +1 directly (no objc_autoreleaseReturnValue)
 python3 - "$OUT_DIR/libhouji-mescal.dylib" <<'ARC_PY'
 import subprocess, sys
 out = subprocess.check_output(["otool", "-tV", sys.argv[1]], text=True)
-lines = out.splitlines()
-for fn in ("_new_fp_initLogKey", "_new_fp_initType"):
-    in_fn = False
+for sym in ("_hook_fp_initType:", "_hook_fp_initType2:"):
+    lines = out.splitlines()
+    try:
+        idx = next(i for i, l in enumerate(lines) if l.startswith(sym))
+    except StopIteration:
+        raise SystemExit(f"missing {sym} in otool disassembly")
     body = []
-    for l in lines:
-        if l.startswith(fn + ":"):
-            in_fn = True
-            continue
-        if in_fn:
-            if l and not l[0].isspace() and l.endswith(":"):
-                break
-            body.append(l)
-    if not body:
-        raise SystemExit(f"FAIL: {fn} not found in otool -tV")
+    for l in lines[idx + 1:]:
+        if l and not l[0].isspace() and l.endswith(":"):
+            break
+        body.append(l)
     joined = "\n".join(body)
     if "objc_autoreleaseReturnValue" in joined or "objc_retainAutoreleasedReturnValue" in joined:
-        print(joined)
-        raise SystemExit(f"FAIL: {fn} has ARC ownership mismatch (autorelease/retainAutoreleased)")
-    print(f"  [OK] {fn} ARC audit passed ({len(body)} insns, zero autoreleaseReturnValue)")
+        raise SystemExit(f"BAD ARC ABI in {sym} (would double-release under ARC):\n{joined}")
+    print(f"  [OK] {sym} ARC ABI verified (zero objc_autoreleaseReturnValue)")
 ARC_PY
 
-otool -h "$OUT_DIR/sapd-ios"
-otool -h "$OUT_DIR/libhouji-mescal.dylib"
-otool -l "$OUT_DIR/sapd-ios" | grep -A 6 LC_BUILD_VERSION | head -n 10
-otool -l "$OUT_DIR/libhouji-mescal.dylib" | grep -A 6 LC_BUILD_VERSION | head -n 10
-
-python3 - "$OUT_DIR" <<'PY'
+python3 - "$OUT_DIR" <<'META_PY'
 import hashlib, json, re, struct, subprocess, sys
 from pathlib import Path
 
@@ -144,7 +208,7 @@ def extract_cdhash(path: Path) -> str:
     cs_off = cs_sz = 0
     for _ in range(ncmds):
         cmd, sz = struct.unpack_from("<II", data, off)
-        if cmd == 0x1D:  # LC_CODE_SIGNATURE
+        if cmd == 0x1D:
             cs_off, cs_sz = struct.unpack_from("<II", data, off + 8)
             break
         off += sz
@@ -158,13 +222,13 @@ def extract_cdhash(path: Path) -> str:
     for i in range(sb_cnt):
         btype, boff = struct.unpack_from(">II", sb, 12 + i * 8)
         bmagic, blen = struct.unpack_from(">II", sb, boff)
-        if bmagic == 0xFADE0C02:  # CodeDirectory
+        if bmagic == 0xFADE0C02:
             hash_type = sb[boff + 37]
             page_shift = sb[boff + 39]
             if page_shift != 12:
                 raise SystemExit(f"{path}: expected CodeDirectory pageSize shift 12 (4096 B), got {page_shift}")
             blob = sb[boff:boff + blen]
-            if hash_type == 2:  # SHA-256
+            if hash_type == 2:
                 cd_candidates.append((btype, hashlib.sha256(blob).digest()[:20].hex()))
             elif hash_type == 1:
                 cd_candidates.append((btype, hashlib.sha1(blob).digest()[:20].hex()))
@@ -184,6 +248,7 @@ def extract_cdhash(path: Path) -> str:
 exes = []
 expected = (
     ("sapd-ios", "arm64", "usr-libexec/sapd-ios"),
+    ("redwood_anisetted", "arm64e", "usr-libexec/redwood_anisetted"),
     ("libhouji-mescal.dylib", "arm64e", "addons/libhouji-mescal.dylib"),
 )
 for name, arch, addon_path in expected:
@@ -211,10 +276,12 @@ meta = {
     "ios_target": "ios18.0",
     "ipatool_version": "v2.7.0",
     "unicorn_version": "2.1.4",
+    "mbedtls_version": "v3.6.2",
+    "apple_auth_commit": "795788e096daab1fe8958edca351c48095213926",
     "executables": exes,
 }
 (out_dir / "sapd-cdhashes.json").write_text(json.dumps(meta, indent=2) + "\n")
-PY
+META_PY
 
 if [ "$SELF_TEST" = "1" ]; then
   echo "[6/6] Running detached launchd-cache sig test + live host fpinit /sign self-test"

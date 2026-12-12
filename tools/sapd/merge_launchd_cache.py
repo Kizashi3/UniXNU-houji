@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge com.houji.sapd into a local 22G100 launchd.plist and emit a 4K-paged detached CodeDirectory signature."""
+"""Merge com.houji.sapd and com.houji.anisetted into a local 22G100 launchd.plist and emit a 4K-paged detached CodeDirectory signature."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ from pathlib import Path
 
 DEFAULT_IDENTIFIER = "com.houji.launchd-cache"
 DEFAULT_JOB_KEY = "/System/Library/LaunchDaemons/com.houji.sapd.plist"
+ANISETTED_JOB_KEY = "/System/Library/LaunchDaemons/com.houji.anisetted.plist"
 
 SAPD_JOB = {
     "Label": "com.houji.sapd",
@@ -20,6 +21,28 @@ SAPD_JOB = {
     "EnvironmentVariables": {
         "HOME": "/private/var/ngpu/sapd-home",
         "SAPD_HOME": "/private/var/ngpu/sapd-home",
+    },
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 256,
+        "InactiveHardMemoryLimit": 256,
+        "JetsamMemoryLimit": 256,
+        "JetsamPriority": 100,
+    },
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "ThrottleInterval": 5,
+    "UserName": "root",
+    "ProcessType": "Interactive",
+}
+
+ANISETTED_JOB = {
+    "Label": "com.houji.anisetted",
+    "ProgramArguments": ["/usr/libexec/redwood_anisetted"],
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 128,
+        "InactiveHardMemoryLimit": 128,
+        "JetsamMemoryLimit": 128,
+        "JetsamPriority": 100,
     },
     "RunAtLoad": True,
     "KeepAlive": True,
@@ -41,19 +64,17 @@ def build_detached_signature(data: bytes, identifier: str = DEFAULT_IDENTIFIER) 
     code_limit = len(data)
     n_code = (code_limit + page_size - 1) // page_size
 
-    # Requirements slot (-2): minimal empty RequirementSet (CSMAGIC_REQUIREMENTS = 0xfade0c01)
     req_blob = struct.pack(">III", 0xFADE0C01, 12, 0)
-    # CMS signature wrapper slot (0x10000): empty CSMAGIC_BLOBWRAPPER = 0xfade0b01
     cms_blob = struct.pack(">II", 0xFADE0B01, 8)
 
     ident_bytes = identifier.encode("utf-8") + b"\x00"
-    cd_header_size = 88  # struct CS_CodeDirectory through execSegFlags (v0x20400)
+    cd_header_size = 88
     ident_offset = cd_header_size
     hash_offset = ident_offset + len(ident_bytes) + n_special * hash_size
 
     special_slots = (
-        hashlib.sha256(req_blob).digest()  # slot -2: kSecCodeRequirementsSlot
-        + b"\x00" * hash_size              # slot -1: kSecCodeInfoSlot (absent)
+        hashlib.sha256(req_blob).digest()
+        + b"\x00" * hash_size
     )
     code_hashes = b"".join(
         hashlib.sha256(data[i * page_size : (i + 1) * page_size]).digest()
@@ -63,33 +84,32 @@ def build_detached_signature(data: bytes, identifier: str = DEFAULT_IDENTIFIER) 
     cd_len = hash_offset + len(code_hashes)
     cd_hdr = struct.pack(
         ">IIIIIIIIIBBBBIIIIQQQQ",
-        0xFADE0C02,    # magic = CSMAGIC_CODEDIRECTORY
-        cd_len,        # length
-        version,       # version = 0x20400
-        flags,         # flags = CS_ADHOC
-        hash_offset,   # hashOffset
-        ident_offset,  # identOffset
-        n_special,     # nSpecialSlots
-        n_code,        # nCodeSlots
-        code_limit if code_limit < 0x100000000 else 0,  # codeLimit
-        hash_size,     # hashSize
-        hash_type,     # hashType
-        0,             # platform
-        page_shift,    # pageSize log2
-        0,             # spare2
-        0,             # scatterOffset
-        0,             # teamOffset
-        0,             # spare3
-        code_limit if code_limit >= 0x100000000 else 0,  # codeLimit64
-        0,             # execSegBase
-        0,             # execSegLimit
-        0,             # execSegFlags
+        0xFADE0C02,
+        cd_len,
+        version,
+        flags,
+        hash_offset,
+        ident_offset,
+        n_special,
+        n_code,
+        code_limit if code_limit < 0x100000000 else 0,
+        hash_size,
+        hash_type,
+        0,
+        page_shift,
+        0,
+        0,
+        0,
+        0,
+        code_limit if code_limit >= 0x100000000 else 0,
+        0,
+        0,
+        0,
     )
     assert len(cd_hdr) == cd_header_size
     cd_blob = cd_hdr + ident_bytes + special_slots + code_hashes
     assert len(cd_blob) == cd_len
 
-    # SuperBlob with 3 entries: slot 0 (CodeDirectory), slot 2 (Requirements), slot 0x10000 (CMS)
     count = 3
     index_size = 12 + count * 8
     off0 = index_size
@@ -116,9 +136,11 @@ def merge_plist(src_plist: Path, out_plist: Path, out_sig: Path, out_meta: Path 
     jobs = merged.get("LaunchDaemons")
     if not isinstance(jobs, dict):
         raise SystemExit(f"{src_plist}: missing LaunchDaemons dictionary")
-    if DEFAULT_JOB_KEY in jobs:
-        raise SystemExit(f"{src_plist}: already contains {DEFAULT_JOB_KEY}")
+    for k in (DEFAULT_JOB_KEY, ANISETTED_JOB_KEY):
+        if k in jobs:
+            raise SystemExit(f"{src_plist}: already contains {k}")
     jobs[DEFAULT_JOB_KEY] = SAPD_JOB
+    jobs[ANISETTED_JOB_KEY] = ANISETTED_JOB
     for k, v in original.items():
         if k != "LaunchDaemons" and merged.get(k) != v:
             raise SystemExit("unexpected mutation outside LaunchDaemons")
@@ -140,7 +162,7 @@ def merge_plist(src_plist: Path, out_plist: Path, out_sig: Path, out_meta: Path 
         "cdhash": cdhash,
         "original_jobs": len(original["LaunchDaemons"]),
         "merged_jobs": len(jobs),
-        "added_job": DEFAULT_JOB_KEY,
+        "added_jobs": [DEFAULT_JOB_KEY, ANISETTED_JOB_KEY],
     }
     if out_meta is not None:
         out_meta.write_text(json.dumps(meta, indent=2) + "\n")
@@ -167,7 +189,8 @@ def run_self_test() -> None:
         meta = merge_plist(src, dst, sig, None)
         parsed = plistlib.loads(dst.read_bytes())
         assert parsed["LaunchDaemons"][DEFAULT_JOB_KEY] == SAPD_JOB
-        assert meta["merged_jobs"] == 2
+        assert parsed["LaunchDaemons"][ANISETTED_JOB_KEY] == ANISETTED_JOB
+        assert meta["merged_jobs"] == 3
 
         if platform.system() == "Darwin":
             subprocess.run(["plutil", "-lint", str(dst)], check=True)
@@ -198,7 +221,7 @@ def run_self_test() -> None:
             obj = xpc.xpc_create_from_plist(ctypes.create_string_buffer(raw), len(raw))
             assert obj, "xpc_create_from_plist failed"
             daemons = xpc.xpc_dictionary_get_value(obj, b"LaunchDaemons")
-            assert xpc.xpc_dictionary_get_count(daemons) == 2
+            assert xpc.xpc_dictionary_get_count(daemons) == 3
             xpc.xpc_release(obj)
             print(f"  [OK] merge_launchd_cache Darwin verification passed (cdhash={meta['cdhash']}, Page size=4096)")
         else:

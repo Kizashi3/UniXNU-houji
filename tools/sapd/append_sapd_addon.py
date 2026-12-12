@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append sapd-ios, libhouji-mescal.dylib, and merged launchd.plist/.sig to NGPUADD2 and TrustCache."""
+"""Append sapd-ios, redwood_anisetted, libhouji-mescal.dylib, anisette URL, and merged launchd.plist/.sig to NGPUADD2 and TrustCache."""
 import argparse
 import hashlib
 import json
@@ -78,9 +78,11 @@ def main() -> None:
     parser.add_argument("--in-trust", type=Path, required=True)
     parser.add_argument("--out-trust", type=Path, required=True)
     parser.add_argument("--sapd-ios", type=Path, required=True)
+    parser.add_argument("--anisetted", type=Path, required=True)
     parser.add_argument("--mescal-dylib", type=Path, required=True)
     parser.add_argument("--launchd-plist", type=Path, required=True)
     parser.add_argument("--launchd-sig", type=Path, required=True)
+    parser.add_argument("--anisette-url", default="http://127.0.0.1:6969")
     parser.add_argument("--trust-tool", type=Path, default=Path("/home/yun/houji-ios18-work/UniXNU/scripts/trust-append-module.py"))
     args = parser.parse_args()
 
@@ -91,7 +93,9 @@ def main() -> None:
 
     items = [
         ("usr-libexec/sapd-ios", 0o755, args.sapd_ios.read_bytes()),
+        ("usr-libexec/redwood_anisetted", 0o755, args.anisetted.read_bytes()),
         ("addons/libhouji-mescal.dylib", 0o755, args.mescal_dylib.read_bytes()),
+        ("addons/houji-anisette-url.txt", 0o644, (args.anisette_url.strip() + "\n").encode("utf-8")),
         ("xpc/launchd.plist", 0o644, args.launchd_plist.read_bytes()),
         ("xpc/launchd.plist.sig", 0o644, args.launchd_sig.read_bytes()),
     ]
@@ -111,6 +115,7 @@ def main() -> None:
 
     cdhashes = [
         extract_macho_cdhash(args.sapd_ios),
+        extract_macho_cdhash(args.anisetted),
         extract_macho_cdhash(args.mescal_dylib),
         extract_detached_cdhash(args.launchd_sig),
     ]

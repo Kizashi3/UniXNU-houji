@@ -85,5 +85,6 @@ jobs:
           if-no-files-found: warn
           path: |
             out/houji-sapd/sapd-ios
+            out/houji-sapd/redwood_anisetted
             out/houji-sapd/libhouji-mescal.dylib
             out/houji-sapd/sapd-cdhashes.json
