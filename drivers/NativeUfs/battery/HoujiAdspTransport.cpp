@@ -891,8 +891,11 @@ struct MpssQuery {
 };
 MpssQuery gMpssQueries[] = {
     {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, 0x002f, 0, 0, 0},
-    {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0}
+    {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0},
+    {kMpssDms, 0x002e, 0, 0, 0}
 };
+unsigned gMpssOperatingMode = 255, gMpssOnlineAttempts;
+bool gMpssOnlineAccepted;
 QcomGlink gMpssGlink;
 QcomGlinkChannel *gMpssChannel;
 QcomQrtr gMpssQrtr;
@@ -985,6 +988,11 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
                   (result && size == 4) ? (int)mpssLe16(result + 2) : -1);
             return;
         }
+        if (query.service == kMpssDms && query.message == 0x002e) {
+            gMpssOnlineAccepted = true;
+            IOLog("HOUJI CELL: DMS online request accepted\n");
+            return;
+        }
         const uint8_t *value = qcom_qmi_tlv(&message, query.service == kMpssUim ? 0x10 : 0x01, &size);
         if (!value || !size) {
             IOLog("HOUJI CELL: QMI service=%u msg=0x%x missing status\n", query.service, message.message);
@@ -992,12 +1000,24 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
         }
         switch (query.service) {
         case kMpssDms:
-            IOLog("HOUJI CELL: DMS mode=%u\n", (unsigned)value[0]);
+            gMpssOperatingMode = value[0];
+            {
+                uint32_t reasonBytes=0, restrictionBytes=0;
+                const uint8_t *reason=qcom_qmi_tlv(&message,0x10,&reasonBytes);
+                const uint8_t *restriction=qcom_qmi_tlv(&message,0x11,&restrictionBytes);
+                IOLog("HOUJI CELL: DMS mode=%u offline_reason=%d hardware_restricted=%d\n",
+                      gMpssOperatingMode, (reason && reasonBytes==2)?(int)mpssLe16(reason):-1,
+                      (restriction && restrictionBytes==1)?restriction[0]:-1);
+            }
             break;
         case kMpssUim:
             if (size >= 9)
                 IOLog("HOUJI CELL: UIM slots=%u first_slot_state=%d primary_slot=%u\n", (unsigned)value[8],
                       (value[8] && size >= 10) ? value[9] : -1, (unsigned)value[1]);
+            if (size >= 15 && value[8])
+                IOLog("HOUJI CELL: UIM first_slot apps=%u first_app_type=%d first_app_state=%d\n",
+                      (unsigned)value[14], (value[14] && size>=17)?value[15]:-1,
+                      (value[14] && size>=17)?value[16]:-1);
             break;
         case kMpssNas:
             if (size >= 5 && value[4] <= size - 5) {
@@ -1021,6 +1041,7 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     IOLog("HOUJI CELL: MPSS IPCRTR up=%d\n", up);
     gMpssHead = gMpssQueued = 0;
     gMpssHello = false;
+    gMpssOperatingMode=255;gMpssOnlineAttempts=0;gMpssOnlineAccepted=false;
     for (auto &query : gMpssQueries) query.transaction = 0;
     if (!up) return;
     qcom_qrtr_init(&gMpssQrtr, 1, sendMpssQrtr, nullptr);
@@ -1069,6 +1090,13 @@ void readMpssCrash() {
 
 void queryMpssStatus() {
     for (auto &query : gMpssQueries) {
+        const bool setOnline = query.service == kMpssDms && query.message == 0x002e;
+        if (setOnline) {
+            int enabled=0;
+            if (gMpssOnlineAccepted || gMpssOnlineAttempts>=3 ||
+                (gMpssOperatingMode!=1 && gMpssOperatingMode!=3) ||
+                !PE_parse_boot_argn("houji-cell-online",&enabled,sizeof enabled) || enabled!=1) continue;
+        }
         if (query.transaction)
             IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
         query.transaction = 0;
@@ -1076,11 +1104,17 @@ void queryMpssStatus() {
         if (remote < 0) continue;
         const auto &server = gMpssQrtr.remote[remote];
         if (!++gMpssTxn) ++gMpssTxn;
-        const uint8_t request[QCOM_QMI_HEADER] = {
+        const uint8_t request[QCOM_QMI_HEADER+4] = {
             QCOM_QMI_REQUEST, (uint8_t)gMpssTxn, (uint8_t)(gMpssTxn >> 8),
-            (uint8_t)query.message, (uint8_t)(query.message >> 8), 0, 0
+            (uint8_t)query.message, (uint8_t)(query.message >> 8), (uint8_t)(setOnline?4:0), 0,
+            1, 1, 0, 0
         };
-        if (!qcom_qrtr_send_data(&gMpssQrtr, kMpssPort, server.node, server.port, request, sizeof request)) {
+        const uint32_t bytes=QCOM_QMI_HEADER+(setOnline?4:0);
+        if (!qcom_qrtr_send_data(&gMpssQrtr, kMpssPort, server.node, server.port, request, bytes)) {
+            if (setOnline) {
+                ++gMpssOnlineAttempts;
+                IOLog("HOUJI CELL: DMS online attempt=%u\n",gMpssOnlineAttempts);
+            }
             query.transaction = gMpssTxn;
             query.node = server.node;
             query.port = server.port;
