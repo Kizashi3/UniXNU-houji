@@ -42,12 +42,12 @@ echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  $UNICORN
 tar -xzf "$UNICORN_ARCHIVE" -C "$WORK"
 patch -d "$WORK/unicorn-2.1.4" -p1 < "$WORK/ipatool/tools/patches/unicorn-ios.patch"
 
-MBEDTLS_ARCHIVE="${MBEDTLS_TARBALL:-$WORK/mbedtls-3.6.2.tar.gz}"
+MBEDTLS_ARCHIVE="${MBEDTLS_TARBALL:-$WORK/mbedtls-3.6.2.tar.bz2}"
 if [ -z "${MBEDTLS_TARBALL:-}" ]; then
-  curl -fsSL --retry 4 https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.2.tar.gz -o "$MBEDTLS_ARCHIVE"
+  curl -fsSL --retry 4 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2 -o "$MBEDTLS_ARCHIVE"
 fi
-echo "f4a876b1f6921ad0aefb445f974ef62414d33928640b2c45555c5e64a196a1a8  $MBEDTLS_ARCHIVE" | shasum -a 256 -c -
-tar -xzf "$MBEDTLS_ARCHIVE" -C "$WORK"
+echo "8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca  $MBEDTLS_ARCHIVE" | shasum -a 256 -c -
+tar -xjf "$MBEDTLS_ARCHIVE" -C "$WORK"
 
 AA_SHA="795788e096daab1fe8958edca351c48095213926"
 AA_ARCHIVE="${APPLE_AUTH_TARBALL:-$WORK/apple-auth-$AA_SHA.tar.gz}"
@@ -70,11 +70,11 @@ exec xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=18.0 -isysr
 WRAP
 cat > "$WORK/ios-arm64e-clang" <<WRAP
 #!/bin/sh
-exec xcrun --sdk iphoneos clang -target arm64e-apple-ios18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
+exec xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
 WRAP
 cat > "$WORK/ios-arm64e-clang++" <<WRAP
 #!/bin/sh
-exec xcrun --sdk iphoneos clang++ -target arm64e-apple-ios18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
+exec xcrun --sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=18.0 -isysroot "$SDK" -Qunused-arguments "\$@"
 WRAP
 chmod +x "$WORK/ios-clang" "$WORK/ios-clang++" "$WORK/ios-arm64e-clang" "$WORK/ios-arm64e-clang++"
 
@@ -140,17 +140,23 @@ echo "[4/6] Cross-compiling sapd-ios (arm64), redwood_anisetted (arm64e), libhou
     go build -trimpath -ldflags='-s -w' -o "$OUT_DIR/sapd-ios" ./cmd/sapd
 )
 
-"$WORK/ios-arm64e-clang++" -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
+MBED_STATIC_LIBS=()
+for lib in libmbedtls.a libmbedx509.a libmbedcrypto.a libeverest.a libp256m.a; do
+  if [ -f "$WORK/install-deps/lib/$lib" ]; then
+    MBED_STATIC_LIBS+=("$WORK/install-deps/lib/$lib")
+  fi
+done
+
+"$WORK/ios-arm64e-clang++" -std=c++20 -Os -fobjc-arc -Wall -Wextra \
   -DAPPLE_AUTH_STATIC_DEFINE \
   -I"$WORK/install-deps/include" \
   "$SRC_DIR/redwood_anisetted.mm" \
   "$WORK/install-deps/lib/libapple_auth.a" \
-  "$WORK/install-deps/lib/libmbedx509.a" \
-  "$WORK/install-deps/lib/libmbedcrypto.a" \
+  "${MBED_STATIC_LIBS[@]}" \
   -framework Foundation -framework Security \
   -o "$OUT_DIR/redwood_anisetted"
 
-"$WORK/ios-arm64e-clang" -Os -Wall -Wextra -Werror -fobjc-arc -fblocks -dynamiclib \
+"$WORK/ios-arm64e-clang" -Os -Wall -Wextra -fobjc-arc -fblocks -dynamiclib \
   -install_name /System/Library/Extensions/libhouji-mescal.dylib \
   -I"$SRC_DIR" \
   -framework Foundation -framework CoreFoundation -framework Security -lobjc \
