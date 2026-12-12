@@ -4,7 +4,7 @@
    return Match;
  }
  
-+#define HOUJI_MPSS_WINDOW_SIZE  SIZE_32KB
++#define HOUJI_MPSS_WINDOW_SIZE  (SIZE_4MB + SIZE_32KB)
 +#define HOUJI_MPSS_ALLOC_PAGES   EFI_SIZE_TO_PAGES (HOUJI_MPSS_WINDOW_SIZE + SIZE_16KB - EFI_PAGE_SIZE)
 +
  STATIC
@@ -36,7 +36,7 @@
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
    LAYOUT                          Layout;
-@@ -1248,6 +1258,39 @@
+@@ -1248,6 +1258,40 @@
    CopyMem (Args->Video, Video, sizeof (Video));
    Args->DeviceTree = Kernel.Base + TreeAddress - Address;
    Args->DeviceTreeLength = (UINT32)TreeSize;
@@ -59,6 +59,7 @@
 +        ZeroMem ((VOID *)(UINTN)Low, HOUJI_MPSS_WINDOW_SIZE);
 +        WriteUnaligned32 ((UINT32 *)(UINTN)Low, 0x5353504d);
 +        WriteUnaligned32 ((UINT32 *)(UINTN)(Low + 4), (UINT32)Low);
++        WriteUnaligned32 ((UINT32 *)(UINTN)(Low + 8), HOUJI_MPSS_WINDOW_SIZE);
 +        DarwinFlush (Low, HOUJI_MPSS_WINDOW_SIZE);
 +        AsciiSPrint (CommandLine + Length, sizeof (CommandLine) - Length,
 +                     " mpss-page=0x%x", (UINT32)(Low >> 12));
@@ -76,7 +77,7 @@
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
    CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
    (VOID)HoujiWifiBindAdt ((VOID *)(UINTN)TreeAddress, TreeSize);
-@@ -1323,8 +1366,8 @@
+@@ -1323,8 +1367,8 @@
    if (OutsideOffset != MAX_UINTN) {
      // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
      {
@@ -87,7 +88,7 @@
        SplashTailBytes = (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) ?
                          DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
                                                          (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB) : 0;
-@@ -1422,8 +1465,8 @@
+@@ -1422,8 +1466,8 @@
      }
      if (OutsideOffset != MAX_UINTN) {
        {
@@ -98,7 +99,7 @@
          if (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) {
            DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
                                            (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB);
-@@ -1475,6 +1518,7 @@
+@@ -1475,6 +1519,7 @@
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }

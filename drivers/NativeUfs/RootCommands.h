@@ -38,7 +38,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
 {
   *ocs = 15;
   const uint8_t *command = gHost.virt + kUcdOffset;
-  if ((gFirmwareReadGrant.active || (command[0] == 1 && command[2] == 4)) &&
+  if ((gFirmwareReadGrant.active || (command[0] == 1 && (command[2] == 4 || command[2] == 5))) &&
       !houjiUfsFirmwareCommandAllowed(command, 32, direction, dataBytes, gFirmwareReadGrant)) {
     return kIOReturnNotPermitted;
   }

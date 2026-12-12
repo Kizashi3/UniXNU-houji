@@ -22,7 +22,7 @@ static IOReturn houjiFirmwareTransfer(const HoujiFirmwareReadGrant &grant,uint64
     uint32_t scsi=0;IOLockLock(gHost.lock);
     if(!gHost.ready || gHost.poisoned) {IOLockUnlock(gHost.lock);return kIOReturnNotReady;}
     gFirmwareReadGrant=grant;
-    IOReturn status=hostScsi(4,cdb,blocks?10:6,blocks!=0,blocks*4096,1000000,&scsi);
+    IOReturn status=hostScsi(grant.lun,cdb,blocks?10:6,blocks!=0,blocks*4096,1000000,&scsi);
     if(status==kIOReturnSuccess && blocks)memcpy(to,gHost.virt+kDataOffset,blocks*4096);
     gHoujiModemResult=static_cast<uint32_t>(status);gHoujiModemSense=gRootDiagnostic.sense;
     gFirmwareReadGrant={};
@@ -66,4 +66,34 @@ extern "C" int houji_fw_blocks(int mpss, uint64_t lba,uint32_t blocks,void *to) 
        lba>=selected.blocks || blocks>selected.blocks-lba)return 0;
     const HoujiFirmwareReadGrant grant={2,selected.first,selected.blocks};
     return houjiFirmwareTransfer(grant,selected.first+lba,blocks,to)==kIOReturnSuccess;
+}
+
+// Serialized MPSS worker only. Each modem NV image is copied from its own validated LUN 5 partition.
+// The returned copy is owned by the caller for the duration of the temporary boot.
+extern "C" int houji_nv_snapshot(unsigned index, void **buffer, uint64_t *bytes) {
+    static const char *names[] = {"modemst1","modemst2","fsg","fsc"};
+    if(index>=4 || !buffer || !bytes || !houjiFirmwareReadsEnabled())return EINVAL;
+    *buffer=nullptr;*bytes=0;
+    static uint8_t header[4096],entries[16384],again[4096];
+    const HoujiFirmwareReadGrant metadata={1,0,0,5};
+    if(houjiFirmwareTransfer(metadata,0,0,nullptr)!=kIOReturnSuccess ||
+       houjiFirmwareTransfer(metadata,1,1,header)!=kIOReturnSuccess)return EIO;
+    const uint32_t count=houji_fw_gpt_bytes(header,sizeof header);
+    if(!count || houjiFirmwareTransfer(metadata,2,(count+4095)/4096,entries)!=kIOReturnSuccess)return EIO;
+    HoujiFirmwarePartition part={};
+    if(!houji_fw_gpt_named_partition(header,entries,count,&part,names[index]) ||
+       part.blocks>4096)return EINVAL;
+    if(houjiFirmwareTransfer(metadata,1,1,again)!=kIOReturnSuccess || memcmp(header,again,sizeof header))return EIO;
+    const uint64_t size=part.blocks*4096;
+    void *copy=IOMalloc(size);
+    if(!copy)return ENOMEM;
+    const HoujiFirmwareReadGrant grant={2,part.first,part.blocks,5};
+    for(uint64_t offset=0;offset<part.blocks;){
+        const uint32_t blocks=(part.blocks-offset)>32?32:(uint32_t)(part.blocks-offset);
+        if(houjiFirmwareTransfer(grant,part.first+offset,blocks,(uint8_t *)copy+offset*4096)!=kIOReturnSuccess){
+            IOFree(copy,size);return EIO;
+        }
+        offset+=blocks;
+    }
+    *buffer=copy;*bytes=size;return 0;
 }

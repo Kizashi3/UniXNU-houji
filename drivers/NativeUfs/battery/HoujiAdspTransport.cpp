@@ -28,6 +28,9 @@ int houji_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void houji_fw_close(void *handle);
 }
 
+#include "QcomRmtfs.h"
+extern "C" int houji_nv_snapshot(unsigned, void **, uint64_t *);
+extern "C" bool houji_mpss_rmtfs_unmanaged(uint64_t);
 extern "C" void houji_battery_start(void);
 extern "C" void houji_ufs_checkpoint(const char *,unsigned);
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
@@ -901,6 +904,62 @@ uint16_t gMpssTxn;
 uint64_t gMpssNextQuery;
 bool gMpssHello;
 
+QcomRmtfs gMpssRmtfs = {};
+Window gMpssRmtfsWindow;
+bool gMpssRmtfsReady;
+
+int prepareMpssRmtfs() {
+    if (!gMpssLow.map || rd(gMpssLow, 8) != 0x408000) return -EINVAL;
+    const uint64_t base = gMpssLowBase + 0x8000;
+    if (!houji_mpss_rmtfs_unmanaged(base) || !mapWindow(gMpssRmtfsWindow, base, 0x400000, kIOMapWriteCombineCache))
+        return -ENOMEM;
+    for (unsigned file = 0; file < 4; ++file) {
+        void *data = nullptr;
+        const int rc = houji_nv_snapshot(file, &data, &gMpssRmtfs.bytes[file]);
+        IOLog("HOUJI CELL: NV snapshot index=%u rc=%d bytes=%llu\n", file, rc,
+              (unsigned long long)gMpssRmtfs.bytes[file]);
+        if (rc) return -rc;
+        gMpssRmtfs.image[file] = static_cast<uint8_t *>(data);
+    }
+    auto *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 0xfffffffffffff000ull);
+    if (!buf) return -ENOMEM;
+    if (buf->prepare() != kIOReturnSuccess) {buf->release();return -ENOMEM;}
+    const uint64_t physical = buf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    auto *words = static_cast<uint64_t *>(buf->getBytesNoCopy());
+    if (!physical || !words) {buf->complete();buf->release();return -ENOMEM;}
+    bzero(words,4096);
+    words[0]=base;words[1]=0x400000;
+    words[8]=3;
+    words[16]=(3ull<<32)|3; // HLOS RW
+    words[19]=(3ull<<32)|15; // MSS_MSA RW
+    words[24]=4;words[25]=physical+128;words[26]=48;
+    cleanToPoc(words,256);
+    const uint32_t args=7|(QCOM_SCM_RO<<4)|(QCOM_SCM_RO<<8)|(QCOM_SCM_RO<<12);
+    const ScmResult result=scm(0x16,args,physical,16,physical+64,physical+192,0x0c);
+    IOLog("HOUJI CELL: RMTFS share=%d/%d\n",(int)result.x0,(int)result.x1);
+    if (!scmOk(result)) return -EIO; // Retain PAS-referenced descriptors after a partial operation.
+    buf->complete();buf->release();
+    gMpssRmtfs.shared=reinterpret_cast<volatile uint32_t *>(gMpssRmtfsWindow.va);
+    gMpssRmtfs.physical=(uint32_t)base;
+    gMpssRmtfs.capacity=0x400000;
+    gMpssRmtfsReady=true;
+    return 0;
+}
+
+void receiveMpssRmtfs(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from,
+                      const uint8_t *data, uint32_t length) {
+    if (node != 0 || !gMpssRmtfsReady) return;
+    uint8_t response[32];
+    const uint32_t bytes=qcom_rmtfs_answer(&gMpssRmtfs,data,length,response);
+    if (!bytes) return;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const int rc=qcom_qrtr_send_data(q,port,node,from,response,bytes);
+    if (length>=QCOM_QMI_HEADER && (data[3]!=3 || response[10] || rc))
+        IOLog("HOUJI CELL: RMTFS msg=%u result=%u error=%u send=%d\n",(unsigned)data[3],
+              (unsigned)response[10],(unsigned)response[12],rc);
+}
+
 int sendMpssQrtr(void *, const uint8_t *data, uint32_t length) {
     constexpr unsigned capacity = sizeof gMpssQueue / sizeof gMpssQueue[0];
     if (gMpssQueued == capacity || length > sizeof gMpssQueue[0].data) return -1;
@@ -966,6 +1025,8 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     if (!up) return;
     qcom_qrtr_init(&gMpssQrtr, 1, sendMpssQrtr, nullptr);
     qcom_qrtr_bind(&gMpssQrtr, kMpssPort, receiveMpssReply, nullptr);
+    if (gMpssRmtfsReady)
+        qcom_qrtr_add_service(&gMpssQrtr, 14, 1, 0x4001, receiveMpssRmtfs, nullptr);
     qcom_qrtr_start(&gMpssQrtr);
     gMpssNextQuery = 0;
 }
@@ -1025,6 +1086,8 @@ void queryMpssStatus() {
             query.port = server.port;
         }
     }
+    IOLog("HOUJI CELL: RMTFS sectors read=%llu written=%llu\n",
+          (unsigned long long)gMpssRmtfs.read_sectors,(unsigned long long)gMpssRmtfs.written_sectors);
     IOLog("HOUJI CELL: QRTR node=%u servers=%u dms=%d uim=%d nas=%d wds=%d\n", gMpssQrtr.remote_node,
           gMpssQrtr.remote_count, qcom_qrtr_find_remote(&gMpssQrtr, kMpssDms) >= 0,
           qcom_qrtr_find_remote(&gMpssQrtr, kMpssUim) >= 0, qcom_qrtr_find_remote(&gMpssQrtr, kMpssNas) >= 0,
@@ -1113,6 +1176,12 @@ void startMpss() {
     // Match qcom_q6v5_pas: prepare the DTB in the load phase, then
     // enable proxy rails before authenticating it in the start phase.
     if (!rc) rc = assignMpssPools();
+    int useRmtfs = 0;
+    if (!rc && PE_parse_boot_argn("houji-rmtfs", &useRmtfs, sizeof(useRmtfs)) && useRmtfs == 1) {
+        const int rmtfs = prepareMpssRmtfs();
+        IOLog("HOUJI CELL: RMTFS prepare=%d\n", rmtfs);
+        if (rmtfs) rc=rmtfs;
+    }
     if (!rc) rc = stageMpssImage(dtb, 38, 0x9b000000, 0x80000);
     if (!rc) {
         rc = mpssPower();

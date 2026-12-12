@@ -38,13 +38,14 @@ static inline uint32_t houji_fw_gpt_bytes(const uint8_t *h, size_t bytes) {
        last>=backup || backup-last<=array_blocks)return 0;
     return count*128;
 }
-static inline int houji_fw_gpt_partition(const uint8_t *h, const uint8_t *entries,
-                                        size_t bytes, HoujiFirmwarePartition *out, int mpss) {
+static inline int houji_fw_gpt_named_partition(const uint8_t *h, const uint8_t *entries,
+                                        size_t bytes, HoujiFirmwarePartition *out, const char *name) {
     uint32_t need=houji_fw_gpt_bytes(h,4096);
     if(!need || !entries || !out || bytes!=need ||
        houji_fw_crc32(entries,bytes,0)!=houji_fw_le32(h+88))return 0;
-    const char *name = mpss ? "modemfirmware_a" : "modem_a";
-    const unsigned length = mpss ? sizeof("modemfirmware_a")-1 : sizeof("modem_a")-1;
+    unsigned length=0;
+    while(name && name[length] && length<36)++length;
+    if(!length || length==36)return 0;
     HoujiFirmwarePartition found={0,0};uint32_t selected=0;
     for(uint32_t i=0;i<need/128;i++) {
         const uint8_t *e=entries+i*128;
@@ -70,5 +71,9 @@ static inline int houji_fw_gpt_partition(const uint8_t *h, const uint8_t *entrie
         if(first<found.first+found.blocks && found.first<=last)return 0;
     }
     *out=found;return 1;
+}
+static inline int houji_fw_gpt_partition(const uint8_t *h, const uint8_t *entries,
+                                        size_t bytes, HoujiFirmwarePartition *out, int mpss) {
+    return houji_fw_gpt_named_partition(h,entries,bytes,out,mpss?"modemfirmware_a":"modem_a");
 }
 #endif

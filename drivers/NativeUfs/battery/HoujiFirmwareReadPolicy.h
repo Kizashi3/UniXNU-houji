@@ -2,13 +2,13 @@
 #ifndef HOUJI_FIRMWARE_READ_POLICY_H
 #define HOUJI_FIRMWARE_READ_POLICY_H
 #include <stdint.h>
-struct HoujiFirmwareReadGrant {unsigned active;uint64_t first,blocks;};
+struct HoujiFirmwareReadGrant {unsigned active;uint64_t first,blocks;unsigned lun=4;};
 // A grant exists only under the transport lock for one firmware command.
 // active 1: primary GPT metadata (LBA 1..5) and TEST UNIT READY on LUN 4.
 // active 2: READ(10) wholly inside the already validated firmware range.
 static inline bool houjiUfsFirmwareCommandAllowed(const uint8_t *u,unsigned n,unsigned dir,
     uint32_t bytes,const HoujiFirmwareReadGrant &grant) {
-    if(!u || n<32 || !grant.active || grant.active>2 || u[0]!=1 || u[2]!=4 ||
+    if(!u || n<32 || !grant.active || grant.active>2 || u[0]!=1 || (grant.lun!=4 && grant.lun!=5) || u[2]!=grant.lun ||
        u[3] || u[4] || u[5] || u[6] || u[7] || u[8] || u[9] || u[10] || u[11] ||
        bytes>131072 || (bytes&4095) || u[1]!=(bytes?0x40:0) || dir!=(bytes?2u:0u))return false;
     uint32_t transfer=(uint32_t(u[12])<<24)|(uint32_t(u[13])<<16)|(uint32_t(u[14])<<8)|u[15];
