@@ -160,6 +160,9 @@ def extract_cdhash(path: Path) -> str:
         bmagic, blen = struct.unpack_from(">II", sb, boff)
         if bmagic == 0xFADE0C02:  # CodeDirectory
             hash_type = sb[boff + 37]
+            page_shift = sb[boff + 39]
+            if page_shift != 12:
+                raise SystemExit(f"{path}: expected CodeDirectory pageSize shift 12 (4096 B), got {page_shift}")
             blob = sb[boff:boff + blen]
             if hash_type == 2:  # SHA-256
                 cd_candidates.append((btype, hashlib.sha256(blob).digest()[:20].hex()))
@@ -170,7 +173,7 @@ def extract_cdhash(path: Path) -> str:
     cd_candidates.sort(key=lambda x: x[0])
     cdhash = cd_candidates[0][1]
 
-    cs_out = subprocess.check_output(["codesign", "-dvvv", str(path)], stderr=subprocess.STDOUT, text=True)
+    cs_out = subprocess.check_output(["codesign", "--display", "--verbose=4", str(path)], stderr=subprocess.STDOUT, text=True)
     if not re.search(r"^Page size=4096$", cs_out, re.M):
         raise SystemExit(f"{path}: expected Page size=4096:\n{cs_out}")
     m = re.search(r"CDHash=([0-9a-fA-F]{40})", cs_out)
