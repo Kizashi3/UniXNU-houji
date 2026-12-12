@@ -50,6 +50,8 @@ constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 constexpr uint64_t kAdspBase = 0x9df00000, kAdspSize = 0x4680000, kDtbBase = 0x9de80000, kDtbSize = 0x80000;
 constexpr uint64_t kIpaFirmwareBase = 0x9b090000, kIpaFirmwareSize = 0xa000;
+constexpr uint64_t kIpaGsiBase = 0x03e04000, kIpaGsiApRegisters = 0x25000;
+constexpr uint64_t kIpaConfigBase = 0x03e00000 + 0x140000;
 constexpr uint32_t kPasIpa = 15;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
@@ -894,8 +896,40 @@ int voteIpaClock() {
     return submitProxyVotes(&resource.address, &command, 1);
 }
 
-// Firmware readiness only. GSI DMA, endpoint setup and the QMI handshake run in later stages.
-int probeIpaFirmware() {
+int readIpaLayout() {
+    // AP execution environment. Read the GSI v5.5 status before accessing its parameters.
+    Window gsi = {};
+    if (!mapWindow(gsi, kIpaGsiBase + kIpaGsiApRegisters, 0x1000)) return -ENOMEM;
+    uint32_t status = rd(gsi, 0);
+    for (unsigned attempt = 0; attempt < 20 && !(status & 1u); ++attempt) {
+        IOSleep(5);
+        status = rd(gsi, 0);
+    }
+    if (status == UINT32_MAX || !(status & 1u)) {
+        unmap(gsi);
+        IOLog("HOUJI IPA: GSI AP status=0x%x\n", status);
+        return -EIO;
+    }
+    const uint32_t channelParam = rd(gsi, 0x40), eventParam = rd(gsi, 0x50);
+    unmap(gsi);
+    IOLog("HOUJI IPA: GSI AP status=0x%x channels=%u events=%u\n",
+          status, channelParam & 0xff, eventParam & 0xff);
+
+    // Houji uses a separate IPA configuration base at wrapper + 0x140000.
+    Window config = {};
+    if (!mapWindow(config, kIpaConfigBase, 0x1000)) return -ENOMEM;
+    const uint32_t version = rd(config, 0x44), shared = rd(config, 0x5c);
+    unmap(config);
+    IOLog("HOUJI IPA: version=0x%x SRAM restricted=0x%x size=0x%x\n",
+          version, (shared >> 16) * 8, (shared & 0xffff) * 8);
+    if (!version || version == UINT32_MAX || shared == UINT32_MAX ||
+        channelParam == UINT32_MAX || eventParam == UINT32_MAX ||
+        !(shared & 0xffff) || !(channelParam & 0xff) || !(eventParam & 0xff)) return -EIO;
+    return 0;
+}
+
+// Firmware readiness only. Endpoints, GSI DMA and the IPA QMI handshake are separate.
+int probeIpaFirmware(bool readLayout) {
     if (!gMpssLowBase || !houji_ipa_unmanaged()) return -EINVAL;
     const ScmResult supported = scm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), kPasIpa, 0, 0);
     IOLog("HOUJI IPA: PAS support=%d/%d\n", (int)supported.x0, (int)supported.x1);
@@ -908,6 +942,7 @@ int probeIpaFirmware() {
     if (!rc) rc = stageMpssImage(ipa, kPasIpa, kIpaFirmwareBase, kIpaFirmwareSize);
     if (!rc) rc = resetMpssImage(kPasIpa);
     release(ipa);
+    if (!rc && readLayout) IOLog("HOUJI IPA: layout_probe_rc=%d\n", readIpaLayout());
     return rc;
 }
 
@@ -1487,7 +1522,7 @@ void startMpss() {
     if (!PE_parse_boot_argn("houji-autoreboot", &timeout, sizeof(timeout)) ||
         timeout < 60 || timeout > 240 || houji_mpss_unmanaged() != 0x1f) return;
     int low = 0, ipa = 0;
-    gIpaProbeEnabled = PE_parse_boot_argn("houji-ipa-probe", &ipa, sizeof ipa) && ipa == 1;
+    gIpaProbeEnabled = PE_parse_boot_argn("houji-ipa-probe", &ipa, sizeof ipa) && (ipa == 1 || ipa == 2);
     if (PE_parse_boot_argn("houji-mpss-low", &low, sizeof(low)) && low == 1) {
         const int mapped = mapMpssMetadata();
         IOLog("HOUJI MPSS: low_map_rc=%d\n", mapped);
@@ -1512,7 +1547,7 @@ void startMpss() {
         rc = mpssPower();
         IOLog("HOUJI MPSS: power_rc=%d\n", rc);
     }
-    if (!rc && gIpaProbeEnabled) IOLog("HOUJI IPA: firmware_probe_rc=%d\n", probeIpaFirmware());
+    if (!rc && gIpaProbeEnabled) IOLog("HOUJI IPA: firmware_probe_rc=%d\n", probeIpaFirmware(ipa == 2));
     if (!rc) rc = resetMpssImage(38);
     if (!rc) rc = stageMpssImage(modem, 4, 0x8bc00000, 0xf400000);
     if (!rc) {
