@@ -2155,7 +2155,8 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 		return false;
 	}
 	return strcmp(proc, "Preferences") == 0 ||
-	       strcmp(proc, "appleaccountd") == 0;
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "accountsd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -3159,8 +3160,7 @@ rw_log(const char *fmt, ...)
 	if (g_is_appstored) {
 		rw_log_tee_appstored(line, (size_t)n);
 	}
-	if (g_is_akd || g_is_accountsd || g_is_appleaccountd || g_is_preferences ||
-	    g_is_mad || g_is_cdpd || g_is_appstored) {
+	if (g_is_preferences) {
 		rw_log_tee_console(line, (size_t)n);
 	}
 }
@@ -6042,6 +6042,117 @@ rw_anisette_configured_url(void)
 	return nil;
 }
 
+typedef enum {
+	RW_DEV_ID_UDID = 1,
+	RW_DEV_ID_SERIAL = 2,
+	RW_DEV_ID_MLB = 3,
+} rw_dev_id_field_t;
+
+static pthread_mutex_t g_houji_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	bool ready;
+	int64_t next_retry_ms;
+	char udid[48];
+	char serial[32];
+	char mlb[48];
+} g_houji_id_cache;
+static _Thread_local int t_in_houji_id_fetch = 0;
+
+static void
+rw_cache_houji_id_from_dict(NSDictionary *dict)
+{
+	if (![dict isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	id u = dict[@"houji_udid"];
+	id s = dict[@"houji_serial"];
+	id m = dict[@"houji_mlb"];
+	if (![u isKindOfClass:[NSString class]] || [(NSString *)u length] == 0 ||
+	    ![s isKindOfClass:[NSString class]] || [(NSString *)s length] == 0 ||
+	    ![m isKindOfClass:[NSString class]] || [(NSString *)m length] == 0) {
+		return;
+	}
+	const char *us = ((NSString *)u).UTF8String;
+	const char *ss = ((NSString *)s).UTF8String;
+	const char *ms = ((NSString *)m).UTF8String;
+	if (us == NULL || ss == NULL || ms == NULL) {
+		return;
+	}
+	if (strlen(us) >= sizeof(g_houji_id_cache.udid) ||
+	    strlen(ss) >= sizeof(g_houji_id_cache.serial) ||
+	    strlen(ms) >= sizeof(g_houji_id_cache.mlb)) {
+		return;
+	}
+	pthread_mutex_lock(&g_houji_id_mu);
+	strlcpy(g_houji_id_cache.udid, us, sizeof(g_houji_id_cache.udid));
+	strlcpy(g_houji_id_cache.serial, ss, sizeof(g_houji_id_cache.serial));
+	strlcpy(g_houji_id_cache.mlb, ms, sizeof(g_houji_id_cache.mlb));
+	g_houji_id_cache.ready = true;
+	g_houji_id_cache.next_retry_ms = 0LL;
+	pthread_mutex_unlock(&g_houji_id_mu);
+}
+
+static NSString *
+rw_copy_cached_houji_id_locked(rw_dev_id_field_t field)
+{
+	if (!g_houji_id_cache.ready) {
+		return nil;
+	}
+	const char *src = NULL;
+	switch (field) {
+	case RW_DEV_ID_UDID:   src = g_houji_id_cache.udid; break;
+	case RW_DEV_ID_SERIAL: src = g_houji_id_cache.serial; break;
+	case RW_DEV_ID_MLB:    src = g_houji_id_cache.mlb; break;
+	}
+	return (src != NULL && src[0] != '\0') ? [NSString stringWithUTF8String:src] : nil;
+}
+
+static NSString *
+rw_copy_houji_id_field(rw_dev_id_field_t field)
+{
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr == nil || !rw_proc_wants_baa_hooks(g_proc)) {
+		return nil;
+	}
+	pthread_mutex_lock(&g_houji_id_mu);
+	NSString *cached = rw_copy_cached_houji_id_locked(field);
+	if (cached != nil) {
+		pthread_mutex_unlock(&g_houji_id_mu);
+		return cached;
+	}
+	int64_t now_ms = rw_monotonic_ms();
+	bool skip = (t_in_houji_id_fetch > 0 || t_in_anisette_fetch > 0 ||
+	    now_ms < g_houji_id_cache.next_retry_ms);
+	pthread_mutex_unlock(&g_houji_id_mu);
+	if (skip) {
+		return nil;
+	}
+	NSURL *baseUrl = [NSURL URLWithString:baseStr];
+	NSURL *idUrl = (baseUrl != nil) ? [NSURL URLWithString:@"/id" relativeToURL:baseUrl].absoluteURL : nil;
+	if (idUrl == nil) {
+		return nil;
+	}
+	t_in_houji_id_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:idUrl];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+	long st = 0;
+	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 3, 16384u, &st, NULL);
+	t_in_houji_id_fetch--;
+	if (st == 200 && respData != nil) {
+		id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+		rw_cache_houji_id_from_dict(parsed);
+	}
+	pthread_mutex_lock(&g_houji_id_mu);
+	NSString *res = rw_copy_cached_houji_id_locked(field);
+	if (res == nil) {
+		g_houji_id_cache.next_retry_ms = rw_monotonic_ms() + 500LL;
+	}
+	pthread_mutex_unlock(&g_houji_id_mu);
+	return res;
+}
+
 static NSDictionary *
 rw_fetch_anisette_headers(void)
 {
@@ -6113,6 +6224,7 @@ rw_fetch_anisette_headers(void)
 	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
 		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)RW_ANISETTE_DEFAULT_RINFO];
 	}
+	rw_cache_houji_id_from_dict(dict);
 	return out;
 }
 
@@ -6282,6 +6394,273 @@ hook_ak_device_strong_id(id self, SEL _cmd)
 	}
 	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_device_strong_id, __ATOMIC_ACQUIRE);
 	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static uint32_t g_akdev_vm_log_cnt = 0;
+static uint32_t g_akdev_id_log_cnt = 0;
+static BOOL (*orig_ak_device_is_vm)(id, SEL);
+static NSString *(*orig_ak_device_udid)(id, SEL);
+static NSString *(*orig_ak_device_prov_udid)(id, SEL);
+static NSString *(*orig_ak_device_serial)(id, SEL);
+static NSString *(*orig_ak_device_mlb)(id, SEL);
+static NSString *(*orig_ak_device_model_number)(id, SEL);
+
+static BOOL
+hook_ak_device_is_vm(id self, SEL _cmd)
+{
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		if (g_store_verbose && __atomic_fetch_add(&g_akdev_vm_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKDevice.isVirtualMachine -> NO\n", g_proc);
+		}
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_device_is_vm, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static NSString *
+rw_ak_device_id_getter(id self, SEL _cmd, NSString *(*orig_fn)(id, SEL),
+    rw_dev_id_field_t field, const char *label)
+{
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		NSString *val = rw_copy_houji_id_field(field);
+		if (val != nil && val.length > 0) {
+			if (g_store_verbose && __atomic_fetch_add(&g_akdev_id_log_cnt, 1, __ATOMIC_RELAXED) < 6) {
+				rw_log("redwood_store[%s]: AKDevice.%s -> anisette identity (len=%lu)\n",
+				    g_proc, label, (unsigned long)val.length);
+			}
+			return val;
+		}
+	}
+	return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+}
+
+static NSString *
+hook_ak_device_udid(id self, SEL _cmd)
+{
+	return rw_ak_device_id_getter(self, _cmd,
+	    __atomic_load_n(&orig_ak_device_udid, __ATOMIC_ACQUIRE), RW_DEV_ID_UDID, "uniqueDeviceIdentifier");
+}
+
+static NSString *
+hook_ak_device_prov_udid(id self, SEL _cmd)
+{
+	return rw_ak_device_id_getter(self, _cmd,
+	    __atomic_load_n(&orig_ak_device_prov_udid, __ATOMIC_ACQUIRE), RW_DEV_ID_UDID, "provisioningDeviceIdentifier");
+}
+
+static NSString *
+hook_ak_device_serial(id self, SEL _cmd)
+{
+	return rw_ak_device_id_getter(self, _cmd,
+	    __atomic_load_n(&orig_ak_device_serial, __ATOMIC_ACQUIRE), RW_DEV_ID_SERIAL, "serialNumber");
+}
+
+static NSString *
+hook_ak_device_mlb(id self, SEL _cmd)
+{
+	return rw_ak_device_id_getter(self, _cmd,
+	    __atomic_load_n(&orig_ak_device_mlb, __ATOMIC_ACQUIRE), RW_DEV_ID_MLB, "MLBSerialNumber");
+}
+
+static NSString *
+hook_ak_device_model_number(id self, SEL _cmd)
+{
+	NSString *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_device_model_number, __ATOMIC_ACQUIRE);
+	NSString *orig = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if ([orig isKindOfClass:[NSString class]] && orig.length > 0) {
+		return orig;
+	}
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		return @"MQ0E3";
+	}
+	return orig;
+}
+
+/* akd opt-in redacted request/error diagnostics (zero PII/secrets) */
+static uint32_t g_akd_sign_diag_cnt = 0;
+static uint32_t g_akd_err_diag_cnt = 0;
+static void (*orig_ak_load_del_sign)(id, SEL, id);
+static BOOL (*orig_ak_url_prov_sign)(id, SEL, id, NSError * __autoreleasing *);
+static NSError *(*orig_ak_url_prov_err_dict)(id, SEL, id);
+static NSDictionary *(*orig_ak_srp_server_data)(id, SEL);
+
+static void
+rw_sanitize_err_str(id obj, char *buf, size_t cap)
+{
+	if (buf == NULL || cap == 0u) return;
+	buf[0] = '\0';
+	NSString *s = nil;
+	if ([obj isKindOfClass:[NSString class]]) {
+		s = (NSString *)obj;
+	} else if ([obj isKindOfClass:[NSNumber class]]) {
+		s = [(NSNumber *)obj stringValue];
+	}
+	if (s == nil || s.length == 0 || s.UTF8String == NULL) {
+		strlcpy(buf, "-", cap);
+		return;
+	}
+	const char *raw = s.UTF8String;
+	if (strchr(raw, '@') != NULL) {
+		strlcpy(buf, "<redacted-email>", cap);
+		return;
+	}
+	size_t j = 0u;
+	for (size_t i = 0u; raw[i] != '\0' && j + 1u < cap; i++) {
+		unsigned char ch = (unsigned char)raw[i];
+		if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '"') {
+			buf[j++] = ' ';
+		} else if (ch >= 0x20u && ch < 0x7fu) {
+			buf[j++] = (char)ch;
+		}
+	}
+	buf[j] = '\0';
+	if (j == 0u) strlcpy(buf, "-", cap);
+}
+
+static void
+rw_log_akd_req_summary(const char *who, id reqObj)
+{
+	if (!g_is_akd || rw_anisette_configured_url() == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return;
+	}
+	NSURLRequest *req = (NSURLRequest *)reqObj;
+	NSURL *u = req.URL;
+	NSString *host = u.host;
+	if (![host isKindOfClass:[NSString class]] || host.length == 0) {
+		return;
+	}
+	NSString *lhost = host.lowercaseString;
+	if (![lhost containsString:@"apple.com"] && ![lhost containsString:@"icloud.com"]) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_akd_sign_diag_cnt, 1, __ATOMIC_RELAXED) >= 48u) {
+		return;
+	}
+	NSDictionary *hf = req.allHTTPHeaderFields;
+	NSString *udid = hf[@"X-Mme-Device-Id"];
+	char udid_tag[32] = "none";
+	if ([udid isKindOfClass:[NSString class]] && udid.length > 0) {
+		if ([udid hasPrefix:@"ffffffff"]) {
+			snprintf(udid_tag, sizeof(udid_tag), "ffff(%lu)", (unsigned long)udid.length);
+		} else if ([udid hasPrefix:@"00008120-"]) {
+			snprintf(udid_tag, sizeof(udid_tag), "8120(%lu)", (unsigned long)udid.length);
+		} else {
+			snprintf(udid_tag, sizeof(udid_tag), "other(%lu)", (unsigned long)udid.length);
+		}
+	}
+	NSString *srl = hf[@"X-Apple-I-SRL-NO"];
+	NSString *mlb = hf[@"X-Apple-I-MLB"];
+	NSString *md = hf[@"X-Apple-I-MD"];
+	NSString *mdm = hf[@"X-Apple-I-MD-M"];
+	NSString *rinfo = hf[@"X-Apple-I-MD-RINFO"];
+	NSString *lu = hf[@"X-Apple-I-MD-LU"];
+	NSString *ci = hf[@"X-MMe-Client-Info"];
+	NSString *ct = hf[@"X-Apple-I-Client-Time"];
+	NSString *nase = hf[@"X-MMe-Nas-E"];
+	NSString *nasq = hf[@"X-Mme-Nas-Qualify"];
+	unsigned baa_cnt = 0u;
+	for (id k in hf) {
+		if ([k isKindOfClass:[NSString class]] &&
+		    [[(NSString *)k lowercaseString] hasPrefix:@"x-apple-baa"]) {
+			baa_cnt++;
+		}
+	}
+	char rinfo_buf[24] = "-";
+	const char *rs = [rinfo isKindOfClass:[NSString class]] ? rinfo.UTF8String : NULL;
+	if (rs != NULL && rs[0] != '\0') {
+		bool digits = true;
+		for (size_t i = 0u; rs[i] != '\0'; i++) {
+			if (rs[i] < '0' || rs[i] > '9') { digits = false; break; }
+		}
+		strlcpy(rinfo_buf, digits ? rs : "non-num", sizeof(rinfo_buf));
+	}
+	NSString *path = u.path ?: @"/";
+	rw_log("redwood_store[akd]: %s %s%s udid=%s srl=%lu mlb=%lu md=%lu mdm=%lu rinfo=%s lu=%lu ci=%lu(iph=%d) ct=%lu nase=%d nasq=%d baa=%u\n",
+	    who, host.UTF8String ?: "-", path.UTF8String ?: "/",
+	    udid_tag,
+	    [srl isKindOfClass:[NSString class]] ? (unsigned long)srl.length : 0UL,
+	    [mlb isKindOfClass:[NSString class]] ? (unsigned long)mlb.length : 0UL,
+	    [md isKindOfClass:[NSString class]] ? (unsigned long)md.length : 0UL,
+	    [mdm isKindOfClass:[NSString class]] ? (unsigned long)mdm.length : 0UL,
+	    rinfo_buf,
+	    [lu isKindOfClass:[NSString class]] ? (unsigned long)lu.length : 0UL,
+	    [ci isKindOfClass:[NSString class]] ? (unsigned long)ci.length : 0UL,
+	    ([ci isKindOfClass:[NSString class]] && [ci containsString:@"<iPhone"]) ? 1 : 0,
+	    [ct isKindOfClass:[NSString class]] ? (unsigned long)ct.length : 0UL,
+	    nase != nil ? 1 : 0,
+	    nasq != nil ? 1 : 0,
+	    baa_cnt);
+}
+
+static void
+rw_log_akd_status_dict(const char *tag, NSDictionary *dict, NSError *retErr)
+{
+	if (!g_is_akd || rw_anisette_configured_url() == nil || ![dict isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	id stObj = dict[@"Status"];
+	bool has_status = [stObj isKindOfClass:[NSDictionary class]];
+	NSDictionary *st = has_status ? (NSDictionary *)stObj : dict;
+	id ecObj = st[@"ec"];
+	id emObj = st[@"em"];
+	id edObj = st[@"ed"];
+	if (!has_status && ecObj == nil && emObj == nil && edObj == nil && retErr == nil) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_akd_err_diag_cnt, 1, __ATOMIC_RELAXED) >= 48u) {
+		return;
+	}
+	char ec_buf[32], em_buf[160], ed_buf[96];
+	rw_sanitize_err_str(ecObj, ec_buf, sizeof(ec_buf));
+	rw_sanitize_err_str(emObj, em_buf, sizeof(em_buf));
+	rw_sanitize_err_str(edObj, ed_buf, sizeof(ed_buf));
+	const char *edom = (retErr != nil && retErr.domain.UTF8String != NULL) ? retErr.domain.UTF8String : "none";
+	long ecode = retErr != nil ? (long)retErr.code : 0L;
+	rw_log("redwood_store[akd]: %s keys=%lu has_status=%d ec=%s em=\"%s\" ed=\"%s\" err=%s:%ld\n",
+	    tag, (unsigned long)dict.count, has_status ? 1 : 0, ec_buf, em_buf, ed_buf, edom, ecode);
+}
+
+static void
+hook_ak_load_del_sign(id self, SEL _cmd, id req)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ak_load_del_sign, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, req);
+	}
+	rw_log_akd_req_summary("loadDelSign", req);
+}
+
+static BOOL
+hook_ak_url_prov_sign(id self, SEL _cmd, id req, NSError * __autoreleasing *error_out)
+{
+	BOOL (*orig_fn)(id, SEL, id, NSError * __autoreleasing *) =
+	    __atomic_load_n(&orig_ak_url_prov_sign, __ATOMIC_ACQUIRE);
+	BOOL ok = orig_fn != NULL ? orig_fn(self, _cmd, req, error_out) : NO;
+	rw_log_akd_req_summary(ok ? "urlProvSignOK" : "urlProvSignFAIL", req);
+	return ok;
+}
+
+static NSError *
+hook_ak_url_prov_err_dict(id self, SEL _cmd, id dict)
+{
+	NSError *(*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ak_url_prov_err_dict, __ATOMIC_ACQUIRE);
+	NSError *err = orig_fn != NULL ? orig_fn(self, _cmd, dict) : nil;
+	if ([dict isKindOfClass:[NSDictionary class]]) {
+		rw_log_akd_status_dict("errFromRespDict", (NSDictionary *)dict, err);
+	}
+	return err;
+}
+
+static NSDictionary *
+hook_ak_srp_server_data(id self, SEL _cmd)
+{
+	NSDictionary *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_srp_server_data, __ATOMIC_ACQUIRE);
+	NSDictionary *spd = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if ([spd isKindOfClass:[NSDictionary class]]) {
+		rw_log_akd_status_dict("srpServerData", spd, nil);
+	}
+	return spd;
 }
 
 static bool
@@ -8445,6 +8824,20 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		return;
 	}
 
+	if (!conf.bridge_enabled && rw_anisette_configured_url() != nil) {
+		if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("redwood_store[%s]: AAAbsintheSigner skip local Absinthe (in_len=%zu)\n",
+			    g_proc, in_len);
+		}
+		if (completion != nil) {
+			void (^cb)(NSData *, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(nil, nil);
+			});
+		}
+		return;
+	}
+
 	if (diag && completion != nil && orig_fn != NULL) {
 		void (^orig_cb)(NSData *, NSError *) = [completion copy];
 		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
@@ -8562,6 +8955,9 @@ install_anisette_hooks(void)
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+	static bool done_akd_diag_ld = false;
+	static bool done_akd_diag_up = false;
+	static bool done_akd_diag_srp = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -8587,11 +8983,25 @@ install_anisette_hooks(void)
 		}
 		if (!done_baa_dev && objc_getClass("AKDevice") != Nil) {
 			done_baa_dev = true;
-			if (rw_hook_method("AKDevice", "isStrongDeviceIdentitySupported",
-			        false, (IMP)hook_ak_device_strong_id, (IMP *)&orig_ak_device_strong_id)) {
-				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+			int dcnt = 0;
+			dcnt += rw_hook_method("AKDevice", "isStrongDeviceIdentitySupported",
+			    false, (IMP)hook_ak_device_strong_id, (IMP *)&orig_ak_device_strong_id) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "isVirtualMachine",
+			    false, (IMP)hook_ak_device_is_vm, (IMP *)&orig_ak_device_is_vm) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "uniqueDeviceIdentifier",
+			    false, (IMP)hook_ak_device_udid, (IMP *)&orig_ak_device_udid) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "provisioningDeviceIdentifier",
+			    false, (IMP)hook_ak_device_prov_udid, (IMP *)&orig_ak_device_prov_udid) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "serialNumber",
+			    false, (IMP)hook_ak_device_serial, (IMP *)&orig_ak_device_serial) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "MLBSerialNumber",
+			    false, (IMP)hook_ak_device_mlb, (IMP *)&orig_ak_device_mlb) ? 1 : 0;
+			dcnt += rw_hook_method("AKDevice", "modelNumber",
+			    false, (IMP)hook_ak_device_model_number, (IMP *)&orig_ak_device_model_number) ? 1 : 0;
+			if (dcnt > 0) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, dcnt);
 				if (g_store_verbose) {
-					rw_log("redwood_store[%s]: AKDevice isStrongDeviceIdentitySupported->NO armed\n", g_proc);
+					rw_log("redwood_store[%s]: AKDevice BAA+nonVM+identity hooks armed (%d)\n", g_proc, dcnt);
 				}
 			}
 		}
@@ -8697,6 +9107,29 @@ install_anisette_hooks(void)
 					rw_log("redwood_store[%s]: AAURLSessionContext opt-in Absinthe skip armed\n", g_proc);
 				}
 			}
+		}
+	}
+	if (g_is_akd) {
+		int diag_cnt = 0;
+		if (!done_akd_diag_ld && objc_getClass("AKAppleIDServerResourceLoadDelegate") != Nil) {
+			done_akd_diag_ld = true;
+			diag_cnt += rw_hook_method("AKAppleIDServerResourceLoadDelegate", "_signRequest:",
+			    false, (IMP)hook_ak_load_del_sign, (IMP *)&orig_ak_load_del_sign) ? 1 : 0;
+		}
+		if (!done_akd_diag_up && objc_getClass("AKURLRequestProviderImpl") != Nil) {
+			done_akd_diag_up = true;
+			diag_cnt += rw_hook_method("AKURLRequestProviderImpl", "signRequest:error:",
+			    false, (IMP)hook_ak_url_prov_sign, (IMP *)&orig_ak_url_prov_sign) ? 1 : 0;
+			diag_cnt += rw_hook_method("AKURLRequestProviderImpl", "_errorFromResponseDictionary:",
+			    false, (IMP)hook_ak_url_prov_err_dict, (IMP *)&orig_ak_url_prov_err_dict) ? 1 : 0;
+		}
+		if (!done_akd_diag_srp && objc_getClass("AKSRPContext") != Nil) {
+			done_akd_diag_srp = true;
+			diag_cnt += rw_hook_method("AKSRPContext", "serverProvidedData",
+			    false, (IMP)hook_ak_srp_server_data, (IMP *)&orig_ak_srp_server_data) ? 1 : 0;
+		}
+		if (g_store_verbose && diag_cnt > 0) {
+			rw_log("redwood_store[akd]: AuthKit/SRP redacted diagnostics armed (%d)\n", diag_cnt);
 		}
 	}
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {

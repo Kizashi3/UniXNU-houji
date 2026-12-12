@@ -1441,6 +1441,7 @@ struct AnisetteState {
 	std::string local_user_hash;
 	std::string store_guid;
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
+	int64_t provision_ts = 0LL;
 	std::unique_ptr<apple_auth::Profile> profile;
 	std::unique_ptr<apple_auth::Profile> store_profile;
 	std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles;
@@ -1486,6 +1487,40 @@ struct AnisetteState {
 		}
 	}
 
+	std::string houji_udid_locked(void) const {
+		if (local_user_hash.empty()) return "";
+		std::string tail;
+		tail.reserve(14u);
+		for (size_t i = 0u; i < 14u; i++) {
+			char ch = local_user_hash[i % local_user_hash.size()];
+			if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+			tail.push_back(ch);
+		}
+		return std::string("00008120-00") + tail;
+	}
+
+	std::string houji_serial_locked(void) const {
+		if (local_user_hash.empty()) return "";
+		static const char kAlpha[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+		std::string s = "F2L";
+		s.reserve(12u);
+		for (size_t i = 0u; i < 9u; i++) {
+			size_t idx = (14u + i * 2u) % local_user_hash.size();
+			unsigned v = (unsigned)(unsigned char)local_user_hash[idx];
+			if (idx + 1u < local_user_hash.size()) {
+				v = (v * 31u) ^ (unsigned)(unsigned char)local_user_hash[idx + 1u];
+			}
+			s.push_back(kAlpha[v % (sizeof(kAlpha) - 1u)]);
+		}
+		return s;
+	}
+
+	std::string houji_mlb_locked(void) const {
+		std::string ser = houji_serial_locked();
+		if (ser.empty()) return "";
+		return ser + "MLB00";
+	}
+
 	bool save_meta_locked(void) const {
 		NSDictionary *d = @{
 			@"hw_hex": rw_safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
@@ -1493,6 +1528,7 @@ struct AnisetteState {
 			@"local_user_hash": rw_safe_nsstr(local_user_hash.c_str(), @""),
 			@"store_guid": rw_safe_nsstr(store_guid.c_str(), @""),
 			@"rinfo": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
+			@"provision_ts": @(provision_ts),
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 		if (!json.length) return false;
@@ -1527,6 +1563,8 @@ struct AnisetteState {
 		if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
 			routing_info = ri.UTF8String;
 		}
+		id pts = d[@"provision_ts"];
+		provision_ts = [pts isKindOfClass:[NSNumber class]] ? [pts longLongValue] : 0LL;
 
 		std::vector<uint8_t> pb;
 		if (read_whole_file(prof_path(), pb, 65536u)) {
@@ -1559,8 +1597,19 @@ struct AnisetteState {
 	bool provision_locked(bool force_reset) {
 		if (force_reset) {
 			profile.reset();
+			provision_ts = 0LL;
 			unlink(prof_path().c_str());
 			rw_ani_backoff_on_success(&gsa_backoff);
+		}
+		const int64_t now_sec = (int64_t)time(NULL);
+		const int64_t kMinValidEpoch = 1796083200LL; /* 2026-12-01 00:00:00 UTC */
+		if (profile && provision_ts < kMinValidEpoch && now_sec >= kMinValidEpoch) {
+			rw_ani_oslog("[redwood_anisetted] stale pre-2026-12 ADI profile (pts=%lld now=%lld) -> auto-reprovision\n",
+			    (long long)provision_ts, (long long)now_sec);
+			profile.reset();
+			provision_ts = 0LL;
+			unlink(prof_path().c_str());
+			(void)save_meta_locked();
 		}
 		if (profile) return true;
 		int64_t now_ms = rw_ani_monotonic_ms();
@@ -1664,12 +1713,13 @@ struct AnisetteState {
 			} else {
 				routing_info = RW_ANI_DEFAULT_RINFO;
 			}
+			provision_ts = (int64_t)time(NULL);
 			(void)save_meta_locked();
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
 			rw_ani_backoff_on_success(&gsa_backoff);
-			rw_ani_oslog("[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
-			    blob.size(), routing_info.c_str());
+			rw_ani_oslog("[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s, pts=%lld)\n",
+			    blob.size(), routing_info.c_str(), (long long)provision_ts);
 			return true;
 		} catch (const std::exception &e) {
 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
@@ -1695,6 +1745,9 @@ struct AnisetteState {
 					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
+					@"houji_udid": rw_safe_nsstr(houji_udid_locked().c_str(), @""),
+					@"houji_serial": rw_safe_nsstr(houji_serial_locked().c_str(), @""),
+					@"houji_mlb": rw_safe_nsstr(houji_mlb_locked().c_str(), @""),
 				};
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {
@@ -1703,6 +1756,32 @@ struct AnisetteState {
 			} catch (const std::exception &e) {
 				rw_ani_oslog("[redwood_anisetted] otp error: %s\n", e.what());
 			}
+		}
+		pthread_mutex_unlock(&mu);
+		return out;
+	}
+
+	std::string build_device_identity_json(void) {
+		pthread_mutex_lock(&mu);
+		bool had = (!device_id.empty() && !local_user_hash.empty() && !store_guid.empty());
+		ensure_identity_locked();
+		if (!had) {
+			(void)mkdir("/private/var/hakios_sapd", 0755);
+			(void)mkdir(state_dir.c_str(), 0700);
+			(void)chmod(state_dir.c_str(), 0700);
+			(void)save_meta_locked();
+		}
+		NSDictionary *d = @{
+			@"houji_udid": rw_safe_nsstr(houji_udid_locked().c_str(), @""),
+			@"houji_serial": rw_safe_nsstr(houji_serial_locked().c_str(), @""),
+			@"houji_mlb": rw_safe_nsstr(houji_mlb_locked().c_str(), @""),
+			@"device_id": rw_safe_nsstr(device_id.c_str(), @""),
+			@"local_user_hash": rw_safe_nsstr(local_user_hash.c_str(), @""),
+		};
+		std::string out;
+		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+		if (json.length) {
+			out.assign((const char *)json.bytes, json.length);
 		}
 		pthread_mutex_unlock(&mu);
 		return out;
@@ -3028,6 +3107,16 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/id")) {
+			std::string body = g_state.build_device_identity_json();
+			if (!body.empty()) {
+				send_http_json(cfd, 200, "OK", body);
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"identity_unavailable\"}");
+			}
 			close(cfd);
 			return;
 		}
