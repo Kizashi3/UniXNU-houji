@@ -65,7 +65,7 @@ int pieceRead(void *context,unsigned index,uint64_t offset,void *to,size_t lengt
 
 extern "C" int houji_fw_open(const char *name,void **handle,uint64_t *size) {
     if(!name || !handle || !size || (strcmp(name,"adsp") && strcmp(name,"adsp_dtb") &&
-        strcmp(name,"modem") && strcmp(name,"modem_dtb")))return EINVAL;
+        strcmp(name,"modem") && strcmp(name,"modem_dtb") && strcmp(name,"ipa_fws")))return EINVAL;
     *handle=nullptr;*size=0;
     const bool mpss = !strcmp(name,"modem") || !strcmp(name,"modem_dtb");
     int rc=mountVolume(mpss);if(rc)return rc;

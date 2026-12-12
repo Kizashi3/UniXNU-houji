@@ -121,3 +121,8 @@ extern "C" bool houji_mpss_rmtfs_unmanaged(uint64_t base)
     return base >= 0xb0000000ull && base <= 0xffc00000ull &&
            !(base & 4095) && carveoutUnmanaged(base, 0x400000);
 }
+
+extern "C" bool houji_ipa_unmanaged(void)
+{
+    return carveoutUnmanaged(0x9b090000, 0xa000);
+}

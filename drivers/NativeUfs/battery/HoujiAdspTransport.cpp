@@ -31,6 +31,7 @@ void houji_fw_close(void *handle);
 #include "QcomRmtfs.h"
 extern "C" int houji_nv_snapshot(unsigned, void **, uint64_t *);
 extern "C" bool houji_mpss_rmtfs_unmanaged(uint64_t);
+extern "C" bool houji_ipa_unmanaged(void);
 extern "C" void houji_battery_start(void);
 extern "C" void houji_ufs_checkpoint(const char *,unsigned);
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
@@ -48,6 +49,8 @@ enum Stage {
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x406000, kAoss = 0xc300000;
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 constexpr uint64_t kAdspBase = 0x9df00000, kAdspSize = 0x4680000, kDtbBase = 0x9de80000, kDtbSize = 0x80000;
+constexpr uint64_t kIpaFirmwareBase = 0x9b090000, kIpaFirmwareSize = 0xa000;
+constexpr uint32_t kPasIpa = 15;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5, kMpssIpcc = 2, kMpssSmemHost = 1;
@@ -250,7 +253,7 @@ bool readResources() {
       !houji_cmd_find(&r,"lmx.lvl",&gLmx) && !houji_cmd_find(&r,"xo.lvl",&gXo);
     unmap(db);return ok;
 }
-int submitProxyVotes(const uint32_t *addresses, const uint32_t *values) {
+int submitProxyVotes(const uint32_t *addresses, const uint32_t *values, unsigned count = 3) {
     const unsigned tcs=1;const uint32_t base=kRscTcs+tcs*gLayout.tcs_stride;
     if(!rd(gRsc,base+gLayout.status) || rd(gRsc,base+gLayout.cmd_enable) ||
        (rd(gRsc,kRscTcs+gLayout.irq_status)&(1u<<tcs)))return -16;
@@ -259,7 +262,7 @@ int submitProxyVotes(const uint32_t *addresses, const uint32_t *values) {
         wr(gRsc,kRscTcs,rd(gRsc,kRscTcs)|gRscIrqBits);
     }
     QcomRpmhWrite writes[20];
-    const unsigned n=qcom_rpmh_active_request(&gLayout,tcs,addresses,values,3,writes,20);
+    const unsigned n=qcom_rpmh_active_request(&gLayout,tcs,addresses,values,count,writes,20);
     if(!n)return -22;
     __atomic_store_n(&gRscDone,0,__ATOMIC_RELEASE);
     for(unsigned i=0;i<n;i++)wr(gRsc,kRscTcs+writes[i].offset,writes[i].value);
@@ -361,6 +364,7 @@ uint32_t mpssMetadataCrc(const uint8_t *data, size_t size) {
 extern "C" bool houji_mpss_low_unmanaged(uint64_t base);
 Window gMpssLow;
 uint64_t gMpssLowBase;
+bool gIpaProbeEnabled;
 
 int mapMpssMetadata() {
     uint32_t page = 0;
@@ -376,9 +380,22 @@ int mapMpssMetadata() {
     return 0;
 }
 
-int copyMpssMetadata(uint32_t pas, const uint8_t *src, uint64_t bytes, uint64_t &phys) {
-    const uint32_t at = pas == 38 ? 0x1000 : 0x4000;
-    const uint32_t limit = pas == 38 ? 0x4000 : 0x8000;
+int copyLowPasMetadata(uint32_t pas, const uint8_t *src, uint64_t bytes, uint64_t &phys) {
+    uint32_t at, limit;
+    switch (pas) {
+    case 38:
+        at = 0x1000; limit = gIpaProbeEnabled ? 0x3000 : 0x4000;
+        break;
+    case kPasIpa:
+        if (!gIpaProbeEnabled) return -EINVAL;
+        at = 0x3000; limit = 0x5000;
+        break;
+    case 4:
+        at = gIpaProbeEnabled ? 0x5000 : 0x4000; limit = 0x8000;
+        break;
+    default:
+        return -EINVAL;
+    }
     if (!gMpssLow.va || !bytes || bytes > limit - at || (bytes & 3)) return -22;
     auto *dest = reinterpret_cast<volatile uint32_t *>(gMpssLow.va + at);
     const auto *words = reinterpret_cast<const uint32_t *>(src);
@@ -404,15 +421,16 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     IOByteCount contiguous = 0;
     uint64_t phys = image.meta->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-    if (pas == 38 || pas == 4) {
+    const bool useLowMetadata = pas == 38 || pas == 4 || pas == kPasIpa;
+    if (useLowMetadata) {
         IOLog("HOUJI MPSS: pas=%u metadata=%llu crc32=%08x contiguous=%llu aligned=%d staging_above4g=%d\n",
               pas, (unsigned long long)bytes, mpssMetadataCrc(va, bytes),
               (unsigned long long)contiguous, !(phys & 4095), !!(phys >> 32));
         if ((phys & 4095) || contiguous < bytes) return -22;
     }
     if (!phys) return -12;
-    if ((pas == 38 || pas == 4) && gMpssLowBase) {
-        const int rc = copyMpssMetadata(pas, va, bytes, phys);
+    if (useLowMetadata && gMpssLowBase) {
+        const int rc = copyLowPasMetadata(pas, va, bytes, phys);
         if (rc) return rc;
     } else {
         cleanToPoc(va, bytes);
@@ -858,6 +876,41 @@ int resetMpssImage(uint32_t pas) {
     return scmOk(result) ? 0 : -5;
 }
 
+int voteIpaClock() {
+    Window db = {};
+    if (!mapWindow(db, kCmdDb, kCmdDbSize)) return -ENOMEM;
+    HoujiCmdDb reader = {sparseWord, &db, (uint32_t)kCmdDbSize, 0, 0};
+    HoujiCmdAux resource = {};
+    const int rc = houji_cmd_find_aux(&reader, "IP0", &resource);
+    unmap(db);
+    if (rc || resource.length != 8) return -EINVAL;
+    const uint32_t unitKhz = houji_cmd_u32(resource.bytes);
+    if (!unitKhz) return -EINVAL;
+    constexpr uint32_t kProbeRateKHz = 120000; // IPA v5.5 reference's initial core rate.
+    const uint32_t vote = kProbeRateKHz / unitKhz;
+    if (!vote || vote > 0x3fff) return -EINVAL;
+    const uint32_t command = (1u << 30) | (1u << 29) | vote; // BCM commit, valid, vote Y.
+    IOLog("HOUJI IPA: IP0 address=0x%x unit_khz=%u vote=%u\n", resource.address, unitKhz, vote);
+    return submitProxyVotes(&resource.address, &command, 1);
+}
+
+// Firmware readiness only. GSI DMA, endpoint setup and the QMI handshake run in later stages.
+int probeIpaFirmware() {
+    if (!gMpssLowBase || !houji_ipa_unmanaged()) return -EINVAL;
+    const ScmResult supported = scm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), kPasIpa, 0, 0);
+    IOLog("HOUJI IPA: PAS support=%d/%d\n", (int)supported.x0, (int)supported.x1);
+    if (supported.x0 || supported.x1 != 1) return -ENOTSUP;
+    static Image ipa;
+    int rc = openImage(ipa, "ipa_fws");
+    if (!rc && (!ipa.mdt.relocatable || qcom_mdt_span(&ipa.mdt) > kIpaFirmwareSize)) rc = -EINVAL;
+    if (!rc) rc = voteIpaClock();
+    IOLog("HOUJI IPA: preflight_rc=%d\n", rc);
+    if (!rc) rc = stageMpssImage(ipa, kPasIpa, kIpaFirmwareBase, kIpaFirmwareSize);
+    if (!rc) rc = resetMpssImage(kPasIpa);
+    release(ipa);
+    return rc;
+}
+
 int awaitMpssReady() {
     uint64_t deadline;
     clock_interval_to_deadline(8000, kMillisecondScale, &deadline);
@@ -1274,7 +1327,8 @@ void startMpss() {
     int timeout = 0;
     if (!PE_parse_boot_argn("houji-autoreboot", &timeout, sizeof(timeout)) ||
         timeout < 60 || timeout > 240 || houji_mpss_unmanaged() != 0x1f) return;
-    int low = 0;
+    int low = 0, ipa = 0;
+    gIpaProbeEnabled = PE_parse_boot_argn("houji-ipa-probe", &ipa, sizeof ipa) && ipa == 1;
     if (PE_parse_boot_argn("houji-mpss-low", &low, sizeof(low)) && low == 1) {
         const int mapped = mapMpssMetadata();
         IOLog("HOUJI MPSS: low_map_rc=%d\n", mapped);
@@ -1299,6 +1353,7 @@ void startMpss() {
         rc = mpssPower();
         IOLog("HOUJI MPSS: power_rc=%d\n", rc);
     }
+    if (!rc && gIpaProbeEnabled) IOLog("HOUJI IPA: firmware_probe_rc=%d\n", probeIpaFirmware());
     if (!rc) rc = resetMpssImage(38);
     if (!rc) rc = stageMpssImage(modem, 4, 0x8bc00000, 0xf400000);
     if (!rc) {

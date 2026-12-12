@@ -26,7 +26,12 @@ static int houji_cmd_bytes(HoujiCmdDb *r,uint32_t at,uint8_t *to,uint32_t bytes)
 }
 static uint16_t houji_cmd_u16(const uint8_t *p) {return (uint16_t)(p[0]|(uint16_t)p[1]<<8);}
 static uint32_t houji_cmd_u32(const uint8_t *p) {return houji_cmd_u16(p)|(uint32_t)houji_cmd_u16(p+2)<<16;}
-static int houji_cmd_find(HoujiCmdDb *r,const char *name,QcomRpmhResource *out) {
+typedef struct {
+    uint32_t address, length;
+    uint8_t bytes[32];
+} HoujiCmdAux;
+
+static int houji_cmd_find_aux(HoujiCmdDb *r,const char *name,HoujiCmdAux *out) {
     if(!r || !name || !out || r->size<144)return QcomRpmhArgument;
     uint32_t magic=0;uint8_t id[8]={0};
     if(!houji_cmd_word(r,4,&magic) || magic!=QCOM_CMD_DB_MAGIC)return QcomRpmhNoDb;
@@ -45,18 +50,28 @@ static int houji_cmd_find(HoujiCmdDb *r,const char *name,QcomRpmhResource *out) 
             if(!houji_cmd_bytes(r,at+16,entry+16,8))return QcomRpmhCorrupt;
             uint32_t length=houji_cmd_u16(entry+20),aux=data+houji_cmd_u16(entry+22);
             if(length>32 || (length&1) || aux>r->size || length>r->size-aux)return QcomRpmhCorrupt;
-            QcomRpmhResource value={0};value.address=houji_cmd_u32(entry+16);
-            if(!value.address)return QcomRpmhCorrupt;
-            uint8_t levels[32];if(!houji_cmd_bytes(r,aux,levels,length))return QcomRpmhCorrupt;
-            for(unsigned i=0;i<length/2;i++) {
-                uint16_t level=houji_cmd_u16(levels+i*2);
-                if(i && !level)break;
-                if(i && level<value.levels[i-1])return QcomRpmhCorrupt;
-                value.levels[value.level_count++]=level;
-            }
-            *out=value;return QcomRpmhOk;
+            const uint32_t address=houji_cmd_u32(entry+16);
+            if(!address || !houji_cmd_bytes(r,aux,out->bytes,length))return QcomRpmhCorrupt;
+            out->address=address;out->length=length;
+            return QcomRpmhOk;
         }
     }
     return QcomRpmhMissing;
+}
+
+static int houji_cmd_find(HoujiCmdDb *r,const char *name,QcomRpmhResource *out) {
+    if(!out)return QcomRpmhArgument;
+    HoujiCmdAux aux;
+    const int rc=houji_cmd_find_aux(r,name,&aux);
+    if(rc)return rc;
+    QcomRpmhResource value={0};value.address=aux.address;
+    for(unsigned i=0;i<aux.length/2;i++) {
+        const uint16_t level=houji_cmd_u16(aux.bytes+i*2);
+        if(i && !level)break;
+        if(i && level<value.levels[i-1])return QcomRpmhCorrupt;
+        value.levels[value.level_count++]=level;
+    }
+    *out=value;
+    return QcomRpmhOk;
 }
 #endif
