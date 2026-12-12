@@ -970,6 +970,15 @@ QcomGlink gMpssGlink;
 QcomGlinkChannel *gMpssChannel;
 QcomQrtr gMpssQrtr;
 uint8_t gMpssIntents[4 * 4096];
+QcomGlinkChannel *gMpssAtChannel;
+uint8_t gMpssAtIntents[2 * 0x4000];
+enum class MpssAtStep { ReadBefore, Enable, ReadAfter, Done };
+MpssAtStep gMpssAtStep;
+bool gMpssAtWaiting, gMpssAtDiscardLine;
+int gMpssAtFunction = -1;
+uint64_t gMpssAtDeadline;
+char gMpssAtLine[64];
+unsigned gMpssAtLineLength;
 struct MpssPacket {uint32_t length; uint8_t data[512];};
 MpssPacket gMpssQueue[8];
 unsigned gMpssHead, gMpssQueued;
@@ -1143,9 +1152,11 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
                 uint32_t reasonBytes=0, restrictionBytes=0;
                 const uint8_t *reason=qcom_qmi_tlv(&message,0x10,&reasonBytes);
                 const uint8_t *restriction=qcom_qmi_tlv(&message,0x11,&restrictionBytes);
-                IOLog("HOUJI CELL: DMS mode=%u offline_reason=%d hardware_restricted=%d\n",
-                      gMpssOperatingMode, (reason && reasonBytes==2)?(int)mpssLe16(reason):-1,
-                      (restriction && restrictionBytes==1)?restriction[0]:-1);
+                IOLog("HOUJI CELL: DMS mode=%u offline_reason=%lld reason_bytes=%u hardware_restricted=%d restriction_bytes=%u\n",
+                      gMpssOperatingMode,
+                      (long long)(reason && (reasonBytes == 2 || reasonBytes == 4) ?
+                                  mpssScalar(message, 0x10, reasonBytes) : -1),
+                      reasonBytes, (restriction && restrictionBytes == 1) ? restriction[0] : -1, restrictionBytes);
             }
             break;
         case kMpssUim:
@@ -1190,6 +1201,86 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     gMpssNextQuery = 0;
 }
 
+void mpssAtState(void *, QcomGlinkChannel *, int up) {
+    IOLog("HOUJI CELL: DS AT channel up=%d\n", up);
+    if (!up) {
+        gMpssAtWaiting = false;
+        gMpssAtStep = MpssAtStep::Done;
+    }
+}
+
+void mpssAtResultLine() {
+    const char *line = gMpssAtLine;
+    if (!strncmp(line, "+CFUN:", 6) && gMpssAtStep != MpssAtStep::Enable) {
+        const char *value = line + 6;
+        while (*value == ' ') ++value;
+        if (*value < '0' || *value > '9') return;
+        int mode = 0;
+        while (*value >= '0' && *value <= '9' && mode <= 127)
+            mode = mode * 10 + *value++ - '0';
+        if (!*value && mode <= 127) gMpssAtFunction = mode;
+        return;
+    }
+    const bool ok = !strcmp(line, "OK");
+    if (!ok && strcmp(line, "ERROR") && strncmp(line, "+CME ERROR:", 11)) return;
+    gMpssAtWaiting = false;
+    const MpssAtStep step = gMpssAtStep;
+    gMpssAtStep = MpssAtStep::Done;
+    if (step == MpssAtStep::Enable) {
+        IOLog("HOUJI CELL: AT CFUN full-function result=%d\n", ok);
+        if (ok) gMpssAtStep = MpssAtStep::ReadAfter;
+        return;
+    }
+    IOLog("HOUJI CELL: AT CFUN query after_enable=%d result=%d value=%d\n",
+          step == MpssAtStep::ReadAfter, ok, gMpssAtFunction);
+    if (step == MpssAtStep::ReadBefore && ok && (gMpssAtFunction == 0 || gMpssAtFunction == 4) &&
+        gMpssOperatingMode == kMpssOffline)
+        gMpssAtStep = MpssAtStep::Enable;
+}
+
+void mpssAtReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    for (uint32_t i = 0; i < length && gMpssAtWaiting; ++i) {
+        if (data[i] == '\r' || data[i] == '\n') {
+            if (!gMpssAtDiscardLine && gMpssAtLineLength) {
+                gMpssAtLine[gMpssAtLineLength] = 0;
+                mpssAtResultLine();
+            }
+            gMpssAtLineLength = 0;
+            gMpssAtDiscardLine = false;
+        } else if (gMpssAtLineLength + 1 < sizeof gMpssAtLine) {
+            gMpssAtLine[gMpssAtLineLength++] = (char)data[i];
+        } else {
+            gMpssAtDiscardLine = true;
+        }
+    }
+}
+
+void serviceMpssAt() {
+    if (!gMpssAtChannel || !gMpssAtChannel->up || gMpssAtStep == MpssAtStep::Done) return;
+    if (gMpssAtWaiting) {
+        if (mach_absolute_time() >= gMpssAtDeadline) {
+            IOLog("HOUJI CELL: AT CFUN timeout step=%u\n", (unsigned)gMpssAtStep);
+            gMpssAtWaiting = false;
+            gMpssAtStep = MpssAtStep::Done;
+        }
+        return;
+    }
+    if (gMpssPrimaryGw != 0) return;
+    const bool enable = gMpssAtStep == MpssAtStep::Enable;
+    if (enable && gMpssOperatingMode != kMpssOffline) {
+        gMpssAtStep = MpssAtStep::Done;
+        return;
+    }
+    const char *command = enable ? "AT+CFUN=1\r" : "AT+CFUN?\r";
+    if (qcom_glink_send(&gMpssGlink, gMpssAtChannel, command, (uint32_t)strlen(command)) != QcomGlinkOk) return;
+    gMpssAtFunction = -1;
+    gMpssAtLineLength = 0;
+    gMpssAtDiscardLine = false;
+    gMpssAtWaiting = true;
+    clock_interval_to_deadline(8000, kMillisecondScale, &gMpssAtDeadline);
+    IOLog("HOUJI CELL: AT CFUN sent step=%u\n", (unsigned)gMpssAtStep);
+}
+
 void mpssGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     const uint32_t previous = gMpssQrtr.remote_count;
     qcom_qrtr_receive(&gMpssQrtr, data, length);
@@ -1228,7 +1319,7 @@ void readMpssCrash() {
 
 bool selectMpssMode(bool provision, uint8_t &mode) {
     int enabled = 0;
-    if (!PE_parse_boot_argn("houji-cell-online", &enabled, sizeof enabled) ||
+    if (gMpssAtChannel || !PE_parse_boot_argn("houji-cell-online", &enabled, sizeof enabled) ||
         (enabled != 1 && enabled != 2) || gMpssOnlineAccepted || gMpssOnlineAttempts >= 3 ||
         (provision && gMpssPrimaryGw != 0)) return false;
     if (gMpssOperatingMode == kMpssOffline && enabled == 2) {
@@ -1354,6 +1445,7 @@ void serviceMpssGlink() {
         gMpssHead = (gMpssHead + 1) % capacity;
         --gMpssQueued;
     }
+    serviceMpssAt();
 }
 
 int startMpssGlink() {
@@ -1375,6 +1467,12 @@ int startMpssGlink() {
     const QcomGlinkClient client = {mpssGlinkState, mpssGlinkReceive};
     gMpssChannel = qcom_glink_channel(&gMpssGlink, "IPCRTR", 4096, 4, gMpssIntents, &client, nullptr, 1);
     if (!gMpssChannel) return -ENOSPC;
+    int atProbe = 0;
+    if (PE_parse_boot_argn("houji-cell-at", &atProbe, sizeof atProbe) && atProbe == 1) {
+        const QcomGlinkClient atClient = {mpssAtState, mpssAtReceive};
+        gMpssAtChannel = qcom_glink_channel(&gMpssGlink, "DS", 0x4000, 2, gMpssAtIntents, &atClient, nullptr, 1);
+        IOLog("HOUJI CELL: DS AT registration=%d\n", gMpssAtChannel != nullptr);
+    }
     wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP));
     IOLog("HOUJI CELL: MPSS GLINK attached rx_pending=%u\n", d[3]);
     serviceMpssGlink();
