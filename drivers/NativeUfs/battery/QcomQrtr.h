@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The IPC router (QRTR, version 1 headers) on one link to one remote node, with the name service duties of this side: say hello, announce
+/* The IPC router (QRTR, version 1 and compact receive headers) on one link to one remote node, with the name service duties of this side: say hello, announce
  * our services to the remote once it has said hello, answer flow control, and keep the list of the services the remote announces. Our
  * services are ports with a receive callback. No allocation and no waiting: the owner feeds every received packet in and gives a send
  * callback that queues one packet (it may refuse; the counters show it). */
@@ -14,7 +14,7 @@ extern "C" {
 #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
 #define QCOM_QRTR_MAX_LOCAL 4u
-#define QCOM_QRTR_MAX_REMOTE 32u
+#define QCOM_QRTR_MAX_REMOTE 128u
 
 enum {
     QCOM_QRTR_DATA = 1, QCOM_QRTR_HELLO = 2, QCOM_QRTR_BYE = 3, QCOM_QRTR_NEW_SERVER = 4, QCOM_QRTR_DEL_SERVER = 5,
@@ -48,6 +48,8 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
 /* The link is up: says hello. */
 void qcom_qrtr_start(QcomQrtr *q);
+/* Binds a reply port without announcing a local service. */
+int qcom_qrtr_bind(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context);
 /* One received packet. Returns 0, or -1 when it was not a valid packet. */
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */

@@ -13,6 +13,7 @@ extern "C" {
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
+#include "QcomQrtr.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
@@ -46,9 +47,9 @@ constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, k
 constexpr uint64_t kAdspBase = 0x9df00000, kAdspSize = 0x4680000, kDtbBase = 0x9de80000, kDtbSize = 0x80000;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
-constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
+constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5, kMpssIpcc = 2, kMpssSmemHost = 1;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvMpss = 32;
 constexpr unsigned kClients = 4, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -124,6 +125,7 @@ void ipccIrq(void *) {
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
+        else if (id == qcom_ipcc_id(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvMpss;
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -151,6 +153,7 @@ uint32_t waitEvents(uint32_t ms) {
 void ring(uint32_t client, uint32_t signal) {wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc_id(client, signal));}
 void kickAop(void *) {ring(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP);}
+void kickMpssGlink(void *) {ring(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickSmp2p() {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
@@ -867,12 +870,190 @@ int awaitMpssReady() {
         }
         uint32_t state = 0, changed = 0;
         if (qcom_smp2p_service(&gMpssP2p, "slave-kernel", &state, &changed))
-            ring(2, QCOM_IPCC_SIGNAL_SMP2P);
+            ring(kMpssIpcc, QCOM_IPCC_SIGNAL_SMP2P);
         if (state & kFatal) return -5;
         if (state & kReady) return 0;
         service(waitEvents(10));
     }
     return -60;
+}
+
+// MPSS and LPASS use different SMEM partitions and GLINK rings. Keep their QRTR endpoints
+// independent, and log only status fields. All MPSS callbacks run on the same worker.
+enum {kMpssWds = 1, kMpssDms = 2, kMpssNas = 3, kMpssUim = 11, kMpssPort = 0x4000};
+struct MpssQuery {
+    uint32_t service;
+    uint16_t message, transaction;
+    uint32_t node, port;
+};
+MpssQuery gMpssQueries[] = {
+    {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, 0x002f, 0, 0, 0},
+    {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0}
+};
+QcomGlink gMpssGlink;
+QcomGlinkChannel *gMpssChannel;
+QcomQrtr gMpssQrtr;
+uint8_t gMpssIntents[4 * 4096];
+struct MpssPacket {uint32_t length; uint8_t data[512];};
+MpssPacket gMpssQueue[8];
+unsigned gMpssHead, gMpssQueued;
+uint16_t gMpssTxn;
+uint64_t gMpssNextQuery;
+bool gMpssHello;
+
+int sendMpssQrtr(void *, const uint8_t *data, uint32_t length) {
+    constexpr unsigned capacity = sizeof gMpssQueue / sizeof gMpssQueue[0];
+    if (gMpssQueued == capacity || length > sizeof gMpssQueue[0].data) return -1;
+    MpssPacket &packet = gMpssQueue[(gMpssHead + gMpssQueued++) % capacity];
+    packet.length = length;
+    memcpy(packet.data, data, length);
+    return 0;
+}
+
+unsigned mpssLe16(const uint8_t *p) {return p[0] | (unsigned)p[1] << 8;}
+
+void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length) {
+    QcomQmiMessage message = {};
+    if (qcom_qmi_parse(data, length, &message) || message.type != QCOM_QMI_RESPONSE) return;
+    for (auto &query : gMpssQueries) {
+        if (!query.transaction || message.transaction != query.transaction || message.message != query.message ||
+            node != query.node || port != query.port) continue;
+        query.transaction = 0;
+        uint32_t size = 0;
+        const uint8_t *result = qcom_qmi_tlv(&message, 0x02, &size);
+        if (!result || size != 4 || mpssLe16(result)) {
+            IOLog("HOUJI CELL: QMI service=%u msg=0x%x error=%d\n", query.service, message.message,
+                  (result && size == 4) ? (int)mpssLe16(result + 2) : -1);
+            return;
+        }
+        const uint8_t *value = qcom_qmi_tlv(&message, query.service == kMpssUim ? 0x10 : 0x01, &size);
+        if (!value || !size) {
+            IOLog("HOUJI CELL: QMI service=%u msg=0x%x missing status\n", query.service, message.message);
+            return;
+        }
+        switch (query.service) {
+        case kMpssDms:
+            IOLog("HOUJI CELL: DMS mode=%u\n", (unsigned)value[0]);
+            break;
+        case kMpssUim:
+            if (size >= 9)
+                IOLog("HOUJI CELL: UIM slots=%u first_slot_state=%d primary_slot=%u\n", (unsigned)value[8],
+                      (value[8] && size >= 10) ? value[9] : -1, (unsigned)value[1]);
+            break;
+        case kMpssNas:
+            if (size >= 5 && value[4] <= size - 5) {
+                uint32_t plmnSize = 0;
+                const uint8_t *plmn = qcom_qmi_tlv(&message, 0x12, &plmnSize);
+                IOLog("HOUJI CELL: NAS registration=%u cs=%u ps=%u radio=%d mcc=%d mnc=%d\n",
+                      (unsigned)value[0], (unsigned)value[1], (unsigned)value[2], value[4] ? value[5] : -1,
+                      (plmn && plmnSize >= 4) ? (int)mpssLe16(plmn) : -1,
+                      (plmn && plmnSize >= 4) ? (int)mpssLe16(plmn + 2) : -1);
+            }
+            break;
+        case kMpssWds:
+            IOLog("HOUJI CELL: WDS packet_status=%u\n", (unsigned)value[0]);
+            break;
+        }
+        return;
+    }
+}
+
+void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
+    IOLog("HOUJI CELL: MPSS IPCRTR up=%d\n", up);
+    gMpssHead = gMpssQueued = 0;
+    gMpssHello = false;
+    for (auto &query : gMpssQueries) query.transaction = 0;
+    if (!up) return;
+    qcom_qrtr_init(&gMpssQrtr, 1, sendMpssQrtr, nullptr);
+    qcom_qrtr_bind(&gMpssQrtr, kMpssPort, receiveMpssReply, nullptr);
+    qcom_qrtr_start(&gMpssQrtr);
+    gMpssNextQuery = 0;
+}
+
+void mpssGlinkReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    qcom_qrtr_receive(&gMpssQrtr, data, length);
+}
+
+void queryMpssStatus() {
+    for (auto &query : gMpssQueries) {
+        if (query.transaction)
+            IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
+        query.transaction = 0;
+        const int remote = qcom_qrtr_find_remote(&gMpssQrtr, query.service);
+        if (remote < 0) continue;
+        const auto &server = gMpssQrtr.remote[remote];
+        if (!++gMpssTxn) ++gMpssTxn;
+        const uint8_t request[QCOM_QMI_HEADER] = {
+            QCOM_QMI_REQUEST, (uint8_t)gMpssTxn, (uint8_t)(gMpssTxn >> 8),
+            (uint8_t)query.message, (uint8_t)(query.message >> 8), 0, 0
+        };
+        if (!qcom_qrtr_send_data(&gMpssQrtr, kMpssPort, server.node, server.port, request, sizeof request)) {
+            query.transaction = gMpssTxn;
+            query.node = server.node;
+            query.port = server.port;
+        }
+    }
+    IOLog("HOUJI CELL: QRTR node=%u servers=%u dms=%d uim=%d nas=%d wds=%d\n", gMpssQrtr.remote_node,
+          gMpssQrtr.remote_count, qcom_qrtr_find_remote(&gMpssQrtr, kMpssDms) >= 0,
+          qcom_qrtr_find_remote(&gMpssQrtr, kMpssUim) >= 0, qcom_qrtr_find_remote(&gMpssQrtr, kMpssNas) >= 0,
+          qcom_qrtr_find_remote(&gMpssQrtr, kMpssWds) >= 0);
+}
+
+void serviceMpssGlink() {
+    if (!gMpssChannel) return;
+    uint32_t state = 0, changed = 0;
+    if (qcom_smp2p_service(&gMpssP2p, "slave-kernel", &state, &changed))
+        ring(kMpssIpcc, QCOM_IPCC_SIGNAL_SMP2P);
+    const int received = (state & kFatal) ? -EIO : qcom_glink_poll(&gMpssGlink);
+    if (received < 0) {
+        IOLog("HOUJI CELL: MPSS GLINK rc=%d state=0x%x\n", received, state);
+        wr(gIpcc, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP));
+        gMpssChannel = nullptr;
+        return;
+    }
+    if (gMpssChannel->up && mach_absolute_time() >= gMpssNextQuery) {
+        if (gMpssQrtr.hello_received) {
+            gMpssHello = true;
+            queryMpssStatus();
+        } else {
+            if (gMpssHello) mpssGlinkState(nullptr, gMpssChannel, 1);
+            else qcom_qrtr_start(&gMpssQrtr);
+            IOLog("HOUJI CELL: waiting for QRTR hello packets=%u bad=%u\n", gMpssQrtr.rx_packets, gMpssQrtr.rx_bad);
+        }
+        clock_interval_to_deadline(5000, kMillisecondScale, &gMpssNextQuery);
+    }
+    constexpr unsigned capacity = sizeof gMpssQueue / sizeof gMpssQueue[0];
+    while (gMpssQueued && gMpssChannel->up) {
+        const MpssPacket &packet = gMpssQueue[gMpssHead];
+        if (qcom_glink_send(&gMpssGlink, gMpssChannel, packet.data, packet.length) != QcomGlinkOk) break;
+        gMpssHead = (gMpssHead + 1) % capacity;
+        --gMpssQueued;
+    }
+}
+
+int startMpssGlink() {
+    QcomSmemPartition part = {};
+    int rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kMpssSmemHost, &part);
+    if (rc) return rc;
+    uint32_t desc = 0, tx = 0, rx = 0, descBytes = 0, txBytes = 0, rxBytes = 0;
+    if ((rc = qcom_smem_find(&gSmem, &part, kItemGlinkDesc, &desc, &descBytes)) ||
+        (rc = qcom_smem_find(&gSmem, &part, kItemGlinkTx, &tx, &txBytes)) ||
+        (rc = qcom_smem_find(&gSmem, &part, kItemGlinkRx, &rx, &rxBytes))) return rc;
+    if (((desc | tx | rx) & 3) || descBytes < 16 || txBytes != kGlinkFifo || rxBytes != kGlinkFifo)
+        return -EINVAL;
+    auto *d = reinterpret_cast<volatile uint32_t *>(gSmemW.va + desc);
+    // The AP owns TX head and RX tail. Refuse to reset a previously opened AP endpoint.
+    if (d[1] || d[2] || d[0] >= txBytes || d[3] >= rxBytes) return -EBUSY;
+    const QcomGlinkFifo txFifo = {&d[1], &d[0], gSmemW.va + tx, txBytes};
+    const QcomGlinkFifo rxFifo = {&d[3], &d[2], gSmemW.va + rx, rxBytes};
+    qcom_glink_init(&gMpssGlink, txFifo, rxFifo, kickMpssGlink, nullptr);
+    const QcomGlinkClient client = {mpssGlinkState, mpssGlinkReceive};
+    gMpssChannel = qcom_glink_channel(&gMpssGlink, "IPCRTR", 4096, 4, gMpssIntents, &client, nullptr, 1);
+    if (!gMpssChannel) return -ENOSPC;
+    wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    IOLog("HOUJI CELL: MPSS GLINK attached rx_pending=%u\n", d[3]);
+    serviceMpssGlink();
+    return 0;
 }
 
 // One shot in the serialized ADSP worker. PAS-owned resources and proxy votes
@@ -904,7 +1085,7 @@ void startMpss() {
     if (!rc) rc = resetMpssImage(38);
     if (!rc) rc = stageMpssImage(modem, 4, 0x8bc00000, 0xf400000);
     if (!rc) {
-        ring(2, QCOM_IPCC_SIGNAL_SMP2P);
+        ring(kMpssIpcc, QCOM_IPCC_SIGNAL_SMP2P);
         rc = resetMpssImage(4);
     }
     release(dtb);
@@ -912,6 +1093,7 @@ void startMpss() {
     if (!rc) rc = awaitMpssReady();
     IOLog("HOUJI MPSS: startup_rc=%d\n", rc);
     surveyMpssChannel();
+    if (!rc) IOLog("HOUJI CELL: MPSS GLINK start_rc=%d\n", startMpssGlink());
 }
 
 void adspWorker() {
@@ -935,7 +1117,8 @@ void adspWorker() {
         bool pending=false;IOLockLock(gClientLock);
         for(unsigned i=0;i<gClientCount;i++)pending|=gClients[i].count!=0;
         IOLockUnlock(gClientLock);
-        service(waitEvents(pending?1000:3600000u)|(pending?kEvSend:0));
+        service(waitEvents(gMpssChannel ? 250u : (pending ? 1000u : 3600000u)) | (pending ? kEvSend : 0));
+        if (gMpssChannel) serviceMpssGlink();
     }
 }
 }  // namespace

@@ -1,6 +1,34 @@
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -996,6 +996,7 @@
+@@ -857,11 +857,15 @@
+   return Match;
+ }
+ 
++#define HOUJI_MPSS_WINDOW_SIZE  SIZE_32KB
++#define HOUJI_MPSS_ALLOC_PAGES   EFI_SIZE_TO_PAGES (HOUJI_MPSS_WINDOW_SIZE + SIZE_16KB - EFI_PAGE_SIZE)
++
+ STATIC
+ UINTN
+ CollectUnreleasedInputs (
+   CONST DARWIN_LOADER_INPUT  *Inputs,
+   BOOLEAN                    ReleasePayloadDiskOutside,
++  EFI_PHYSICAL_ADDRESS       MpssPages,
+   DARWIN_PHYS_RANGE          *Exclude
+   )
+ {
+@@ -881,6 +885,11 @@
+       Count++;
+     }
+   }
++  if (MpssPages != 0) {
++    Exclude[Count].Base = MpssPages;
++    Exclude[Count].Size = EFI_PAGES_TO_SIZE (HOUJI_MPSS_ALLOC_PAGES);
++    Count++;
++  }
+   return Count;
+ }
+ 
+@@ -996,6 +1005,7 @@
    UINTN                           Stride;
    UINT32                          Version;
    UINTN                           Attempt;
@@ -8,42 +36,73 @@
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
    LAYOUT                          Layout;
-@@ -1248,6 +1249,30 @@
+@@ -1248,6 +1258,39 @@
    CopyMem (Args->Video, Video, sizeof (Video));
    Args->DeviceTree = Kernel.Base + TreeAddress - Address;
    Args->DeviceTreeLength = (UINT32)TreeSize;
 +  // Reserve a marker page and two disjoint PAS metadata slots outside XNU.
 +  // This allocation is only for the timed Houji MPSS test image.
-+  if (DarwinBootArgDisabled (CommandLine, "houji-mpss-low=1") &&
++  if ((Address > 0xb0000000ULL) &&
++      DarwinBootArgDisabled (CommandLine, "houji-mpss-low=1") &&
 +      DarwinBootArgDisabled (CommandLine, "houji-mpss-probe=3") &&
 +      (AsciiStrStr (CommandLine, "mpss-page=") == NULL) &&
 +      (AsciiStrLen (CommandLine) < sizeof (CommandLine) - 32)) {
-+    // Use an OS loader memory type to keep this range out of XNU's RAM map.
-+    EFI_PHYSICAL_ADDRESS  Allocation = MAX_UINT32;
-+    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, (EFI_MEMORY_TYPE)0x80004d53U, 11, &Allocation))) {
++    // The allocation is below the XNU window. Exclude it from the optional outside table too.
++    EFI_PHYSICAL_ADDRESS  Allocation = (Address > MAX_UINT32) ? MAX_UINT32 : Address - 1;
++    EFI_STATUS  MpssStatus = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, HOUJI_MPSS_ALLOC_PAGES, &Allocation);
++    CONST CHAR8 *MpssDiag = "alloc";
++    if (!EFI_ERROR (MpssStatus)) {
 +      EFI_PHYSICAL_ADDRESS  Low = ALIGN_VALUE (Allocation, SIZE_16KB);
-+      if ((Low >= 0xb0000000ULL) && (Low + 0x8000 <= Address)) {
++      if ((Low >= 0xb0000000ULL) && (Low + HOUJI_MPSS_WINDOW_SIZE <= Address)) {
 +        UINTN  Length = AsciiStrLen (CommandLine);
 +        MpssPages = Allocation;
-+        ZeroMem ((VOID *)(UINTN)Low, 0x8000);
++        ZeroMem ((VOID *)(UINTN)Low, HOUJI_MPSS_WINDOW_SIZE);
 +        WriteUnaligned32 ((UINT32 *)(UINTN)Low, 0x5353504d);
 +        WriteUnaligned32 ((UINT32 *)(UINTN)(Low + 4), (UINT32)Low);
-+        DarwinFlush (Low, 0x8000);
++        DarwinFlush (Low, HOUJI_MPSS_WINDOW_SIZE);
 +        AsciiSPrint (CommandLine + Length, sizeof (CommandLine) - Length,
 +                     " mpss-page=0x%x", (UINT32)(Low >> 12));
 +      } else {
-+        gBS->FreePages (Allocation, 11);
++        gBS->FreePages (Allocation, HOUJI_MPSS_ALLOC_PAGES);
++        MpssDiag = "range";
 +      }
++    }
++    if (MpssPages == 0) {
++      UINTN Length = AsciiStrLen (CommandLine);
++      AsciiSPrint (CommandLine + Length, sizeof (CommandLine) - Length,
++                   " mpss-prep=%a", MpssDiag);
 +    }
 +  }
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
    CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
    (VOID)HoujiWifiBindAdt ((VOID *)(UINTN)TreeAddress, TreeSize);
-@@ -1475,6 +1500,7 @@
+@@ -1323,8 +1366,8 @@
+   if (OutsideOffset != MAX_UINTN) {
+     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
+     {
+-      DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
+-      UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, InputEx);
++      DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT + 1];
++      UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, MpssPages, InputEx);
+       SplashTailBytes = (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) ?
+                         DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
+                                                         (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB) : 0;
+@@ -1422,8 +1465,8 @@
+     }
+     if (OutsideOffset != MAX_UINTN) {
+       {
+-        DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
+-        UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, InputEx);
++        DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT + 1];
++        UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, MpssPages, InputEx);
+         if (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) {
+           DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
+                                           (CONST UINT8 *)(UINTN)FirmwareFdt, Video[0], VideoBytes, SIZE_2MB);
+@@ -1475,6 +1518,7 @@
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
-+  if (MpssPages != 0) { gBS->FreePages (MpssPages, 11); }
++  if (MpssPages != 0) { gBS->FreePages (MpssPages, HOUJI_MPSS_ALLOC_PAGES); }
    if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
    Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
    return Status;

@@ -21,8 +21,8 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
     uint8_t packet[MAX_PACKET];
+    if (length > sizeof packet - QCOM_QRTR_HEADER) return -1;
     const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -53,12 +53,18 @@ static void announce(QcomQrtr *q, unsigned i)
 
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context)
 {
-    if (q->local_count == QCOM_QRTR_MAX_LOCAL || port == QCOM_QRTR_PORT_CTRL) return -1;
+    if (q->local_count == QCOM_QRTR_MAX_LOCAL || !port || port == QCOM_QRTR_PORT_CTRL || !receive) return -1;
+    for (uint32_t i = 0; i < q->local_count; ++i) if (q->local[i].port == port) return -1;
     const unsigned i = q->local_count++;
     q->local[i].service = service; q->local[i].instance = instance; q->local[i].port = port;
     q->local[i].receive = receive; q->local[i].context = context;
-    if (q->hello_received) announce(q, i);
+    if (service && q->hello_received) announce(q, i);
     return 0;
+}
+
+int qcom_qrtr_bind(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context)
+{
+    return qcom_qrtr_add_service(q, 0, 0, port, receive, context);
 }
 
 void qcom_qrtr_start(QcomQrtr *q)
@@ -90,11 +96,29 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
 
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
-    if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
-    const uint32_t type = le32(packet + 4), src_node = le32(packet + 8), src_port = le32(packet + 12);
-    const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_port = le32(packet + 28);
-    if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
-    const uint8_t *data = packet + QCOM_QRTR_HEADER;
+    uint32_t header, type, src_node, src_port, confirm, size, dst_port;
+    if (length >= QCOM_QRTR_HEADER && le32(packet) == 1) {
+        header = QCOM_QRTR_HEADER;
+        type = le32(packet + 4);
+        src_node = le32(packet + 8);
+        src_port = le32(packet + 12);
+        confirm = le32(packet + 16);
+        size = le32(packet + 20);
+        dst_port = le32(packet + 28);
+    } else if (length >= 16 && packet[0] == 3) {
+        header = 16u + packet[3];
+        type = packet[1];
+        confirm = packet[2] & 1;
+        size = le32(packet + 4);
+        src_node = le16(packet + 8);
+        src_port = le16(packet + 10);
+        dst_port = le16(packet + 14);
+    } else {
+        q->rx_bad++;
+        return -1;
+    }
+    if (header > length || size > length - header) {q->rx_bad++; return -1;}
+    const uint8_t *data = packet + header;
     q->rx_packets++;
     if (type == QCOM_QRTR_DATA) {
         q->rx_data++;
@@ -103,8 +127,11 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
         if (confirm) {  /* the sender waits for this before it sends more to the port */
-            const uint32_t words[4] = {src_node, src_port, 0, 0};
-            if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
+            uint8_t ack[CTRL_BYTES] = {0};
+            put32(ack, QCOM_QRTR_RESUME_TX);
+            put32(ack + 4, q->local_node);
+            put32(ack + 8, dst_port);
+            if (!emit(q, QCOM_QRTR_RESUME_TX, dst_port, src_node, src_port, ack, sizeof ack)) q->resumes_sent++;
         }
         return 0;
     }
@@ -115,7 +142,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         q->remote_node = src_node;
         if (!q->hello_sent) qcom_qrtr_start(q);
         q->hello_received = 1;
-        for (unsigned i = 0; i < q->local_count; ++i) announce(q, i);
+        for (unsigned i = 0; i < q->local_count; ++i) if (q->local[i].service) announce(q, i);
         break;
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:
