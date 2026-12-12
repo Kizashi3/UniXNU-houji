@@ -1,0 +1,47 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -996,6 +996,7 @@
+   UINTN                           Stride;
+   UINT32                          Version;
+   UINTN                           Attempt;
++  EFI_PHYSICAL_ADDRESS            MpssPages = 0;
+   CHAR8                           CommandLine[1024];
+   UINT64                          Video[6];
+   LAYOUT                          Layout;
+@@ -1248,6 +1249,28 @@
+   CopyMem (Args->Video, Video, sizeof (Video));
+   Args->DeviceTree = Kernel.Base + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
++  // Reserve a marker page and two disjoint PAS metadata slots outside XNU.
++  // This allocation is only for the timed Houji MPSS test image.
++  if (DarwinBootArgDisabled (CommandLine, "houji-mpss-low=1") &&
++      DarwinBootArgDisabled (CommandLine, "houji-mpss-probe=3") &&
++      (AsciiStrStr (CommandLine, "mpss-page=") == NULL) &&
++      (AsciiStrLen (CommandLine) < sizeof (CommandLine) - 32)) {
++    EFI_PHYSICAL_ADDRESS  Low = MAX_UINT32;
++    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, 8, &Low))) {
++      if ((Low >= 0xb0000000ULL) && (Low + 0x8000 <= Address)) {
++        UINTN  Length = AsciiStrLen (CommandLine);
++        MpssPages = Low;
++        ZeroMem ((VOID *)(UINTN)Low, 0x8000);
++        WriteUnaligned32 ((UINT32 *)(UINTN)Low, 0x5353504d);
++        WriteUnaligned32 ((UINT32 *)(UINTN)(Low + 4), (UINT32)Low);
++        DarwinFlush (Low, 0x8000);
++        AsciiSPrint (CommandLine + Length, sizeof (CommandLine) - Length,
++                     " mpss-page=0x%x", (UINT32)(Low >> 12));
++      } else {
++        gBS->FreePages (Low, 8);
++      }
++    }
++  }
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
+   (VOID)HoujiWifiBindAdt ((VOID *)(UINTN)TreeAddress, TreeSize);
+@@ -1475,6 +1498,7 @@
+   if (Policies != NULL) { FreePool (Policies); }
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
++  if (MpssPages != 0) { gBS->FreePages (MpssPages, 8); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;

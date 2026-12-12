@@ -109,3 +109,9 @@ extern "C" unsigned houji_mpss_unmanaged(void)
     }
     return mask;
 }
+
+extern "C" bool houji_mpss_low_unmanaged(uint64_t base)
+{
+    return base >= 0xb0000000ull && base <= 0xffff8000ull &&
+           !(base & 4095) && carveoutUnmanaged(base, 0x8000);
+}

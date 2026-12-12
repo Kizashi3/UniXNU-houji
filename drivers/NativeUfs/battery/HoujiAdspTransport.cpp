@@ -352,6 +352,40 @@ uint32_t mpssMetadataCrc(const uint8_t *data, size_t size) {
     }
     return ~crc;
 }
+extern "C" bool houji_mpss_low_unmanaged(uint64_t base);
+Window gMpssLow;
+uint64_t gMpssLowBase;
+
+int mapMpssMetadata() {
+    uint32_t page = 0;
+    if (!PE_parse_boot_argn("mpss-page", &page, sizeof(page))) return -2;
+    const uint64_t base = (uint64_t)page << 12;
+    if (!houji_mpss_low_unmanaged(base)) return -22;
+    if (!mapWindow(gMpssLow, base, 0x8000, kIOMapWriteCombineCache)) return -12;
+    if (rd(gMpssLow, 0) != 0x5353504d || rd(gMpssLow, 4) != (uint32_t)base) {
+        unmap(gMpssLow);
+        return -5;
+    }
+    gMpssLowBase = base;
+    return 0;
+}
+
+int copyMpssMetadata(uint32_t pas, const uint8_t *src, uint64_t bytes, uint64_t &phys) {
+    const uint32_t at = pas == 38 ? 0x1000 : 0x4000;
+    const uint32_t limit = pas == 38 ? 0x4000 : 0x8000;
+    if (!gMpssLow.va || !bytes || bytes > limit - at || (bytes & 3)) return -22;
+    auto *dest = reinterpret_cast<volatile uint32_t *>(gMpssLow.va + at);
+    const auto *words = reinterpret_cast<const uint32_t *>(src);
+    for (uint32_t i = 0; i < bytes / 4; ++i) dest[i] = words[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t i = 0; i < bytes / 4; ++i)
+        if (dest[i] != words[i]) return -5;
+    phys = gMpssLowBase + at;
+    IOLog("HOUJI MPSS: pas=%u low_readback=ok bytes=%llu above4g=%d\n",
+          pas, (unsigned long long)bytes, !!(phys >> 32));
+    return 0;
+}
+
 // init_image with the metadata in physically contiguous memory, then the memory setup of a relocatable image.
 int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
@@ -363,16 +397,21 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (!va) return -12;
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     IOByteCount contiguous = 0;
-    const uint64_t phys = image.meta->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    uint64_t phys = image.meta->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
     if (pas == 38 || pas == 4) {
-        IOLog("HOUJI MPSS: pas=%u metadata=%llu crc32=%08x contiguous=%llu aligned=%d above4g=%d\n",
+        IOLog("HOUJI MPSS: pas=%u metadata=%llu crc32=%08x contiguous=%llu aligned=%d staging_above4g=%d\n",
               pas, (unsigned long long)bytes, mpssMetadataCrc(va, bytes),
               (unsigned long long)contiguous, !(phys & 4095), !!(phys >> 32));
         if ((phys & 4095) || contiguous < bytes) return -22;
     }
     if (!phys) return -12;
-    cleanToPoc(va, bytes);
-    image.submitted = true;
+    if ((pas == 38 || pas == 4) && gMpssLowBase) {
+        const int rc = copyMpssMetadata(pas, va, bytes, phys);
+        if (rc) return rc;
+    } else {
+        cleanToPoc(va, bytes);
+        image.submitted = true;
+    }
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
@@ -843,6 +882,12 @@ void startMpss() {
     int timeout = 0;
     if (!PE_parse_boot_argn("houji-autoreboot", &timeout, sizeof(timeout)) ||
         timeout < 60 || timeout > 240 || houji_mpss_unmanaged() != 0x1f) return;
+    int low = 0;
+    if (PE_parse_boot_argn("houji-mpss-low", &low, sizeof(low)) && low == 1) {
+        const int mapped = mapMpssMetadata();
+        IOLog("HOUJI MPSS: low_map_rc=%d\n", mapped);
+        if (mapped) return;
+    }
     int rc = openImage(dtb, "modem_dtb");
     if (!rc) rc = openImage(modem, "modem");
     if (!rc && (dtb.mdt.min_address != 0x9b000000 || qcom_mdt_span(&dtb.mdt) > 0x80000 ||
