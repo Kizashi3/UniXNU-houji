@@ -156,7 +156,7 @@ done
   -framework Foundation -framework Security \
   -o "$OUT_DIR/redwood_anisetted"
 
-"$WORK/ios-arm64e-clang" -Os -Wall -Wextra -fobjc-arc -fblocks -dynamiclib \
+"$WORK/ios-arm64e-clang" -Os -Wall -Wextra -fobjc-arc -fblocks -dynamiclib -Wl,-not_for_dyld_shared_cache \
   -install_name /System/Library/Extensions/libhouji-mescal.dylib \
   -I"$SRC_DIR" \
   -framework Foundation -framework CoreFoundation -framework Security -lobjc \
