@@ -342,6 +342,16 @@ int openImage(Image &image, const char *path) {
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
     return rc ? 1000 - rc : 0;
 }
+// Compare the exact metadata presented to PAS with the stock MDT on the host.
+uint32_t mpssMetadataCrc(const uint8_t *data, size_t size) {
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+    }
+    return ~crc;
+}
 // init_image with the metadata in physically contiguous memory, then the memory setup of a relocatable image.
 int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
@@ -350,10 +360,19 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
     image.prepared=true;
     uint8_t *va = static_cast<uint8_t *>(image.meta->getBytesNoCopy());
+    if (!va) return -12;
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
+    IOByteCount contiguous = 0;
+    const uint64_t phys = image.meta->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    if (pas == 38 || pas == 4) {
+        IOLog("HOUJI MPSS: pas=%u metadata=%llu crc32=%08x contiguous=%llu aligned=%d above4g=%d\n",
+              pas, (unsigned long long)bytes, mpssMetadataCrc(va, bytes),
+              (unsigned long long)contiguous, !(phys & 4095), !!(phys >> 32));
+        if ((phys & 4095) || contiguous < bytes) return -22;
+    }
+    if (!phys) return -12;
     cleanToPoc(va, bytes);
-    const uint64_t phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-    if(!phys)return -12;image.submitted=true;
+    image.submitted = true;
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
@@ -779,13 +798,16 @@ int mpssPower() {
     return submitProxyVotes(addresses, levels);
 }
 
-int bootMpssImage(Image &image, uint32_t pas, uint64_t base, uint64_t capacity) {
+int stageMpssImage(Image &image, uint32_t pas, uint64_t base, uint64_t capacity) {
     int rc = authenticateHeader(image, pas, base);
     IOLog("HOUJI MPSS: pas=%u header=%d scm=%d/%d\n", pas, rc, native_adsp_stats[13], native_adsp_stats[14]);
     if (rc) return rc;
     rc = loadSegments(image, base, capacity);
     IOLog("HOUJI MPSS: pas=%u load=%d\n", pas, rc);
-    if (rc) return rc;
+    return rc;
+}
+
+int resetMpssImage(uint32_t pas) {
     const ScmResult result = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1,0,0,0), pas, 0, 0);
     IOLog("HOUJI MPSS: pas=%u auth_reset=%d/%d\n", pas, (int)result.x0, (int)result.x1);
     return scmOk(result) ? 0 : -5;
@@ -826,13 +848,19 @@ void startMpss() {
     if (!rc && (dtb.mdt.min_address != 0x9b000000 || qcom_mdt_span(&dtb.mdt) > 0x80000 ||
                 modem.mdt.min_address != 0x8bc00000 || qcom_mdt_span(&modem.mdt) > 0xf400000))
         rc = -22;
-    if (!rc) rc = mpssPower();
-    IOLog("HOUJI MPSS: power_rc=%d\n", rc);
+    // Match qcom_q6v5_pas: prepare the DTB in the load phase, then
+    // enable proxy rails before authenticating it in the start phase.
     if (!rc) rc = assignMpssPools();
-    if (!rc) rc = bootMpssImage(dtb, 38, 0x9b000000, 0x80000);
+    if (!rc) rc = stageMpssImage(dtb, 38, 0x9b000000, 0x80000);
+    if (!rc) {
+        rc = mpssPower();
+        IOLog("HOUJI MPSS: power_rc=%d\n", rc);
+    }
+    if (!rc) rc = resetMpssImage(38);
+    if (!rc) rc = stageMpssImage(modem, 4, 0x8bc00000, 0xf400000);
     if (!rc) {
         ring(2, QCOM_IPCC_SIGNAL_SMP2P);
-        rc = bootMpssImage(modem, 4, 0x8bc00000, 0xf400000);
+        rc = resetMpssImage(4);
     }
     release(dtb);
     release(modem);
