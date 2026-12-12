@@ -1007,11 +1007,14 @@ QcomQrtr gMpssQrtr;
 uint8_t gMpssIntents[4 * 4096];
 QcomGlinkChannel *gMpssAtChannel;
 uint8_t gMpssAtIntents[2 * 0x4000];
-enum class MpssAtStep { ReadBefore, Enable, ReadAfter, Done };
+enum class MpssAtStep { ReadBefore, ReadCapabilities, Enable, ReadAfter, Done };
 MpssAtStep gMpssAtStep;
 bool gMpssAtWaiting, gMpssAtDiscardLine;
+bool gMpssAtAllowReset, gMpssAtSupportsReset, gMpssAtUseReset;
 int gMpssAtFunction = -1;
 uint64_t gMpssAtDeadline;
+uint64_t gMpssAtResetAfter;
+uint64_t gMpssAtVerifyAfter;
 char gMpssAtLine[64];
 unsigned gMpssAtLineLength;
 struct MpssPacket {uint32_t length; uint8_t data[512];};
@@ -1237,10 +1240,52 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
 }
 
 void mpssAtState(void *, QcomGlinkChannel *, int up) {
-    IOLog("HOUJI CELL: DS AT channel up=%d\n", up);
+    IOLog("HOUJI CELL: DS AT channel up=%d step=%u awaiting=%d\n",
+          up, (unsigned)gMpssAtStep, gMpssAtWaiting);
     if (!up) {
+        const bool confirmReset = gMpssAtUseReset &&
+            ((gMpssAtStep == MpssAtStep::Enable && gMpssAtWaiting) || gMpssAtStep == MpssAtStep::ReadAfter);
         gMpssAtWaiting = false;
-        gMpssAtStep = MpssAtStep::Done;
+        gMpssAtStep = confirmReset ? MpssAtStep::ReadAfter : MpssAtStep::Done;
+        if (confirmReset) clock_interval_to_deadline(1500, kMillisecondScale, &gMpssAtVerifyAfter);
+    }
+}
+
+void skipAtSpace(const char *&text) {
+    while (*text == ' ' || *text == '\t') ++text;
+}
+
+int readAtNumber(const char *&text) {
+    skipAtSpace(text);
+    if (*text < '0' || *text > '9') return -1;
+    int value = 0;
+    while (*text >= '0' && *text <= '9' && value <= 127)
+        value = value * 10 + *text++ - '0';
+    if (value > 127) return -1;
+    skipAtSpace(text);
+    return value;
+}
+
+bool atListIncludesOne(const char *&text, bool &includesOne) {
+    skipAtSpace(text);
+    if (*text++ != '(') return false;
+    includesOne = false;
+    for (;;) {
+        const int first = readAtNumber(text);
+        if (first < 0) return false;
+        int last = first;
+        if (*text == '-') {
+            ++text;
+            last = readAtNumber(text);
+            if (last < first) return false;
+        }
+        if (first <= 1 && last >= 1) includesOne = true;
+        if (*text == ')') {
+            ++text;
+            skipAtSpace(text);
+            return true;
+        }
+        if (*text++ != ',') return false;
     }
 }
 
@@ -1248,12 +1293,14 @@ void mpssAtResultLine() {
     const char *line = gMpssAtLine;
     if (!strncmp(line, "+CFUN:", 6) && gMpssAtStep != MpssAtStep::Enable) {
         const char *value = line + 6;
-        while (*value == ' ') ++value;
-        if (*value < '0' || *value > '9') return;
-        int mode = 0;
-        while (*value >= '0' && *value <= '9' && mode <= 127)
-            mode = mode * 10 + *value++ - '0';
-        if (!*value && mode <= 127) gMpssAtFunction = mode;
+        if (gMpssAtStep == MpssAtStep::ReadCapabilities) {
+            bool full = false, reset = false;
+            gMpssAtSupportsReset = atListIncludesOne(value, full) && *value++ == ',' &&
+                                  atListIncludesOne(value, reset) && !*value && full && reset;
+        } else {
+            const int mode = readAtNumber(value);
+            if (mode >= 0 && !*value) gMpssAtFunction = mode;
+        }
         return;
     }
     const bool ok = !strcmp(line, "OK");
@@ -1261,16 +1308,32 @@ void mpssAtResultLine() {
     gMpssAtWaiting = false;
     const MpssAtStep step = gMpssAtStep;
     gMpssAtStep = MpssAtStep::Done;
+    if (step == MpssAtStep::ReadCapabilities) {
+        IOLog("HOUJI CELL: AT CFUN capability result=%d reset_supported=%d\n", ok, gMpssAtSupportsReset);
+        if (ok && gMpssAtSupportsReset) {
+            gMpssAtUseReset = true;
+            gMpssAtStep = MpssAtStep::Enable;
+            // Let the recovery log worker persist the reported capability before the reset.
+            clock_interval_to_deadline(5500, kMillisecondScale, &gMpssAtResetAfter);
+        }
+        return;
+    }
     if (step == MpssAtStep::Enable) {
-        IOLog("HOUJI CELL: AT CFUN full-function result=%d\n", ok);
-        if (ok) gMpssAtStep = MpssAtStep::ReadAfter;
+        IOLog("HOUJI CELL: AT CFUN full-function reset=%d result=%d\n", gMpssAtUseReset, ok);
+        if (ok) {
+            gMpssAtStep = MpssAtStep::ReadAfter;
+            if (gMpssAtUseReset) clock_interval_to_deadline(1500, kMillisecondScale, &gMpssAtVerifyAfter);
+        }
         return;
     }
     IOLog("HOUJI CELL: AT CFUN query after_enable=%d result=%d value=%d\n",
           step == MpssAtStep::ReadAfter, ok, gMpssAtFunction);
-    if (step == MpssAtStep::ReadBefore && ok && (gMpssAtFunction == 0 || gMpssAtFunction == 4) &&
-        gMpssOperatingMode == kMpssOffline)
-        gMpssAtStep = MpssAtStep::Enable;
+    if (step == MpssAtStep::ReadBefore && ok && gMpssOperatingMode == kMpssOffline) {
+        if (gMpssAtFunction == 0 || gMpssAtFunction == 4)
+            gMpssAtStep = MpssAtStep::Enable;
+        if (gMpssAtFunction == 7 && gMpssAtAllowReset)
+            gMpssAtStep = MpssAtStep::ReadCapabilities;
+    }
 }
 
 void mpssAtReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -1302,13 +1365,18 @@ void serviceMpssAt() {
     }
     if (gMpssPrimaryGw != 0) return;
     const bool enable = gMpssAtStep == MpssAtStep::Enable;
+    if (enable && gMpssAtUseReset && mach_absolute_time() < gMpssAtResetAfter) return;
+    if (gMpssAtStep == MpssAtStep::ReadAfter && mach_absolute_time() < gMpssAtVerifyAfter) return;
     if (enable && gMpssOperatingMode != kMpssOffline) {
         gMpssAtStep = MpssAtStep::Done;
         return;
     }
-    const char *command = enable ? "AT+CFUN=1\r" : "AT+CFUN?\r";
+    const char *command = "AT+CFUN?\r";
+    if (gMpssAtStep == MpssAtStep::ReadCapabilities) command = "AT+CFUN=?\r";
+    if (enable) command = gMpssAtUseReset ? "AT+CFUN=1,1\r" : "AT+CFUN=1\r";
     if (qcom_glink_send(&gMpssGlink, gMpssAtChannel, command, (uint32_t)strlen(command)) != QcomGlinkOk) return;
     gMpssAtFunction = -1;
+    gMpssAtSupportsReset = false;
     gMpssAtLineLength = 0;
     gMpssAtDiscardLine = false;
     gMpssAtWaiting = true;
@@ -1503,7 +1571,8 @@ int startMpssGlink() {
     gMpssChannel = qcom_glink_channel(&gMpssGlink, "IPCRTR", 4096, 4, gMpssIntents, &client, nullptr, 1);
     if (!gMpssChannel) return -ENOSPC;
     int atProbe = 0;
-    if (PE_parse_boot_argn("houji-cell-at", &atProbe, sizeof atProbe) && atProbe == 1) {
+    if (PE_parse_boot_argn("houji-cell-at", &atProbe, sizeof atProbe) && (atProbe == 1 || atProbe == 2)) {
+        gMpssAtAllowReset = atProbe == 2;
         const QcomGlinkClient atClient = {mpssAtState, mpssAtReceive};
         gMpssAtChannel = qcom_glink_channel(&gMpssGlink, "DS", 0x4000, 2, gMpssAtIntents, &atClient, nullptr, 1);
         IOLog("HOUJI CELL: DS AT registration=%d\n", gMpssAtChannel != nullptr);
