@@ -244,7 +244,7 @@ bool readResources() {
       !houji_cmd_find(&r,"lmx.lvl",&gLmx) && !houji_cmd_find(&r,"xo.lvl",&gXo);
     unmap(db);return ok;
 }
-int vote(uint32_t lcx,uint32_t lmx) {
+int submitProxyVotes(const uint32_t *addresses, const uint32_t *values) {
     const unsigned tcs=1;const uint32_t base=kRscTcs+tcs*gLayout.tcs_stride;
     if(!rd(gRsc,base+gLayout.status) || rd(gRsc,base+gLayout.cmd_enable) ||
        (rd(gRsc,kRscTcs+gLayout.irq_status)&(1u<<tcs)))return -16;
@@ -252,9 +252,6 @@ int vote(uint32_t lcx,uint32_t lmx) {
         gTcs=tcs;gRscIrqBits=1u<<tcs;
         wr(gRsc,kRscTcs,rd(gRsc,kRscTcs)|gRscIrqBits);
     }
-    const uint32_t addresses[]={gLcx.address,gLmx.address,gXo.address};
-    // Stock pineapple XO ARC has offset 0 and on value 3, not an aux index.
-    const uint32_t values[]={lcx,lmx,(lcx||lmx)?3u:0u};
     QcomRpmhWrite writes[20];
     const unsigned n=qcom_rpmh_active_request(&gLayout,tcs,addresses,values,3,writes,20);
     if(!n)return -22;
@@ -272,20 +269,29 @@ int vote(uint32_t lcx,uint32_t lmx) {
     if(!done)return -60; // Do not clear or reprogram an uncertain in-flight TCS.
     const unsigned m=qcom_rpmh_finish(&gLayout,tcs,writes,20);
     for(unsigned i=0;i<m;i++)wr(gRsc,kRscTcs+writes[i].offset,writes[i].value);
+    return 0;
+}
+int vote(uint32_t lcx,uint32_t lmx) {
+    const uint32_t addresses[]={gLcx.address,gLmx.address,gXo.address};
+    // Stock pineapple XO ARC has offset 0 and on value 3, not an aux index.
+    const uint32_t values[]={lcx,lmx,(lcx||lmx)?3u:0u};
+    const int rc = submitProxyVotes(addresses, values);
+    if (rc) return rc;
     native_adsp_stats[15]=(native_adsp_stats[15]&~0xffff)|(int32_t)(lcx|lmx<<8);
     gProxyHeld=lcx||lmx;return 0;
 }
 
 // ---- secure world calls ----
 struct ScmResult {int64_t x0; uint64_t x1;};
-ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c,
+              uint64_t extra = 0, uint32_t svc = QCOM_SCM_SVC_PIL) {
     ScmResult result = {-1, 0};
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
+        uint64_t function = qcom_scm_fn(svc, command), session = 0;
         unsigned resumes = 0;
         for (;;) {
             register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
-                              x4 __asm__("x4") = c, x5 __asm__("x5") = 0, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
+                              x4 __asm__("x4") = c, x5 __asm__("x5") = extra, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
             __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                              :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
             result = {(int64_t)x0, x1};
@@ -640,6 +646,8 @@ bool surveyMpssResources() {
 
 // Only publish a new AP-owned entry on a cold link. Never reset an existing
 // channel, allocate a peer item, or signal a remote processor that is offline.
+QcomSmp2p gMpssP2p;
+bool gMpssRequested;
 int prepareMpssOutbound() {
     if (!lockSmem()) return -16;
     QcomSmemPartition part = {};
@@ -653,7 +661,7 @@ int prepareMpssOutbound() {
     if (!rc) rc = qcom_smem_find(&gSmem, &part, 428, &at, &bytes);
     if (!rc && (bytes != QCOM_SMP2P_ITEM_BYTES || (at & 3))) rc = -22;
     if (!rc) {
-        QcomSmp2p local = {};
+        QcomSmp2p &local = gMpssP2p;
         auto *out = reinterpret_cast<volatile uint32_t *>(gSmemW.va + at);
         qcom_smp2p_init_out(&local, out, 0, 1);
         if (qcom_smp2p_add_entry(&local, "master-kernel") != 0) rc = -22;
@@ -698,17 +706,139 @@ void surveyMpssChannel() {
 
 void surveyMpss() {
     int enabled = 0;
-    if (!PE_parse_boot_argn("houji-mpss-probe", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2))
+    if (!PE_parse_boot_argn("houji-mpss-probe", &enabled, sizeof(enabled)) || (enabled < 1 || enabled > 3))
         return;
     const int dtb = checkMpssImage("modem_dtb", 0x9b000000, 0x80000);
     const int modem = checkMpssImage("modem", 0x8bc00000, 0xf400000);
     IOLog("HOUJI MPSS: layout_ok=%d\n", !dtb && !modem);
     surveyMpssChannel();
-    if (!dtb && !modem && surveyMpssResources() && enabled == 2) {
+    if (!dtb && !modem && surveyMpssResources() && enabled >= 2) {
         const int rc = prepareMpssOutbound();
         IOLog("HOUJI MPSS: master-kernel create_rc=%d\n", rc);
         if (!rc) surveyMpssChannel();
+        gMpssRequested = !rc && enabled == 3;
     }
+}
+
+
+// The three no-map ranges in Houji's mpss_dsm_mem_reg, in DT order.
+// SCM MP_ASSIGN uses the first three arguments in registers and the remaining
+// four in a DMA buffer. Only these fixed, unmanaged pools are transferable.
+int assignMpssPools() {
+    static const uint64_t pools[][2] = {
+        {0x86b00000, 0x4900000}, {0x8b400000, 0x800000}, {0x84800000, 0x200000}
+    };
+    auto *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        4096, 0xfffffffffffff000ull);
+    if (!buf) return -12;
+    if (buf->prepare() != kIOReturnSuccess) { buf->release(); return -12; }
+    const uint64_t phys = buf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    auto *words = static_cast<uint64_t *>(buf->getBytesNoCopy());
+    int rc = (!phys || !words) ? -12 : 0;
+    for (unsigned i = 0; !rc && i < 3; ++i) {
+        bzero(words, 4096);
+        words[0] = pools[i][0];
+        words[1] = pools[i][1];
+        words[8] = 3; // source VMID HLOS (one uint32_t)
+        words[16] = (6ull << 32) | 15; // MSS_MSA, read/write, no context
+        words[24] = 4;
+        words[25] = phys + 128;
+        words[26] = 24;
+        words[27] = 0;
+        cleanToPoc(words, 256);
+        const uint32_t args = 7 | (QCOM_SCM_RO << 4) | (QCOM_SCM_RO << 8) | (QCOM_SCM_RO << 12);
+        const ScmResult result = scm(0x16, args, phys, 16, phys + 64, phys + 192, 0x0c);
+        IOLog("HOUJI MPSS: pool=%u assign=%d/%d\n", i, (int)result.x0, (int)result.x1);
+        if (!scmOk(result)) rc = -5;
+    }
+    buf->complete();
+    buf->release();
+    return rc;
+}
+
+int mpssPower() {
+    Window db = {};
+    if (!mapWindow(db, kCmdDb, kCmdDbSize)) return -12;
+    HoujiCmdDb reader = {sparseWord, &db, (uint32_t)kCmdDbSize, 0, 0};
+    QcomRpmhResource cx = {}, mss = {};
+    uint32_t levels[] = {0, 0, 3};
+    // The stock mx-supply is the MSS ARC, not the system MX ARC.
+    const bool valid = !houji_cmd_find(&reader, "cx.lvl", &cx) &&
+        !houji_cmd_find(&reader, "mss.lvl", &mss) &&
+        !qcom_rpmh_level_index(&cx, 0x180, &levels[0]) &&
+        !qcom_rpmh_level_index(&mss, 0x140, &levels[1]) &&
+        cx.levels[levels[0]] >= 0x180 && mss.levels[levels[1]] >= 0x140;
+    unmap(db);
+    IOLog("HOUJI MPSS: rails valid=%d cx=%u mss=%u\n", valid, levels[0], levels[1]);
+    if (!valid) return -22;
+    if (qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: modem, val: on}") != QcomQmpSending)
+        return -16;
+    if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) return -60;
+    const uint32_t addresses[] = {cx.address, mss.address, gXo.address};
+    return submitProxyVotes(addresses, levels);
+}
+
+int bootMpssImage(Image &image, uint32_t pas, uint64_t base, uint64_t capacity) {
+    int rc = authenticateHeader(image, pas, base);
+    IOLog("HOUJI MPSS: pas=%u header=%d scm=%d/%d\n", pas, rc, native_adsp_stats[13], native_adsp_stats[14]);
+    if (rc) return rc;
+    rc = loadSegments(image, base, capacity);
+    IOLog("HOUJI MPSS: pas=%u load=%d\n", pas, rc);
+    if (rc) return rc;
+    const ScmResult result = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1,0,0,0), pas, 0, 0);
+    IOLog("HOUJI MPSS: pas=%u auth_reset=%d/%d\n", pas, (int)result.x0, (int)result.x1);
+    return scmOk(result) ? 0 : -5;
+}
+
+int awaitMpssReady() {
+    uint64_t deadline;
+    clock_interval_to_deadline(8000, kMillisecondScale, &deadline);
+    while (mach_absolute_time() < deadline) {
+        if (!gMpssP2p.in) {
+            HoujiSmemReader reader = {sparseWord, &gSmemW, (uint32_t)kSmemSize, 0, 8192, 0, 0};
+            HoujiSmemPart part = {};
+            uint32_t at = 0, bytes = 0;
+            if (!houji_smem_partition_ro(&reader, 0, 1, &part) &&
+                !houji_smem_item_ro(&reader, &part, 435, &at, &bytes) &&
+                !(at & 3) && bytes >= QCOM_SMP2P_ITEM_BYTES)
+                gMpssP2p.in = reinterpret_cast<volatile uint32_t *>(gSmemW.va + at);
+        }
+        uint32_t state = 0, changed = 0;
+        if (qcom_smp2p_service(&gMpssP2p, "slave-kernel", &state, &changed))
+            ring(2, QCOM_IPCC_SIGNAL_SMP2P);
+        if (state & kFatal) return -5;
+        if (state & kReady) return 0;
+        service(waitEvents(10));
+    }
+    return -60;
+}
+
+// One shot in the serialized ADSP worker. PAS-owned resources and proxy votes
+// stay pinned until the timed recovery reboot, including on partial startup.
+void startMpss() {
+    static Image dtb, modem;
+    int timeout = 0;
+    if (!PE_parse_boot_argn("houji-autoreboot", &timeout, sizeof(timeout)) ||
+        timeout < 60 || timeout > 240 || houji_mpss_unmanaged() != 0x1f) return;
+    int rc = openImage(dtb, "modem_dtb");
+    if (!rc) rc = openImage(modem, "modem");
+    if (!rc && (dtb.mdt.min_address != 0x9b000000 || qcom_mdt_span(&dtb.mdt) > 0x80000 ||
+                modem.mdt.min_address != 0x8bc00000 || qcom_mdt_span(&modem.mdt) > 0xf400000))
+        rc = -22;
+    if (!rc) rc = mpssPower();
+    IOLog("HOUJI MPSS: power_rc=%d\n", rc);
+    if (!rc) rc = assignMpssPools();
+    if (!rc) rc = bootMpssImage(dtb, 38, 0x9b000000, 0x80000);
+    if (!rc) {
+        ring(2, QCOM_IPCC_SIGNAL_SMP2P);
+        rc = bootMpssImage(modem, 4, 0x8bc00000, 0xf400000);
+    }
+    release(dtb);
+    release(modem);
+    if (!rc) rc = awaitMpssReady();
+    IOLog("HOUJI MPSS: startup_rc=%d\n", rc);
+    surveyMpssChannel();
 }
 
 void adspWorker() {
@@ -720,6 +850,7 @@ void adspWorker() {
     stage(StMapped);survey();stage(StSurveyed);
     surveyMpss();
     if(!(native_adsp_stats[4]&(1<<8)) || !start() || !startGlink())return;
+    if (gMpssRequested) startMpss();
     for(;;) {
         if((gSlave&kFatal) || gGlink.broken) {
             for(unsigned i=0;i<gClientCount;i++)clientState(&gClients[i],gClients[i].glink,0);
