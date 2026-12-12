@@ -884,18 +884,27 @@ int awaitMpssReady() {
 // MPSS and LPASS use different SMEM partitions and GLINK rings. Keep their QRTR endpoints
 // independent, and log only status fields. All MPSS callbacks run on the same worker.
 enum {kMpssWds = 1, kMpssDms = 2, kMpssNas = 3, kMpssUim = 11, kMpssPort = 0x4000};
+constexpr uint16_t kMpssSetOperatingMode = 0x002e;
+constexpr uint16_t kMpssGetCardStatus = 0x002f;
+constexpr uint16_t kMpssChangeProvisioning = 0x0038;
+constexpr uint16_t kMpssNoProvisioning = 0xffff;
 struct MpssQuery {
     uint32_t service;
     uint16_t message, transaction;
     uint32_t node, port;
 };
 MpssQuery gMpssQueries[] = {
-    {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, 0x002f, 0, 0, 0},
+    {kMpssDms, 0x002d, 0, 0, 0}, {kMpssUim, kMpssGetCardStatus, 0, 0, 0},
     {kMpssNas, 0x0024, 0, 0, 0}, {kMpssWds, 0x0022, 0, 0, 0},
-    {kMpssDms, 0x002e, 0, 0, 0}
+    {kMpssUim, kMpssChangeProvisioning, 0, 0, 0},
+    {kMpssDms, kMpssSetOperatingMode, 0, 0, 0}
 };
 unsigned gMpssOperatingMode = 255, gMpssOnlineAttempts;
 bool gMpssOnlineAccepted;
+uint16_t gMpssPrimaryGw = kMpssNoProvisioning;
+uint8_t gMpssSlot1Aid[32];
+uint8_t gMpssSlot1AidLength;
+bool gMpssProvisionAttempted;
 QcomGlink gMpssGlink;
 QcomGlinkChannel *gMpssChannel;
 QcomQrtr gMpssQrtr;
@@ -974,6 +983,29 @@ int sendMpssQrtr(void *, const uint8_t *data, uint32_t length) {
 
 unsigned mpssLe16(const uint8_t *p) {return p[0] | (unsigned)p[1] << 8;}
 
+void updateMpssCardStatus(const uint8_t *value, uint32_t size) {
+    gMpssPrimaryGw = kMpssNoProvisioning;
+    gMpssSlot1AidLength = 0;
+    if (size < 9) return;
+    gMpssPrimaryGw = (uint16_t)mpssLe16(value);
+    const unsigned slotCount = value[8];
+    const int slot1State = slotCount && size >= 10 ? value[9] : -1;
+    IOLog("HOUJI CELL: UIM slots=%u first_slot_state=%d primary_gw=0x%04x\n",
+          slotCount, slot1State, (unsigned)gMpssPrimaryGw);
+    if (!slotCount || size < 22) return;
+    const unsigned appCount = value[14];
+    if (!appCount) return;
+    const unsigned type = value[15], state = value[16], aidLength = value[21];
+    IOLog("HOUJI CELL: UIM first_slot apps=%u first_app_type=%u first_app_state=%u aid_bytes=%u\n",
+          appCount, type, state, aidLength);
+    // Slot 1, a single USIM, and no existing primary GW session.
+    if (gMpssPrimaryGw != kMpssNoProvisioning || slot1State != 1 || appCount != 1 ||
+        type != 2 || (state != 1 && state != 7) || !aidLength ||
+        aidLength > sizeof gMpssSlot1Aid || size - 22 < aidLength + 7) return;
+    memcpy(gMpssSlot1Aid, value + 22, aidLength);
+    gMpssSlot1AidLength = (uint8_t)aidLength;
+}
+
 void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length) {
     QcomQmiMessage message = {};
     if (qcom_qmi_parse(data, length, &message) || message.type != QCOM_QMI_RESPONSE) return;
@@ -988,9 +1020,13 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
                   (result && size == 4) ? (int)mpssLe16(result + 2) : -1);
             return;
         }
-        if (query.service == kMpssDms && query.message == 0x002e) {
+        if (query.service == kMpssDms && query.message == kMpssSetOperatingMode) {
             gMpssOnlineAccepted = true;
             IOLog("HOUJI CELL: DMS online request accepted\n");
+            return;
+        }
+        if (query.service == kMpssUim && query.message == kMpssChangeProvisioning) {
+            IOLog("HOUJI CELL: UIM slot 1 provisioning request accepted\n");
             return;
         }
         const uint8_t *value = qcom_qmi_tlv(&message, query.service == kMpssUim ? 0x10 : 0x01, &size);
@@ -1011,13 +1047,7 @@ void receiveMpssReply(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t port
             }
             break;
         case kMpssUim:
-            if (size >= 9)
-                IOLog("HOUJI CELL: UIM slots=%u first_slot_state=%d primary_slot=%u\n", (unsigned)value[8],
-                      (value[8] && size >= 10) ? value[9] : -1, (unsigned)value[1]);
-            if (size >= 15 && value[8])
-                IOLog("HOUJI CELL: UIM first_slot apps=%u first_app_type=%d first_app_state=%d\n",
-                      (unsigned)value[14], (value[14] && size>=17)?value[15]:-1,
-                      (value[14] && size>=17)?value[16]:-1);
+            updateMpssCardStatus(value, size);
             break;
         case kMpssNas:
             if (size >= 5 && value[4] <= size - 5) {
@@ -1042,6 +1072,9 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     gMpssHead = gMpssQueued = 0;
     gMpssHello = false;
     gMpssOperatingMode=255;gMpssOnlineAttempts=0;gMpssOnlineAccepted=false;
+    gMpssPrimaryGw = kMpssNoProvisioning;
+    gMpssSlot1AidLength = 0;
+    gMpssProvisionAttempted = false;
     for (auto &query : gMpssQueries) query.transaction = 0;
     if (!up) return;
     qcom_qrtr_init(&gMpssQrtr, 1, sendMpssQrtr, nullptr);
@@ -1089,28 +1122,49 @@ void readMpssCrash() {
 }
 
 void queryMpssStatus() {
+    int provisionSlot1 = 0;
+    const bool provision = PE_parse_boot_argn("houji-uim-slot1", &provisionSlot1, sizeof provisionSlot1) &&
+                           provisionSlot1 == 1;
     for (auto &query : gMpssQueries) {
-        const bool setOnline = query.service == kMpssDms && query.message == 0x002e;
+        const bool setOnline = query.service == kMpssDms && query.message == kMpssSetOperatingMode;
+        const bool setProvision = query.service == kMpssUim && query.message == kMpssChangeProvisioning;
+        if (query.transaction)
+            IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
+        query.transaction = 0;
+        if (setProvision && (!provision || gMpssProvisionAttempted || !gMpssSlot1AidLength)) continue;
         if (setOnline) {
             int enabled=0;
             if (gMpssOnlineAccepted || gMpssOnlineAttempts>=3 ||
                 (gMpssOperatingMode!=1 && gMpssOperatingMode!=3) ||
+                (provision && gMpssPrimaryGw != 0) ||
                 !PE_parse_boot_argn("houji-cell-online",&enabled,sizeof enabled) || enabled!=1) continue;
         }
-        if (query.transaction)
-            IOLog("HOUJI CELL: QMI service=%u msg=0x%x timeout\n", query.service, query.message);
-        query.transaction = 0;
         const int remote = qcom_qrtr_find_remote(&gMpssQrtr, query.service);
         if (remote < 0) continue;
         const auto &server = gMpssQrtr.remote[remote];
         if (!++gMpssTxn) ++gMpssTxn;
-        const uint8_t request[QCOM_QMI_HEADER+4] = {
+        uint8_t request[QCOM_QMI_HEADER + 10 + sizeof gMpssSlot1Aid] = {
             QCOM_QMI_REQUEST, (uint8_t)gMpssTxn, (uint8_t)(gMpssTxn >> 8),
-            (uint8_t)query.message, (uint8_t)(query.message >> 8), (uint8_t)(setOnline?4:0), 0,
-            1, 1, 0, 0
+            (uint8_t)query.message, (uint8_t)(query.message >> 8)
         };
-        const uint32_t bytes=QCOM_QMI_HEADER+(setOnline?4:0);
+        if (setOnline) {
+            const uint8_t online[] = {0x01, 1, 0, 0}; // DMS mode: online.
+            request[5] = sizeof online;
+            memcpy(request + QCOM_QMI_HEADER, online, sizeof online);
+        } else if (setProvision) {
+            const uint8_t aidLength = gMpssSlot1AidLength;
+            // TLV 1 activates primary GW. TLV 0x10 names slot 1 and its USIM AID.
+            const uint8_t activation[] = {0x01, 2, 0, 0, 1, 0x10, (uint8_t)(2 + aidLength), 0, 1, aidLength};
+            request[5] = (uint8_t)(sizeof activation + aidLength);
+            memcpy(request + QCOM_QMI_HEADER, activation, sizeof activation);
+            memcpy(request + QCOM_QMI_HEADER + sizeof activation, gMpssSlot1Aid, aidLength);
+        }
+        const uint32_t bytes = QCOM_QMI_HEADER + request[5];
         if (!qcom_qrtr_send_data(&gMpssQrtr, kMpssPort, server.node, server.port, request, bytes)) {
+            if (setProvision) {
+                gMpssProvisionAttempted = true;
+                IOLog("HOUJI CELL: UIM slot 1 provisioning requested\n");
+            }
             if (setOnline) {
                 ++gMpssOnlineAttempts;
                 IOLog("HOUJI CELL: DMS online attempt=%u\n",gMpssOnlineAttempts);
