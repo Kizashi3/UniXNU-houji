@@ -1,0 +1,451 @@
+Opt-in (houji-sapd=1, default 0) on-device FairPlay SAP / Mescal support for iOS 18.6.2 (22G100):
+- Union-mount /private/var/ngpu/xpc over /System/Library/xpc (merged launchd.plist + detached .sig)
+  and /private/var/ngpu/usr-libexec over /usr/libexec (sapd-ios) when staged.
+- Combine HoujiKeyboardGeometry.dylib and libhouji-mescal.dylib in DYLD_INSERT_LIBRARIES for shared targets.
+- Extend AMFI __mac_syscall call 90 flags (0x23) for targeted Mescal processes.
+- Add opt-in (houji_sapd_ready != 0) MAP_JIT/mprotect fallback for sapd-ios and loopback 127.0.0.1:8099
+  bind/listen/connect exemptions. Zero behavior change when houji-sapd=0.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b1873e0..5710577 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -193,6 +193,63 @@
+ 
+ extern boolean_t vm_darkwake_mode;
+ extern volatile int houji_kb_geom_ready;
++extern volatile int houji_sapd_ready;
++volatile int houji_sapd_ready = 0;
++
++int houji_sapd_target_name(const char *name);
++int houji_sapd_proc_match(proc_t p);
++
++int
++houji_sapd_target_name(const char *name)
++{
++	static const char *const kSapdTargets[] = {
++		"AppStore",
++		"appstored",
++		"appstorecomponentsd",
++		"MobileStore",
++		"itunesstored",
++		"itunescloudd",
++		"Music",
++		"Books",
++		"Podcasts",
++		"TV",
++		"News",
++		"Stocks",
++		"Weather",
++		"weatherd",
++		"amsaccountsd",
++		"amsengagementd",
++		"amsondevicestoraged",
++		"promotedcontentd",
++		"akd",
++	};
++	if (name == NULL || name[0] == '\0') {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(kSapdTargets) / sizeof(kSapdTargets[0]); ++i) {
++		if (strcmp(name, kSapdTargets[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++int
++houji_sapd_proc_match(proc_t p)
++{
++	if (p == PROC_NULL) {
++		return 0;
++	}
++	if (houji_sapd_target_name(p->p_comm)) {
++		return 1;
++	}
++	/* p_comm is capped at MAXCOMLEN (16): cover >16-char daemon basenames. */
++	if (strcmp(p->p_comm, "appstorecomponen") == 0 ||
++	    strcmp(p->p_comm, "amsondevicestora") == 0) {
++		return 1;
++	}
++	return 0;
++}
+ /* enable crash reports on various exec failures */
+ static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
+ 
+@@ -6112,7 +6169,7 @@ exec_extract_strings(struct image_params *imgp)
+ 				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
+ 			}
+ 		}
+-		if (houji_kb_geom_ready) {
++		if (houji_kb_geom_ready || houji_sapd_ready) {
+ 			const char *ep = imgp->ip_strings;
+ 			size_t elen = slen;
+ 			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
+@@ -6120,25 +6177,55 @@ exec_extract_strings(struct image_params *imgp)
+ 				elen -= 16;
+ 			}
+ 			bool want_kb = false;
+-			if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
+-			    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
+-			    (elen >= 10 && memcmp(ep + elen - 10, "/Spotlight", 10) == 0) ||
+-			    (elen >= 12 && memcmp(ep + elen - 12, "/SpringBoard", 12) == 0)) {
+-				want_kb = true;
+-			} else if ((strncmp(ep, "/Applications/", 14) == 0 ||
+-			            strncmp(ep, "/System/Applications/", 21) == 0 ||
+-			            strncmp(ep, "/var/containers/Bundle/Application/", 35) == 0 ||
+-			            strncmp(ep, "/private/var/containers/Bundle/Application/", 43) == 0) &&
+-			           strnstr(ep, ".app/", elen) != NULL &&
+-			           strnstr(ep, ".appex/", elen) == NULL &&
+-			           strnstr(ep, ".xpc/", elen) == NULL &&
+-			           strnstr(ep, "WidgetRenderer", elen) == NULL) {
+-				want_kb = true;
+-			}
+-			if (want_kb) {
+-				static const char kKbInsert[] =
++			bool want_sapd = false;
++			if (houji_kb_geom_ready) {
++				if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
++				    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
++				    (elen >= 10 && memcmp(ep + elen - 10, "/Spotlight", 10) == 0) ||
++				    (elen >= 12 && memcmp(ep + elen - 12, "/SpringBoard", 12) == 0)) {
++					want_kb = true;
++				} else if ((strncmp(ep, "/Applications/", 14) == 0 ||
++				            strncmp(ep, "/System/Applications/", 21) == 0 ||
++				            strncmp(ep, "/var/containers/Bundle/Application/", 35) == 0 ||
++				            strncmp(ep, "/private/var/containers/Bundle/Application/", 43) == 0) &&
++				           strnstr(ep, ".app/", elen) != NULL &&
++				           strnstr(ep, ".appex/", elen) == NULL &&
++				           strnstr(ep, ".xpc/", elen) == NULL &&
++				           strnstr(ep, "WidgetRenderer", elen) == NULL) {
++					want_kb = true;
++				}
++			}
++			if (houji_sapd_ready && elen > 0) {
++				const char *slash = ep;
++				for (size_t si = 0; si < elen; ++si) {
++					if (ep[si] == '/') {
++						slash = ep + si + 1;
++					}
++				}
++				size_t blen = (size_t)((ep + elen) - slash);
++				char base[64];
++				if (blen > 0 && blen < sizeof(base)) {
++					memcpy(base, slash, blen);
++					base[blen] = '\0';
++					want_sapd = (houji_sapd_target_name(base) != 0);
++				}
++			}
++			user_addr_t dyld_env = USER_ADDR_NULL;
++			if (want_kb && want_sapd) {
++				static const char kInsertBoth[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiKeyboardGeometry.dylib:/System/Library/Extensions/libhouji-mescal.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertBoth);
++			} else if (want_kb) {
++				static const char kInsertKb[] =
+ 				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiKeyboardGeometry.dylib";
+-				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kKbInsert), UIO_SYSSPACE, TRUE);
++				dyld_env = CAST_USER_ADDR_T(kInsertKb);
++			} else if (want_sapd) {
++				static const char kInsertSapd[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhouji-mescal.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertSapd);
++			}
++			if (dyld_env != USER_ADDR_NULL) {
++				error = exec_add_user_string(imgp, dyld_env, UIO_SYSSPACE, TRUE);
+ 				if (error) {
+ 					goto bad;
+ 				}
+@@ -6148,10 +6235,19 @@ exec_extract_strings(struct image_params *imgp)
+ 				}
+ 				imgp->ip_argspace -= new_ptr_size;
+ 				imgp->ip_envc++;
+-				static uint32_t houji_kb_inj_logs = 0;
+-				uint32_t kseq = os_atomic_inc_orig(&houji_kb_inj_logs, relaxed);
+-				if (kseq < 32u) {
+-					printf("HOUJI-KB-INJECT #%u: %.*s\n", kseq + 1u, (int)elen, ep);
++				if (want_kb) {
++					static uint32_t houji_kb_inj_logs = 0;
++					uint32_t kseq = os_atomic_inc_orig(&houji_kb_inj_logs, relaxed);
++					if (kseq < 32u) {
++						printf("HOUJI-KB-INJECT #%u: %.*s\n", kseq + 1u, (int)elen, ep);
++					}
++				}
++				if (want_sapd) {
++					static uint32_t houji_sapd_inj_logs = 0;
++					uint32_t sseq = os_atomic_inc_orig(&houji_sapd_inj_logs, relaxed);
++					if (sseq < 32u) {
++						printf("HOUJI-SAPD-INJECT #%u: %.*s (kb=%d)\n", sseq + 1u, (int)elen, ep, want_kb ? 1 : 0);
++					}
+ 				}
+ 			}
+ 		}
+@@ -8417,6 +8513,59 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 			printf("HOUJI-WALLPAPER-7565: stage=%d err=%d\n", wp2_stage, wp2_err);
+ 		}
+ 	}
++
++	/* HOUJI-SAPD (strictly opt-in via houji-sapd=1, default 0): union-mount
++	 * /private/var/ngpu/xpc -> /System/Library/xpc (for merged launchd.plist/.sig) and
++	 * /private/var/ngpu/usr-libexec -> /usr/libexec (for sapd-ios), prepare sapd-home,
++	 * and arm libhouji-mescal.dylib injection once /System/Library/Extensions/libhouji-mescal.dylib is live. */
++	{
++		uint32_t sapd_arg = 0;
++		PE_parse_boot_argn("houji-sapd", &sapd_arg, sizeof(sapd_arg));
++		if (sapd_arg != 0) {
++			vfs_context_t sctx = vfs_context_current();
++			vnode_t vp = NULLVP;
++			int has_bin = 0, has_ext = 0, has_plist = 0, has_sig = 0;
++			if (!vnode_lookup("/private/var/ngpu/usr-libexec/sapd-ios", VNODE_LOOKUP_NOFOLLOW, &vp, sctx)) {
++				vnode_put(vp);
++				has_bin = 1;
++			}
++			if (!vnode_lookup("/System/Library/Extensions/libhouji-mescal.dylib", VNODE_LOOKUP_NOFOLLOW, &vp, sctx)) {
++				vnode_put(vp);
++				has_ext = 1;
++			}
++			if (!vnode_lookup("/private/var/ngpu/xpc/launchd.plist", VNODE_LOOKUP_NOFOLLOW, &vp, sctx)) {
++				vnode_put(vp);
++				has_plist = 1;
++			}
++			if (!vnode_lookup("/private/var/ngpu/xpc/launchd.plist.sig", VNODE_LOOKUP_NOFOLLOW, &vp, sctx)) {
++				vnode_put(vp);
++				has_sig = 1;
++			}
++			int home_err = native_gpu_addon_parents(p, scratch,
++			    "/private/var/ngpu/sapd-home/Library/Caches/ipatool/sap/.keep");
++			volatile int xpc_stage = 0, xpc_err = -1;
++			volatile int libexec_stage = 0, libexec_err = -1;
++			if (has_bin && has_ext && has_plist && has_sig && home_err == 0) {
++				static const char xpc_src[] = "/private/var/ngpu/xpc";
++				static const char xpc_dst[] = "/System/Library/xpc";
++				static const char libexec_src[] = "/private/var/ngpu/usr-libexec";
++				static const char libexec_dst[] = "/usr/libexec";
++				native_gpu_addon_mount(p, scratch, 0x400, xpc_src, sizeof(xpc_src), xpc_dst, sizeof(xpc_dst),
++				    "/System/Library/xpc/foreground_user_endpoints.plist",
++				    "/System/Library/xpc/launchd.plist", &xpc_stage, &xpc_err);
++				native_gpu_addon_mount(p, scratch, 0x600, libexec_src, sizeof(libexec_src),
++				    libexec_dst, sizeof(libexec_dst),
++				    "/usr/libexec/launchd_cache_loader",
++				    "/usr/libexec/sapd-ios", &libexec_stage, &libexec_err);
++				if (xpc_stage == 5 && libexec_stage == 5) {
++					houji_sapd_ready = 1;
++				}
++			}
++			printf("HOUJI-SAPD: ready=%d files=%d/%d/%d/%d home=%d xpc=%d/%d libexec=%d/%d\n",
++			    houji_sapd_ready, has_bin, has_ext, has_plist, has_sig, home_err,
++			    xpc_stage, xpc_err, libexec_stage, libexec_err);
++		}
++	}
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index b23eb09..89ffc0e 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -81,6 +81,7 @@
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/proc_internal.h>
++extern volatile int houji_sapd_ready;
+ #include <sys/kauth.h>
+ #include <sys/resourcevar.h>
+ #include <sys/vnode_internal.h>
+@@ -473,6 +474,16 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 		 */
+ 		error = mac_proc_check_map_anon(p, current_cached_proc_cred(p),
+ 		    user_addr, user_size, prot, flags, &maxprot);
++		if (houji_sapd_ready != 0 && (flags & MAP_JIT) &&
++		    p != PROC_NULL && strcmp(p->p_comm, "sapd-ios") == 0 &&
++		    (error != 0 || (maxprot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) != (VM_PROT_WRITE | VM_PROT_EXECUTE))) {
++			static uint32_t houji_sapd_jit_logs = 0;
++			if (__atomic_fetch_add(&houji_sapd_jit_logs, 1u, __ATOMIC_RELAXED) < 8u) {
++				printf("HOUJI-SAPD: allow MAP_JIT for sapd-ios (orig err=%d maxprot=0x%x)\n", error, (unsigned)maxprot);
++			}
++			error = 0;
++			maxprot = VM_PROT_ALL;
++		}
+ 		if (error) {
+ 			return EINVAL;
+ 		}
+@@ -1266,6 +1277,14 @@ mprotect(__unused proc_t p, struct mprotect_args *uap, __unused int32_t *retval)
+ 	 */
+ 	error = mac_proc_check_mprotect(p, user_addr,
+ 	    user_size, prot);
++	if (error != 0 && houji_sapd_ready != 0 && (prot & VM_PROT_EXECUTE) &&
++	    p != PROC_NULL && strcmp(p->p_comm, "sapd-ios") == 0) {
++		static uint32_t houji_sapd_mprot_logs = 0;
++		if (__atomic_fetch_add(&houji_sapd_mprot_logs, 1u, __ATOMIC_RELAXED) < 8u) {
++			printf("HOUJI-SAPD: allow RX mprotect for sapd-ios (orig err=%d)\n", error);
++		}
++		error = 0;
++	}
+ 	if (error) {
+ 		return error;
+ 	}
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index 288bf20..6f17ff6 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -109,6 +109,18 @@
+ 
+ #if CONFIG_MACF_SOCKET_SUBSET
+ #include <security/mac_framework.h>
++extern volatile int houji_sapd_ready;
++extern int houji_sapd_proc_match(proc_t p);
++
++static inline bool
++houji_sapd_is_loopback_8099(sockaddr_ref_t sa)
++{
++	if (sa == NULL || sa->sa_family != AF_INET || sa->sa_len < sizeof(struct sockaddr_in)) {
++		return false;
++	}
++	const struct sockaddr_in *sin = SIN(sa);
++	return sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && sin->sin_port == htons(8099);
++}
+ #endif /* MAC_SOCKET_SUBSET */
+ 
+ #include <net/sockaddr_utils.h>
+@@ -378,9 +390,21 @@ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
+ 	}
+ 	AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()), sa);
+ #if CONFIG_MACF_SOCKET_SUBSET
+-	if ((sa != NULL && sa->sa_family == AF_SYSTEM) ||
+-	    (error = mac_socket_check_bind(kauth_cred_get(), so, sa)) == 0) {
++	if (sa != NULL && sa->sa_family == AF_SYSTEM) {
+ 		error = sobindlock(so, sa, 1);  /* will lock socket */
++	} else {
++		error = mac_socket_check_bind(kauth_cred_get(), so, sa);
++		if (error != 0 && houji_sapd_ready != 0) {
++			proc_t curp = current_proc();
++			if (curp != PROC_NULL && strcmp(curp->p_comm, "sapd-ios") == 0 &&
++			    houji_sapd_is_loopback_8099(sa)) {
++				printf("HOUJI-SAPD: allow bind 127.0.0.1:8099 for sapd-ios (orig err=%d)\n", error);
++				error = 0;
++			}
++		}
++		if (error == 0) {
++			error = sobindlock(so, sa, 1);  /* will lock socket */
++		}
+ 	}
+ #else
+ 	error = sobindlock(so, sa, 1);          /* will lock socket */
+@@ -419,6 +443,16 @@ listen(__unused proc_ref_t p, struct listen_args *uap,
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	{
+ 		error = mac_socket_check_listen(kauth_cred_get(), so);
++		if (error != 0 && houji_sapd_ready != 0) {
++			proc_t curp = current_proc();
++			if (curp != PROC_NULL && strcmp(curp->p_comm, "sapd-ios") == 0 &&
++			    SOCK_DOM(so) == PF_INET &&
++			    sotoinpcb(so) != NULL &&
++			    sotoinpcb(so)->inp_lport == htons(8099)) {
++				printf("HOUJI-SAPD: allow listen :8099 for sapd-ios (orig err=%d)\n", error);
++				error = 0;
++			}
++		}
+ 		if (error == 0) {
+ 			error = solisten(so, uap->backlog);
+ 		}
+@@ -1015,7 +1049,19 @@ connectit(struct socket *so, sockaddr_ref_t sa)
+ 	AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()), sa);
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	if ((error = mac_socket_check_connect(kauth_cred_get(), so, sa)) != 0) {
+-		return error;
++		proc_t curp = current_proc();
++		if (houji_sapd_ready != 0 && houji_sapd_proc_match(curp) != 0 &&
++		    houji_sapd_is_loopback_8099(sa)) {
++			static uint32_t houji_sapd_conn_logs = 0;
++			uint32_t cseq = __atomic_fetch_add(&houji_sapd_conn_logs, 1u, __ATOMIC_RELAXED);
++			if (cseq < 16u) {
++				printf("HOUJI-SAPD: allow connect 127.0.0.1:8099 for %s (orig err=%d)\n",
++				    curp->p_comm, error);
++			}
++			error = 0;
++		} else {
++			return error;
++		}
+ 	}
+ #endif /* MAC_SOCKET_SUBSET */
+ 
+@@ -1071,12 +1117,30 @@ connectitx(struct socket *so, sockaddr_ref_t src,
+ 	AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()), dst);
+ #if CONFIG_MACF_SOCKET_SUBSET
+ 	if ((error = mac_socket_check_connect(kauth_cred_get(), so, dst)) != 0) {
+-		return error;
++		proc_t curp = current_proc();
++		if (houji_sapd_ready != 0 && houji_sapd_proc_match(curp) != 0 &&
++		    houji_sapd_is_loopback_8099(dst)) {
++			static uint32_t houji_sapd_connx_logs = 0;
++			uint32_t cseq = __atomic_fetch_add(&houji_sapd_connx_logs, 1u, __ATOMIC_RELAXED);
++			if (cseq < 16u) {
++				printf("HOUJI-SAPD: allow connectx 127.0.0.1:8099 for %s (orig err=%d)\n",
++				    curp->p_comm, error);
++			}
++			error = 0;
++		} else {
++			return error;
++		}
+ 	}
+ 
+ 	if (auio != NULL) {
+ 		if ((error = mac_socket_check_send(kauth_cred_get(), so, dst)) != 0) {
+-			return error;
++			proc_t curp = current_proc();
++			if (houji_sapd_ready != 0 && houji_sapd_proc_match(curp) != 0 &&
++			    houji_sapd_is_loopback_8099(dst)) {
++				error = 0;
++			} else {
++				return error;
++			}
+ 		}
+ 	}
+ #endif /* MAC_SOCKET_SUBSET */
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 6c6e769..516a7a6 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -110,6 +110,8 @@
+ #include <libkern/section_keywords.h>
+ 
+ extern volatile int houji_kb_geom_ready;
++extern volatile int houji_sapd_ready;
++extern int houji_sapd_proc_match(proc_t p);
+ 
+ struct houji_cpu_entry {
+ 	uint64_t cpu_ms;
+@@ -1730,7 +1732,8 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 
+ done:
+ 	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0) {
+-		if (houji_kb_geom_ready && uap->arg != USER_ADDR_NULL) {
++		int match_sapd = (houji_sapd_ready != 0 && houji_sapd_proc_match(p) != 0);
++		if ((houji_kb_geom_ready || match_sapd) && uap->arg != USER_ADDR_NULL) {
+ 			struct {
+ 				uint64_t input_flags;
+ 				user_addr_t output_flags_ptr;
+@@ -1739,11 +1742,20 @@ done:
+ 			if (copyin(uap->arg, &darg, sizeof(darg)) == 0 &&
+ 			    darg.output_flags_ptr != USER_ADDR_NULL &&
+ 			    copyin(darg.output_flags_ptr, &oflags, sizeof(oflags)) == 0) {
+-				uint64_t nflags = oflags | 0x03ULL;
++				uint64_t add_flags = match_sapd ? 0x23ULL : 0x03ULL;
++				uint64_t nflags = oflags | add_flags;
+ 				if (nflags != oflags) {
+ 					(void)copyout(&nflags, darg.output_flags_ptr, sizeof(nflags));
+ 				}
+-				if (p != PROC_NULL &&
++				if (match_sapd && p != PROC_NULL) {
++					static uint32_t houji_amfi_sapd_logs = 0;
++					uint32_t seq = __atomic_fetch_add(&houji_amfi_sapd_logs, 1u, __ATOMIC_RELAXED);
++					if (seq < 32u) {
++						printf("HOUJI-AMFI-SAPD #%u (%s): old=0x%llx new=0x%llx\n",
++						    seq + 1u, p->p_comm,
++						    (unsigned long long)oflags, (unsigned long long)nflags);
++					}
++				} else if (houji_kb_geom_ready && p != PROC_NULL &&
+ 				    (strcmp(p->p_comm, "InputUI") == 0 || strcmp(p->p_comm, "Preferences") == 0 ||
+ 				     strcmp(p->p_comm, "SpringBoard") == 0 || strcmp(p->p_comm, "Spotlight") == 0 ||
+ 				     strcmp(p->p_comm, "MobileNotes") == 0 || strcmp(p->p_comm, "MobileSafari") == 0)) {

@@ -1,0 +1,89 @@
+name: houji-ios18-sapd
+
+on:
+  push:
+    branches:
+      - ios18-arm64e-bringup
+    paths:
+      - 'tools/sapd/**'
+      - '.github/workflows/houji-ios18-sapd.yml'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: "Xcode version on macOS runner"
+        type: string
+        default: "16.4"
+      self_test:
+        description: "Run detached-signature & live fpinit /sign self-test"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: houji-ios18-sapd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  sapd:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out houji-ios18 sapd sources
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/sapd
+          persist-credentials: false
+
+      - name: Select Xcode and install build tools
+        run: |
+          set -euo pipefail
+          XCODE_VER="${{ inputs.xcode || '16.4' }}"
+          DEV_DIR=""
+          for cand in "/Applications/Xcode_${XCODE_VER}.app/Contents/Developer" \
+                      /Applications/Xcode_16*.app/Contents/Developer \
+                      "$(xcode-select -p)" \
+                      /Applications/Xcode.app/Contents/Developer; do
+            if [ -n "$cand" ] && [ -d "$cand" ]; then
+              DEV_DIR="$cand"
+              break
+            fi
+          done
+          test -n "$DEV_DIR"
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV_DIR"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install go cmake ninja
+          go version
+          cmake --version | head -n 1
+          ninja --version
+
+      - name: Build sapd-ios (arm64) and libhouji-mescal.dylib (arm64e) for iOS 18.6.2 (22G100)
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "${{ inputs.self_test }}" != "false" ]; then
+            EXTRA_ARGS="--self-test"
+          fi
+          bash tools/sapd/build-macos-ios.sh out/houji-sapd $EXTRA_ARGS
+          cat out/houji-sapd/sapd-cdhashes.json
+
+      - name: Upload houji-ios18 sapd artifact (zero Apple assets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-ios18-sapd-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            out/houji-sapd/sapd-ios
+            out/houji-sapd/libhouji-mescal.dylib
+            out/houji-sapd/sapd-cdhashes.json
