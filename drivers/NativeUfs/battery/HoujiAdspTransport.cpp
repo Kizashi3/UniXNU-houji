@@ -1188,9 +1188,43 @@ void receiveMpssPdcIndication(const QcomQmiMessage &message, uint32_t node, uint
         if (query.service != kMpssPdc || query.node != node || query.port != port) continue;
         const int64_t token = mpssScalar(message, 0x10, 4);
         if (token < 1 || token > gMpssPdcRequests) return;
-        IOLog("HOUJI CELL: PDC type=%u result=%d active_id_bytes=%d pending_id_bytes=%d\n",
-              (unsigned)token - 1, (int)mpssScalar(message, 0x01, 2),
-              mpssConfigIdLength(message, 0x11), mpssConfigIdLength(message, 0x12));
+        char activeIdHex[41] = "none";
+        char pendingIdHex[41] = "none";
+        const char digits[] = "0123456789abcdef";
+        uint32_t activeTlvBytes = 0, pendingTlvBytes = 0;
+        const uint8_t *activeId = qcom_qmi_tlv(&message, 0x11, &activeTlvBytes);
+        const uint8_t *pendingId = qcom_qmi_tlv(&message, 0x12, &pendingTlvBytes);
+        const int activeLength = mpssConfigIdLength(message, 0x11);
+        const int pendingLength = mpssConfigIdLength(message, 0x12);
+        if (activeId && activeLength >= 0 && activeTlvBytes == (uint32_t)activeLength + 1) {
+            const int loggedLength = activeLength < 20 ? activeLength : 20;
+            for (int i = 0; i < loggedLength; ++i) {
+                activeIdHex[i * 2] = digits[activeId[i + 1] >> 4];
+                activeIdHex[i * 2 + 1] = digits[activeId[i + 1] & 0x0f];
+            }
+            if (activeLength > loggedLength) {
+                activeIdHex[37] = activeIdHex[38] = activeIdHex[39] = '.';
+                activeIdHex[40] = 0;
+            } else {
+                activeIdHex[loggedLength * 2] = 0;
+            }
+        }
+        if (pendingId && pendingLength >= 0 && pendingTlvBytes == (uint32_t)pendingLength + 1) {
+            const int loggedLength = pendingLength < 20 ? pendingLength : 20;
+            for (int i = 0; i < loggedLength; ++i) {
+                pendingIdHex[i * 2] = digits[pendingId[i + 1] >> 4];
+                pendingIdHex[i * 2 + 1] = digits[pendingId[i + 1] & 0x0f];
+            }
+            if (pendingLength > loggedLength) {
+                pendingIdHex[37] = pendingIdHex[38] = pendingIdHex[39] = '.';
+                pendingIdHex[40] = 0;
+            } else {
+                pendingIdHex[loggedLength * 2] = 0;
+            }
+        }
+        IOLog("HOUJI CELL: PDC type=%u result=%d active_id_bytes=%d active_id_hex=%s pending_id_bytes=%d pending_id_hex=%s\n",
+              (unsigned)token - 1, (int)mpssScalar(message, 0x01, 2), activeLength, activeIdHex,
+              pendingLength, pendingIdHex);
         return;
     }
 }
