@@ -928,8 +928,69 @@ int readIpaLayout() {
     return 0;
 }
 
-// Firmware readiness only. Endpoints, GSI DMA and the IPA QMI handshake are separate.
-int probeIpaFirmware(bool readLayout) {
+struct IpaGsiResource {
+    uint32_t context, command, irqStatus, irqMask, irqClear, index;
+};
+
+uint32_t ipaGsiState(const Window &context, const IpaGsiResource &resource) {
+    return (rd(context, resource.index * 0x80) >> 20) & 0xf;
+}
+
+int transitionIpaGsiResource(const Window &control, const IpaGsiResource &resource, bool allocate) {
+    Window context = {};
+    if (!mapWindow(context, kIpaGsiBase + resource.context, 0x1000)) return -ENOMEM;
+    constexpr uint32_t kFree = 0, kAllocated = 1, kError = 0xf;
+    constexpr uint32_t kAllocate = 0, kDeallocate = 0xa;
+    const uint32_t bit = 1u << resource.index;
+    uint32_t state = ipaGsiState(context, resource);
+    int rc = -EBUSY;
+    const bool pending = (rd(control, resource.irqStatus) & bit) != 0;
+    if (state == (allocate ? kFree : kAllocated) && !(rd(control, resource.irqMask) & bit) &&
+        (!allocate || !pending)) {
+        if (pending) wr(control, resource.irqClear, bit); // Completion from our preceding allocate.
+        const uint32_t command = ((allocate ? kAllocate : kDeallocate) << 24) | resource.index;
+        wr(control, resource.command, command);
+        const uint32_t expected = allocate ? kAllocated : kFree;
+        rc = -ETIMEDOUT;
+        for (unsigned attempt = 0; attempt != 50; ++attempt) {
+            state = ipaGsiState(context, resource);
+            if (state == expected || state == kError) {
+                if (rd(control, resource.irqStatus) & bit) wr(control, resource.irqClear, bit);
+                rc = state == expected ? 0 : -EIO;
+                break;
+            }
+            IOSleep(1);
+        }
+    }
+    unmap(context);
+    IOLog("HOUJI IPA: GSI command=0x%x index=%u allocate=%d state=%u rc=%d\n",
+          resource.command, resource.index, allocate, state, rc);
+    return rc;
+}
+
+// Allocate and reclaim the AP command channel and an event ring. Neither ring is armed for DMA.
+int probeIpaGsiAllocation() {
+    Window control = {};
+    if (!mapWindow(control, kIpaGsiBase + kIpaGsiApRegisters, 0x1000)) return -ENOMEM;
+    constexpr IpaGsiResource command = {0x14000, 0x08, 0x90, 0x94, 0x98, 12};
+    constexpr IpaGsiResource event = {0x1c000, 0x10, 0x9c, 0xa0, 0xa4, 0};
+    const uint32_t status = rd(control, 0);
+    const uint32_t channels = rd(control, 0x40) & 0xff, events = rd(control, 0x50) & 0xff;
+    int rc = -ENODEV;
+    if (status != UINT32_MAX && (status & 1) && command.index < channels && event.index < events) {
+        rc = transitionIpaGsiResource(control, event, true);
+        if (!rc) {
+            rc = transitionIpaGsiResource(control, command, true);
+            if (!rc) rc = transitionIpaGsiResource(control, command, false);
+            const int eventRc = transitionIpaGsiResource(control, event, false);
+            if (!rc) rc = eventRc;
+        }
+    }
+    unmap(control);
+    return rc;
+}
+
+int probeIpaFirmware(int probe) {
     if (!gMpssLowBase || !houji_ipa_unmanaged()) return -EINVAL;
     const ScmResult supported = scm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), kPasIpa, 0, 0);
     IOLog("HOUJI IPA: PAS support=%d/%d\n", (int)supported.x0, (int)supported.x1);
@@ -942,7 +1003,11 @@ int probeIpaFirmware(bool readLayout) {
     if (!rc) rc = stageMpssImage(ipa, kPasIpa, kIpaFirmwareBase, kIpaFirmwareSize);
     if (!rc) rc = resetMpssImage(kPasIpa);
     release(ipa);
-    if (!rc && readLayout) IOLog("HOUJI IPA: layout_probe_rc=%d\n", readIpaLayout());
+    if (!rc && probe >= 2) {
+        const int layout = readIpaLayout();
+        IOLog("HOUJI IPA: layout_probe_rc=%d\n", layout);
+        if (!layout && probe == 3) IOLog("HOUJI IPA: allocation_probe_rc=%d\n", probeIpaGsiAllocation());
+    }
     return rc;
 }
 
@@ -1591,7 +1656,7 @@ void startMpss() {
     if (!PE_parse_boot_argn("houji-autoreboot", &timeout, sizeof(timeout)) ||
         timeout < 60 || timeout > 240 || houji_mpss_unmanaged() != 0x1f) return;
     int low = 0, ipa = 0;
-    gIpaProbeEnabled = PE_parse_boot_argn("houji-ipa-probe", &ipa, sizeof ipa) && (ipa == 1 || ipa == 2);
+    gIpaProbeEnabled = PE_parse_boot_argn("houji-ipa-probe", &ipa, sizeof ipa) && ipa >= 1 && ipa <= 3;
     if (PE_parse_boot_argn("houji-mpss-low", &low, sizeof(low)) && low == 1) {
         const int mapped = mapMpssMetadata();
         IOLog("HOUJI MPSS: low_map_rc=%d\n", mapped);
@@ -1616,7 +1681,7 @@ void startMpss() {
         rc = mpssPower();
         IOLog("HOUJI MPSS: power_rc=%d\n", rc);
     }
-    if (!rc && gIpaProbeEnabled) IOLog("HOUJI IPA: firmware_probe_rc=%d\n", probeIpaFirmware(ipa == 2));
+    if (!rc && gIpaProbeEnabled) IOLog("HOUJI IPA: firmware_probe_rc=%d\n", probeIpaFirmware(ipa));
     if (!rc) rc = resetMpssImage(38);
     if (!rc) rc = stageMpssImage(modem, 4, 0x8bc00000, 0xf400000);
     if (!rc) {
