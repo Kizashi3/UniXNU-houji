@@ -6,10 +6,10 @@ Opt-in (houji-sapd=1, default 0) on-device FairPlay SAP / Mescal + local Anisett
 - Extend AMFI __mac_syscall call 90 flags (0x23) and allow 127.0.0.1:{8099,6969} bind/listen/connect when houji_sapd_ready != 0. Zero behavior change when houji-sapd=0.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b1873e0..3c7e782 100644
+index b1873e0..107d31f 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -193,6 +193,86 @@
+@@ -193,6 +193,105 @@
  
  extern boolean_t vm_darkwake_mode;
  extern volatile int houji_kb_geom_ready;
@@ -48,6 +48,22 @@ index b1873e0..3c7e782 100644
 +		"Preferences",
 +		"storekitd",
 +		"jetpackassetd",
++		"mobileactivationd",
++		"cdpd",
++		"apsd",
++		"cloudd",
++		"bird",
++		"cloudphotod",
++		"photolibraryd",
++		"dataaccessd",
++		"calaccessd",
++		"com.apple.sbd",
++		"ProtectedCloudKeySyncing",
++		"passd",
++		"adprivacyd",
++		"absd",
++		"installd",
++		"installcoordinationd",
 +	};
 +	if (name == NULL || name[0] == '\0') {
 +		return 0;
@@ -73,7 +89,10 @@ index b1873e0..3c7e782 100644
 +	if (strcmp(p->p_comm, "appstorecomponen") == 0 ||
 +	    strcmp(p->p_comm, "amsondevicestora") == 0 ||
 +	    strcmp(p->p_comm, "com.apple.weathe") == 0 ||
-+	    strcmp(p->p_name, "com.apple.weatherkit.authservic") == 0) {
++	    strcmp(p->p_name, "com.apple.weatherkit.authservic") == 0 ||
++	    strcmp(p->p_comm, "mobileactivation") == 0 ||
++	    strcmp(p->p_comm, "ProtectedCloudKe") == 0 ||
++	    strcmp(p->p_comm, "installcoordinat") == 0) {
 +		return 1;
 +	}
 +	return 0;
@@ -96,7 +115,7 @@ index b1873e0..3c7e782 100644
  /* enable crash reports on various exec failures */
  static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
  
-@@ -2289,7 +2369,7 @@ static int
+@@ -2289,7 +2388,7 @@ static int
  exec_activate_image(struct image_params *imgp)
  {
  	struct nameidata *ndp = NULL;
@@ -105,7 +124,7 @@ index b1873e0..3c7e782 100644
  	int error;
  	int resid;
  	int once = 1;   /* save SGUID-ness for interpreted files */
-@@ -2461,6 +2541,17 @@ bad:
+@@ -2461,6 +2560,17 @@ bad:
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -123,7 +142,7 @@ index b1873e0..3c7e782 100644
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -6112,7 +6203,7 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6112,7 +6222,7 @@ exec_extract_strings(struct image_params *imgp)
  				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
  			}
  		}
@@ -132,7 +151,7 @@ index b1873e0..3c7e782 100644
  			const char *ep = imgp->ip_strings;
  			size_t elen = slen;
  			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
-@@ -6120,25 +6211,55 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6120,25 +6230,55 @@ exec_extract_strings(struct image_params *imgp)
  				elen -= 16;
  			}
  			bool want_kb = false;
@@ -206,7 +225,7 @@ index b1873e0..3c7e782 100644
  				if (error) {
  					goto bad;
  				}
-@@ -6148,10 +6269,19 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6148,10 +6288,19 @@ exec_extract_strings(struct image_params *imgp)
  				}
  				imgp->ip_argspace -= new_ptr_size;
  				imgp->ip_envc++;
@@ -230,7 +249,7 @@ index b1873e0..3c7e782 100644
  				}
  			}
  		}
-@@ -8417,6 +8547,65 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8417,6 +8566,65 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  			printf("HOUJI-WALLPAPER-7565: stage=%d err=%d\n", wp2_stage, wp2_err);
  		}
  	}

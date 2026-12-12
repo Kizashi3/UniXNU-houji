@@ -3109,6 +3109,19 @@ rw_log_tee_appstored(const char *line, size_t len)
 }
 
 static void
+rw_log_tee_console(const char *line, size_t len)
+{
+	if (line == NULL || len == 0u) {
+		return;
+	}
+	int cfd = rw_open_retry("/dev/console", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0);
+	if (cfd >= 0) {
+		rw_write_all_fd(cfd, line, len);
+		close(cfd);
+	}
+}
+
+static void
 rw_log(const char *fmt, ...)
 {
 	char line[1024];
@@ -3145,6 +3158,10 @@ rw_log(const char *fmt, ...)
 	os_log(OS_LOG_DEFAULT, "%{public}s", osbuf);
 	if (g_is_appstored) {
 		rw_log_tee_appstored(line, (size_t)n);
+	}
+	if (g_is_akd || g_is_accountsd || g_is_appleaccountd || g_is_preferences ||
+	    g_is_mad || g_is_cdpd || g_is_appstored) {
+		rw_log_tee_console(line, (size_t)n);
 	}
 }
 
@@ -5977,9 +5994,7 @@ install_mad_hooks(void)
 	cnt += rw_hook_method("MobileActivationDaemon", "getActivationStateWithCompletionBlock:", false,
 	    (IMP)hook_mad_get_state, (IMP *)&orig_mad_get_state) ? 1 : 0;
 	rw_record_boot_hooks(RW_GRP_MAD, cnt);
-	if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-		rw_log("redwood_store[mobileactivationd]: loaded (mad=1 hooks=mad:%d)\n", cnt);
-	}
+	rw_log("redwood_store[mobileactivationd]: loaded (mad=1 hooks=mad:%d)\n", cnt);
 }
 
 /* ============================================================================
@@ -6159,12 +6174,12 @@ rw_build_ak_attestation_data(NSDictionary *hdrs)
 static id
 rw_build_ak_baa_attestation_data(NSDictionary *hdrs)
 {
-	id akd = rw_build_ak_anisette_data(hdrs);
-	if (akd == nil) {
-		return nil;
-	}
 	Class cls = objc_getClass("AKBAAAttestationData");
 	if (cls == Nil) {
+		return rw_build_ak_attestation_data(hdrs);
+	}
+	id akd = rw_build_ak_anisette_data(hdrs);
+	if (akd == nil) {
 		return nil;
 	}
 	id allocObj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -6267,6 +6282,108 @@ hook_ak_device_strong_id(id self, SEL _cmd)
 	}
 	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_device_strong_id, __ATOMIC_ACQUIRE);
 	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static bool
+rw_baa_override_active_with_log(const char *msg, id arg)
+{
+	if (!rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		return false;
+	}
+	if (g_store_verbose && __atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+		const char *arg_str = [arg isKindOfClass:[NSString class]] ? ((NSString *)arg).UTF8String : NULL;
+		if (arg_str != NULL) {
+			rw_log("redwood_store[%s]: %s (%s)\n", g_proc, msg, arg_str);
+		} else {
+			rw_log("redwood_store[%s]: %s\n", g_proc, msg);
+		}
+	}
+	return true;
+}
+
+static BOOL (*orig_ak_feat_vm_baa)(id, SEL);
+static BOOL
+hook_ak_feat_vm_baa(id self, SEL _cmd)
+{
+	if (rw_baa_override_active_with_log("AKFeatureManager.isBAASupportedForVirtualMachines -> NO", nil)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_feat_vm_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static BOOL (*orig_ak_bag_baa_key)(id, SEL, id);
+static BOOL
+hook_ak_bag_baa_key(id self, SEL _cmd, id key)
+{
+	if (rw_baa_override_active_with_log("AKURLBag.isBaaEnabledForKey: -> NO", key)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ak_bag_baa_key, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, key) : NO;
+}
+
+static BOOL (*orig_ak_bag_dev_baa_dis)(id, SEL);
+static BOOL
+hook_ak_bag_dev_baa_dis(id self, SEL _cmd)
+{
+	if (rw_baa_override_active_with_log("AKURLBag.isDeviceBAADisabled -> YES", nil)) {
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_bag_dev_baa_dis, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static BOOL (*orig_ak_bag_vm_baa_dis)(id, SEL);
+static BOOL
+hook_ak_bag_vm_baa_dis(id self, SEL _cmd)
+{
+	if (rw_baa_override_active_with_log("AKURLBag.isVMBAADisabled -> YES", nil)) {
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_bag_vm_baa_dis, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static BOOL (*orig_ak_bag_ids_baa_dis)(id, SEL);
+static BOOL
+hook_ak_bag_ids_baa_dis(id self, SEL _cmd)
+{
+	if (rw_baa_override_active_with_log("AKURLBag.isIDSBAADisabled -> YES", nil)) {
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_bag_ids_baa_dis, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static uint32_t g_baa_signer_call_cnt = 0;
+
+static void (*orig_dcb_sig)(id, SEL, id, id);
+static void
+hook_dcb_sig(id self, SEL _cmd, id data, id completion)
+{
+	if (__atomic_fetch_add(&g_baa_signer_call_cnt, 1, __ATOMIC_RELAXED) < 8) {
+		rw_log("redwood_store[%s]: DCBAASigner signatureForData:completion: invoked (len=%lu)\n",
+		    g_proc, [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)data length] : 0ul);
+	}
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_dcb_sig, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, data, completion);
+	}
+}
+
+static void (*orig_ak_baa_sig)(id, SEL, id, id);
+static void
+hook_ak_baa_sig(id self, SEL _cmd, id data, id completion)
+{
+	if (__atomic_fetch_add(&g_baa_signer_call_cnt, 1, __ATOMIC_RELAXED) < 8) {
+		rw_log("redwood_store[%s]: AKAttestationSigner _baaSignatureForData:completion: invoked (len=%lu)\n",
+		    g_proc, [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)data length] : 0ul);
+	}
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ak_baa_sig, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, data, completion);
+	}
 }
 
 static void (*orig_ak_should_exclude_baa)(id, SEL, id, id, void (^)(BOOL, NSError *));
@@ -6607,6 +6724,8 @@ hook_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
 	}
 }
 
+static uint32_t g_att_log_cnt = 0;
+
 static void (*orig_nat_att_req)(id, SEL, id, void (^)(id, NSError *));
 static void
 hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
@@ -6616,8 +6735,15 @@ hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
 			if (baa != nil) {
+				if (g_store_verbose && __atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[%s]: nat fetchAttestationData -> Anisette %s OK\n",
+					    g_proc, class_getName(object_getClass(baa)));
+				}
 				cb(baa, nil);
 				return;
+			}
+			if (__atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("redwood_store[%s]: nat fetchAttestationData -> relay nil, fallback orig\n", g_proc);
 			}
 			if (orig_nat_att_req != NULL) {
 				orig_nat_att_req(self, _cmd, reqData, cb);
@@ -6766,8 +6892,15 @@ hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
 			if (baa != nil) {
+				if (g_store_verbose && __atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[%s]: svc attestationDataForRequestData -> Anisette %s OK\n",
+					    g_proc, class_getName(object_getClass(baa)));
+				}
 				cb(baa, nil);
 				return;
+			}
+			if (__atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("redwood_store[%s]: svc attestationDataForRequestData -> relay nil, fallback orig\n", g_proc);
 			}
 			if (orig_svc_att_req != NULL) {
 				orig_svc_att_req(self, _cmd, reqData, cb);
@@ -7035,6 +7168,87 @@ hook_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
 	if (orig_apc_prov_comp != NULL) {
 		orig_apc_prov_comp(self, _cmd, completion);
 	}
+}
+
+static id
+rw_apc_att_sync_common(id (*orig_fn)(id, SEL, id, NSError *__autoreleasing *),
+    id self, SEL _cmd, id reqOrData, NSError *__autoreleasing *error, const char *label)
+{
+	if (rw_anisette_configured_url() != nil) {
+		id att = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+		if (att != nil) {
+			if (error != NULL) *error = nil;
+			if (g_store_verbose && __atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("redwood_store[%s]: APC %s -> Anisette AKAttestationData OK\n", g_proc, label);
+			}
+			return att;
+		}
+		if (__atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("redwood_store[%s]: APC %s -> relay nil, fallback orig\n", g_proc, label);
+		}
+	}
+	return orig_fn != NULL ? orig_fn(self, _cmd, reqOrData, error) : nil;
+}
+
+static void
+rw_apc_att_async_common(void (*orig_fn)(id, SEL, id, void (^)(id, NSError *)),
+    id self, SEL _cmd, id reqOrData, void (^completion)(id, NSError *), const char *label)
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id att = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+			if (att != nil) {
+				if (g_store_verbose && __atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[%s]: APC %s -> Anisette AKAttestationData OK\n", g_proc, label);
+				}
+				cb(att, nil);
+				return;
+			}
+			if (__atomic_fetch_add(&g_att_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("redwood_store[%s]: APC %s -> relay nil, fallback orig\n", g_proc, label);
+			}
+			if (orig_fn != NULL) {
+				orig_fn(self, _cmd, reqOrData, cb);
+			} else {
+				cb(nil, nil);
+			}
+		});
+		return;
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, reqOrData, completion);
+	}
+}
+
+static id (*orig_apc_att_req_err)(id, SEL, id, NSError *__autoreleasing *);
+static id hook_apc_att_req_err(id self, SEL _cmd, id req, NSError *__autoreleasing *error) {
+	return rw_apc_att_sync_common(orig_apc_att_req_err, self, _cmd, req, error, "attestationDataForRequest:error:");
+}
+
+static id (*orig_apc_att_data_err)(id, SEL, id, NSError *__autoreleasing *);
+static id hook_apc_att_data_err(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+	return rw_apc_att_sync_common(orig_apc_att_data_err, self, _cmd, data, error, "attestationDataForRequestData:error:");
+}
+
+static id (*orig_apc_iatt_data_err)(id, SEL, id, NSError *__autoreleasing *);
+static id hook_apc_iatt_data_err(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+	return rw_apc_att_sync_common(orig_apc_iatt_data_err, self, _cmd, data, error, "_attestationDataForRequestData:error:");
+}
+
+static void (*orig_apc_att_req_comp)(id, SEL, id, void (^)(id, NSError *));
+static void hook_apc_att_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *)) {
+	rw_apc_att_async_common(orig_apc_att_req_comp, self, _cmd, req, completion, "attestationDataForRequest:completion:");
+}
+
+static void (*orig_apc_att_data_comp)(id, SEL, id, void (^)(id, NSError *));
+static void hook_apc_att_data_comp(id self, SEL _cmd, id data, void (^completion)(id, NSError *)) {
+	rw_apc_att_async_common(orig_apc_att_data_comp, self, _cmd, data, completion, "attestationDataForRequestData:completion:");
+}
+
+static void (*orig_apc_iatt_data_comp)(id, SEL, id, void (^)(id, NSError *));
+static void hook_apc_iatt_data_comp(id self, SEL _cmd, id data, void (^completion)(id, NSError *)) {
+	rw_apc_att_async_common(orig_apc_iatt_data_comp, self, _cmd, data, completion, "_attestationDataForRequestData:completion:");
 }
 
 static NSDictionary *
@@ -7730,26 +7944,53 @@ static BOOL hook_kb_import_legacy(id self, SEL _cmd, id data, NSError *__autorel
 	return rw_kb_import_common(orig_kb_import_legacy, self, _cmd, data, error);
 }
 
+static uint32_t g_req_ani_log_cnt = 0;
+
+static bool
+rw_inject_anisette_headers_on_request(id self, const char *label)
+{
+	if (rw_anisette_configured_url() == nil || ![self isKindOfClass:[NSMutableURLRequest class]]) {
+		return false;
+	}
+	NSDictionary *hdrs = rw_fetch_anisette_headers();
+	if (hdrs == nil) {
+		return false;
+	}
+	NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+	for (NSString *k in hdrs) {
+		id v = hdrs[k];
+		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+			[mreq setValue:(NSString *)v forHTTPHeaderField:k];
+		}
+	}
+	if (g_store_verbose && __atomic_fetch_add(&g_req_ani_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+		rw_log("redwood_store[%s]: %s injected Anisette headers\n", g_proc, label);
+	}
+	return true;
+}
+
 /* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
 static void (*orig_ak_add_anisette_hdrs)(id, SEL);
 static void
 hook_ak_add_anisette_hdrs(id self, SEL _cmd)
 {
-	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
-		NSDictionary *hdrs = rw_fetch_anisette_headers();
-		if (hdrs != nil) {
-			NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
-			for (NSString *k in hdrs) {
-				id v = hdrs[k];
-				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
-				}
-			}
-			return;
-		}
+	if (rw_inject_anisette_headers_on_request(self, "ak_addAnisetteHeaders")) {
+		return;
 	}
 	if (orig_ak_add_anisette_hdrs != NULL) {
 		orig_ak_add_anisette_hdrs(self, _cmd);
+	}
+}
+
+static void (*orig_ak_add_att_hdrs)(id, SEL);
+static void
+hook_ak_add_att_hdrs(id self, SEL _cmd)
+{
+	if (rw_inject_anisette_headers_on_request(self, "ak_addAttestationDataHeaders")) {
+		return;
+	}
+	if (orig_ak_add_att_hdrs != NULL) {
+		orig_ak_add_att_hdrs(self, _cmd);
 	}
 }
 
@@ -8236,11 +8477,12 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
  * allow execution to proceed into hooked -[AAAbsintheSigner signatureForData:completion:].
  */
 static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static void (*orig_aa_absinthe_data18_hdrs)(id, SEL, id, void (^)(NSDictionary *, NSError *));
 static void (*orig_aa_absinthe_req_hdrs)(id, SEL, id, void (^)(NSDictionary *, NSError *));
 static uint32_t g_aa_absinthe_log_cnt = 0;
 
-static void
-hook_aa_absinthe_req_hdrs(id self, SEL _cmd, id req, void (^completion)(NSDictionary *, NSError *))
+static bool
+rw_aa_absinthe_skip_async(void (^completion)(NSDictionary *, NSError *), const char *label)
 {
 	bool nac_bridge_active = false;
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
@@ -8248,15 +8490,24 @@ hook_aa_absinthe_req_hdrs(id self, SEL _cmd, id req, void (^completion)(NSDictio
 		rw_read_cached_nac_conf(&nac_conf);
 		nac_bridge_active = nac_conf.bridge_enabled;
 	}
-	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
-		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("redwood_store[%s]: AAURLSessionContext(req) skip local Absinthe (omit X-MMe-Nas-E)\n",
-			    g_proc);
-		}
-		void (^cb)(NSDictionary *, NSError *) = [completion copy];
-		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			cb(nil, nil);
-		});
+	if (!rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
+		return false;
+	}
+	if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+		rw_log("redwood_store[%s]: AAURLSessionContext(%s) skip local Absinthe (omit X-MMe-Nas-E)\n",
+		    g_proc, label);
+	}
+	void (^cb)(NSDictionary *, NSError *) = [completion copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		cb(nil, nil);
+	});
+	return true;
+}
+
+static void
+hook_aa_absinthe_req_hdrs(id self, SEL _cmd, id req, void (^completion)(NSDictionary *, NSError *))
+{
+	if (rw_aa_absinthe_skip_async(completion, "req")) {
 		return;
 	}
 	if (orig_aa_absinthe_req_hdrs != NULL) {
@@ -8267,25 +8518,22 @@ hook_aa_absinthe_req_hdrs(id self, SEL _cmd, id req, void (^completion)(NSDictio
 static void
 hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
-	bool nac_bridge_active = false;
-	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
-		rw_nac_signer_conf_t nac_conf;
-		rw_read_cached_nac_conf(&nac_conf);
-		nac_bridge_active = nac_conf.bridge_enabled;
-	}
-	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
-		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("redwood_store[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
-			    g_proc);
-		}
-		void (^cb)(NSDictionary *, NSError *) = [completion copy];
-		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			cb(nil, nil);
-		});
+	if (rw_aa_absinthe_skip_async(completion, "data+flow")) {
 		return;
 	}
 	if (orig_aa_absinthe_hdrs != NULL) {
 		orig_aa_absinthe_hdrs(self, _cmd, data, flowID, completion);
+	}
+}
+
+static void
+hook_aa_absinthe_data18_hdrs(id self, SEL _cmd, id data, void (^completion)(NSDictionary *, NSError *))
+{
+	if (rw_aa_absinthe_skip_async(completion, "data")) {
+		return;
+	}
+	if (orig_aa_absinthe_data18_hdrs != NULL) {
+		orig_aa_absinthe_data18_hdrs(self, _cmd, data, completion);
 	}
 }
 
@@ -8306,8 +8554,11 @@ install_anisette_hooks(void)
 	static bool done_akd_aps = false;
 	static bool done_ak_aps_str = false;
 	static bool done_baa_dev = false;
+	static bool done_baa_feat = false;
+	static bool done_baa_bag = false;
 	static bool done_baa_signer = false;
 	static bool done_baa_data = false;
+	static bool done_dcb_signer = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
@@ -8344,9 +8595,38 @@ install_anisette_hooks(void)
 				}
 			}
 		}
-		if (!done_baa_signer && objc_getClass("AKStrongDeviceIdentitySigner") != Nil) {
+		if (!done_baa_feat && objc_getClass("AKFeatureManager") != Nil) {
+			done_baa_feat = true;
+			if (rw_hook_method("AKFeatureManager", "isBAASupportedForVirtualMachines",
+			        false, (IMP)hook_ak_feat_vm_baa, (IMP *)&orig_ak_feat_vm_baa)) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKFeatureManager isBAASupportedForVirtualMachines->NO armed\n", g_proc);
+				}
+			}
+		}
+		if (!done_baa_bag && objc_getClass("AKURLBag") != Nil) {
+			done_baa_bag = true;
+			int ucnt = 0;
+			ucnt += rw_hook_method("AKURLBag", "isBaaEnabledForKey:",
+			    false, (IMP)hook_ak_bag_baa_key, (IMP *)&orig_ak_bag_baa_key) ? 1 : 0;
+			ucnt += rw_hook_method("AKURLBag", "isDeviceBAADisabled",
+			    false, (IMP)hook_ak_bag_dev_baa_dis, (IMP *)&orig_ak_bag_dev_baa_dis) ? 1 : 0;
+			ucnt += rw_hook_method("AKURLBag", "isVMBAADisabled",
+			    false, (IMP)hook_ak_bag_vm_baa_dis, (IMP *)&orig_ak_bag_vm_baa_dis) ? 1 : 0;
+			ucnt += rw_hook_method("AKURLBag", "isIDSBAADisabled",
+			    false, (IMP)hook_ak_bag_ids_baa_dis, (IMP *)&orig_ak_bag_ids_baa_dis) ? 1 : 0;
+			if (ucnt > 0) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, ucnt);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKURLBag BAA disable hooks armed (%d)\n", g_proc, ucnt);
+				}
+			}
+		}
+		if (!done_baa_signer && (objc_getClass("AKStrongDeviceIdentitySigner") != Nil || objc_getClass("AKAttestationSigner") != Nil)) {
 			done_baa_signer = true;
-			if (rw_hook_method("AKStrongDeviceIdentitySigner",
+			if (objc_getClass("AKStrongDeviceIdentitySigner") != Nil &&
+			    rw_hook_method("AKStrongDeviceIdentitySigner",
 			        "_shouldExcludeBAAForProcessName:requestHostName:completion:",
 			        false, (IMP)hook_ak_should_exclude_baa, (IMP *)&orig_ak_should_exclude_baa)) {
 				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
@@ -8354,20 +8634,40 @@ install_anisette_hooks(void)
 					rw_log("redwood_store[%s]: AKStrongDeviceIdentitySigner _shouldExcludeBAA->YES armed\n", g_proc);
 				}
 			}
+			if (objc_getClass("AKAttestationSigner") != Nil &&
+			    rw_hook_method("AKAttestationSigner", "_baaSignatureForData:completion:",
+			        false, (IMP)hook_ak_baa_sig, (IMP *)&orig_ak_baa_sig)) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKAttestationSigner _baaSignatureForData diag armed\n", g_proc);
+				}
+			}
 		}
-		if (!done_baa_data && objc_getClass("AKBAAAttestationData") != Nil) {
+		if (!done_dcb_signer && objc_getClass("DCBAASigner") != Nil) {
+			done_dcb_signer = true;
+			if (rw_hook_method("DCBAASigner", "signatureForData:completion:",
+			        false, (IMP)hook_dcb_sig, (IMP *)&orig_dcb_sig)) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: DCBAASigner signatureForData diag armed\n", g_proc);
+				}
+			}
+		}
+		if (!done_baa_data && (objc_getClass("AKBAAAttestationData") != Nil || objc_getClass("AKAttestationData") != Nil)) {
 			done_baa_data = true;
-			int bcnt = 0;
-			bcnt += rw_hook_method("AKBAAAttestationData", "updateFromAnisetteData:",
-			    false, (IMP)hook_baa_update_from_anisette, (IMP *)&orig_baa_update_from_anisette) ? 1 : 0;
-			bcnt += rw_hook_method("AKBAAAttestationData", "encodeWithCoder:",
-			    false, (IMP)hook_baa_encode_with_coder, (IMP *)&orig_baa_encode_with_coder) ? 1 : 0;
-			bcnt += rw_hook_method("AKBAAAttestationData", "allHeaders",
-			    false, (IMP)hook_baa_all_headers, (IMP *)&orig_baa_all_headers) ? 1 : 0;
-			rw_record_boot_hooks(RW_GRP_AK_NAT, bcnt);
-			if (g_store_verbose && bcnt > 0) {
-				rw_log("redwood_store[%s]: AKBAAAttestationData Anisette fill/fallback hooks armed (%d)\n",
-				    g_proc, bcnt);
+			if (objc_getClass("AKBAAAttestationData") != Nil) {
+				int bcnt = 0;
+				bcnt += rw_hook_method("AKBAAAttestationData", "updateFromAnisetteData:",
+				    false, (IMP)hook_baa_update_from_anisette, (IMP *)&orig_baa_update_from_anisette) ? 1 : 0;
+				bcnt += rw_hook_method("AKBAAAttestationData", "encodeWithCoder:",
+				    false, (IMP)hook_baa_encode_with_coder, (IMP *)&orig_baa_encode_with_coder) ? 1 : 0;
+				bcnt += rw_hook_method("AKBAAAttestationData", "allHeaders",
+				    false, (IMP)hook_baa_all_headers, (IMP *)&orig_baa_all_headers) ? 1 : 0;
+				rw_record_boot_hooks(RW_GRP_AK_NAT, bcnt);
+				if (g_store_verbose && bcnt > 0) {
+					rw_log("redwood_store[%s]: AKBAAAttestationData Anisette fill/fallback hooks armed (%d)\n",
+					    g_proc, bcnt);
+				}
 			}
 		}
 	}
@@ -8387,6 +8687,8 @@ install_anisette_hooks(void)
 			int aa_cnt = 0;
 			aa_cnt += rw_hook_method("AAURLSessionContext", "_additionalAbsintheHeadersForData:withFlowID:completion:",
 			    false, (IMP)hook_aa_absinthe_hdrs, (IMP *)&orig_aa_absinthe_hdrs) ? 1 : 0;
+			aa_cnt += rw_hook_method("AAURLSessionContext", "_additionalAbsintheHeadersForData:completion:",
+			    false, (IMP)hook_aa_absinthe_data18_hdrs, (IMP *)&orig_aa_absinthe_data18_hdrs) ? 1 : 0;
 			aa_cnt += rw_hook_method("AAURLSessionContext", "_additionalAbsintheHeadersForRequest:completion:",
 			    false, (IMP)hook_aa_absinthe_req_hdrs, (IMP *)&orig_aa_absinthe_req_hdrs) ? 1 : 0;
 			if (aa_cnt > 0) {
@@ -8485,18 +8787,34 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_apc_sync_comp, (IMP *)&orig_apc_sync_comp) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningController", "provisionWithCompletion:",
 		    false, (IMP)hook_apc_prov_comp, (IMP *)&orig_apc_prov_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "attestationDataForRequest:error:",
+		    false, (IMP)hook_apc_att_req_err, (IMP *)&orig_apc_att_req_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "attestationDataForRequestData:error:",
+		    false, (IMP)hook_apc_att_data_err, (IMP *)&orig_apc_att_data_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "_attestationDataForRequestData:error:",
+		    false, (IMP)hook_apc_iatt_data_err, (IMP *)&orig_apc_iatt_data_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "attestationDataForRequest:completion:",
+		    false, (IMP)hook_apc_att_req_comp, (IMP *)&orig_apc_att_req_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "attestationDataForRequestData:completion:",
+		    false, (IMP)hook_apc_att_data_comp, (IMP *)&orig_apc_att_data_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "_attestationDataForRequestData:completion:",
+		    false, (IMP)hook_apc_iatt_data_comp, (IMP *)&orig_apc_iatt_data_comp) ? 1 : 0;
 		rw_record_boot_hooks(RW_GRP_AK_APC, cnt);
 		if (g_store_verbose) {
 			rw_log("redwood_store[%s]: AKAnisetteProvisioningController opt-in relay armed (%d)\n", g_proc, cnt);
 		}
 	}
 	if (!done_req_ani && objc_getClass("AKAnisetteData") != Nil) {
-		if (rw_hook_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
-		        false, (IMP)hook_ak_add_anisette_hdrs, (IMP *)&orig_ak_add_anisette_hdrs)) {
+		int rcnt = 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
+		    false, (IMP)hook_ak_add_anisette_hdrs, (IMP *)&orig_ak_add_anisette_hdrs) ? 1 : 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addAttestationDataHeaders",
+		    false, (IMP)hook_ak_add_att_hdrs, (IMP *)&orig_ak_add_att_hdrs) ? 1 : 0;
+		if (rcnt > 0) {
 			done_req_ani = true;
-			rw_record_boot_hooks(RW_GRP_AK_REQ, 1);
+			rw_record_boot_hooks(RW_GRP_AK_REQ, rcnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[%s]: NSMutableURLRequest ak_addAnisetteHeaders paired relay armed\n", g_proc);
+				rw_log("redwood_store[%s]: NSMutableURLRequest ak_addAnisette+Attestation relay armed (%d)\n", g_proc, rcnt);
 			}
 		}
 	}
@@ -12619,6 +12937,10 @@ redwood_store26_init(void)
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
+	if (getenv("RW_STORE_VERBOSE") == NULL &&
+	    (g_is_akd || g_is_preferences || g_is_accountsd || g_is_appleaccountd)) {
+		g_store_verbose = true;
+	}
 	if (g_is_mad) {
 		install_mad_hooks();
 		return;
@@ -12629,10 +12951,8 @@ redwood_store26_init(void)
 	}
 	if (g_is_cdpd) {
 		install_cdpd_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
-		}
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
 		return;
 	}
 	if (g_is_icloud_kc_only) {

@@ -60,6 +60,9 @@ extern char **environ;
 
 static void
 rw_ani_oslog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static uint32_t g_http_ok_log_cnt = 0;
+static uint32_t g_http_err_log_cnt = 0;
+
 static void
 rw_ani_oslog(const char *fmt, ...)
 {
@@ -69,8 +72,21 @@ rw_ani_oslog(const char *fmt, ...)
 	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	if (n > 0) {
+		size_t wlen = (size_t)n < sizeof(buf) ? (size_t)n : (sizeof(buf) - 1u);
+		buf[wlen] = '\0';
 		fputs(buf, stderr);
 		os_log(OS_LOG_DEFAULT, "%{public}s", buf);
+		int cfd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+		if (cfd >= 0) {
+			char cbuf[544];
+			int cn = snprintf(cbuf, sizeof(cbuf), "[redwood_anisetted] %s%s",
+			    buf, (wlen > 0u && buf[wlen - 1u] == '\n') ? "" : "\n");
+			if (cn > 0) {
+				size_t cw = (size_t)cn < sizeof(cbuf) ? (size_t)cn : (sizeof(cbuf) - 1u);
+				(void)write(cfd, cbuf, cw);
+			}
+			close(cfd);
+		}
 	}
 }
 
@@ -3199,8 +3215,14 @@ handle_client(int cfd)
 		if (path_is_endpoint(path, "/store")) {
 			std::string body = g_state.build_store_headers_json(reprov);
 			if (!body.empty()) {
+				if (__atomic_fetch_add(&g_http_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+					rw_ani_oslog("HTTP 200 %s (reprov=%d bytes=%zu)\n", path, reprov ? 1 : 0, body.size());
+				}
 				send_http_json(cfd, 200, "OK", body);
 			} else {
+				if (__atomic_fetch_add(&g_http_err_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+					rw_ani_oslog("HTTP 503 %s store_provision_failed (reprov=%d)\n", path, reprov ? 1 : 0);
+				}
 				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"store_provision_failed\"}");
 			}
 			close(cfd);
@@ -3209,8 +3231,14 @@ handle_client(int cfd)
 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
 			std::string body = g_state.build_headers_json(reprov);
 			if (!body.empty()) {
+				if (__atomic_fetch_add(&g_http_ok_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+					rw_ani_oslog("HTTP 200 %s (reprov=%d bytes=%zu)\n", path, reprov ? 1 : 0, body.size());
+				}
 				send_http_json(cfd, 200, "OK", body);
 			} else {
+				if (__atomic_fetch_add(&g_http_err_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+					rw_ani_oslog("HTTP 503 %s provision_failed (reprov=%d)\n", path, reprov ? 1 : 0);
+				}
 				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"provision_failed\"}");
 			}
 			close(cfd);
