@@ -931,8 +931,8 @@ int prepareMpssRmtfs() {
     bzero(words,4096);
     words[0]=base;words[1]=0x400000;
     words[8]=3;
-    words[16]=(3ull<<32)|3; // HLOS RW
-    words[19]=(3ull<<32)|15; // MSS_MSA RW
+    words[16]=(6ull<<32)|3; // HLOS RW
+    words[19]=(6ull<<32)|15; // MSS_MSA RW
     words[24]=4;words[25]=physical+128;words[26]=48;
     cleanToPoc(words,256);
     const uint32_t args=7|(QCOM_SCM_RO<<4)|(QCOM_SCM_RO<<8)|(QCOM_SCM_RO<<12);
