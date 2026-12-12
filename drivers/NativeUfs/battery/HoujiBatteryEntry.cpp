@@ -94,3 +94,18 @@ extern "C" void houji_battery_board_start(void)
         IOLog("HOUJI-BATTERY: worker launch failed 0x%x\n", status);
     }
 }
+
+// Bit order follows the MPSS firmware, DTB, two DSM pools and QLink log.
+extern "C" unsigned houji_mpss_unmanaged(void)
+{
+    static const struct { uint64_t base, size; } regions[] = {
+        {0x8bc00000, 0xf400000}, {0x9b000000, 0x80000},
+        {0x86b00000, 0x4900000}, {0x8b400000, 0x800000}, {0x84800000, 0x200000}
+    };
+    unsigned mask = 0;
+    for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i) {
+        if (carveoutUnmanaged(regions[i].base, regions[i].size))
+            mask |= 1u << i;
+    }
+    return mask;
+}

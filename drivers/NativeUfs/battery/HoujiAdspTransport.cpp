@@ -612,32 +612,103 @@ int checkMpssImage(const char *name, uint64_t base, uint64_t capacity) {
     return rc;
 }
 
-void surveyMpss() {
-    int enabled = 0;
-    if (!PE_parse_boot_argn("houji-mpss-probe", &enabled, sizeof(enabled)) || enabled != 1)
-        return;
-    const int dtb = checkMpssImage("modem_dtb", 0x9b000000, 0x80000);
-    const int modem = checkMpssImage("modem", 0x8bc00000, 0xf400000);
-    // /soc/qcom,smp2p-modem on Houji: remote PID 1, inbound item 435.
+extern "C" unsigned houji_mpss_unmanaged(void);
+
+bool surveyMpssResources() {
+    const unsigned mask = houji_mpss_unmanaged();
+    const uint32_t args = qcom_scm_args(1, QCOM_SCM_VAL, 0, 0);
+    const ScmResult mss = scm(QCOM_SCM_PAS_IS_SUPPORTED, args, 4, 0, 0);
+    const ScmResult dtb = scm(QCOM_SCM_PAS_IS_SUPPORTED, args, 38, 0, 0);
+    IOLog("HOUJI MPSS: unmanaged=0x%x pas4=%d/%u pas38=%d/%u\n", mask,
+          (int)mss.x0, (unsigned)mss.x1, (int)dtb.x0, (unsigned)dtb.x1);
+    Window db = {};
+    if (!mapWindow(db, kCmdDb, kCmdDbSize)) {
+        IOLog("HOUJI MPSS: cmd-db map failed\n");
+        return false;
+    }
+    const char *names[] = {"cx.lvl", "mx.lvl", "mss.lvl", "mxc.lvl", "xo.lvl"};
+    for (const char *name : names) {
+        HoujiCmdDb reader = {sparseWord, &db, (uint32_t)kCmdDbSize, 0, 0};
+        QcomRpmhResource resource = {};
+        const int rc = houji_cmd_find(&reader, name, &resource);
+        IOLog("HOUJI MPSS: resource=%s rc=%d address=0x%x levels=%u\n",
+              name, rc, resource.address, (unsigned)resource.level_count);
+    }
+    unmap(db);
+    return mask == 0x1f && !mss.x0 && mss.x1 == 1 && !dtb.x0 && dtb.x1 == 1;
+}
+
+// Only publish a new AP-owned entry on a cold link. Never reset an existing
+// channel, allocate a peer item, or signal a remote processor that is offline.
+int prepareMpssOutbound() {
+    if (!lockSmem()) return -16;
+    QcomSmemPartition part = {};
+    int rc = qcom_smem_partition(&gSmem, 0, 1, &part);
+    uint32_t at = 0, bytes = 0;
+    if (!rc) {
+        const int inbound = qcom_smem_find(&gSmem, &part, 435, &at, &bytes);
+        if (inbound != QcomSmemMissing) rc = inbound ? inbound : -114;
+    }
+    if (!rc) rc = qcom_smem_alloc(&gSmem, &part, 428, QCOM_SMP2P_ITEM_BYTES);
+    if (!rc) rc = qcom_smem_find(&gSmem, &part, 428, &at, &bytes);
+    if (!rc && (bytes != QCOM_SMP2P_ITEM_BYTES || (at & 3))) rc = -22;
+    if (!rc) {
+        QcomSmp2p local = {};
+        auto *out = reinterpret_cast<volatile uint32_t *>(gSmemW.va + at);
+        qcom_smp2p_init_out(&local, out, 0, 1);
+        if (qcom_smp2p_add_entry(&local, "master-kernel") != 0) rc = -22;
+        if (!rc) rc = qcom_smp2p_check_in(out, 1, 0);
+    }
+    unlockSmem();
+    return rc;
+}
+
+// Both the SMEM lookup and the SMP2P version check can return -2.
+// Report the exact stage and never interpret a missing entry as a zero state.
+void surveyMpssChannel() {
     HoujiSmemReader reader = {sparseWord, &gSmemW, (uint32_t)kSmemSize, 0, 8192, 0, 0};
     HoujiSmemPart part = {};
-    uint32_t at = 0, bytes = 0, state = 0;
-    int rc = houji_smem_partition_ro(&reader, 0, 1, &part);
-    if (!rc) rc = houji_smem_item_ro(&reader, &part, 435, &at, &bytes);
-    if (!rc && ((at & 3) || bytes < QCOM_SMP2P_ITEM_BYTES)) rc = HoujiSmemInvalid;
-    if (!rc) {
+    const int rc = houji_smem_partition_ro(&reader, 0, 1, &part);
+    IOLog("HOUJI MPSS: partition_rc=%d size=%u free=%u\n",
+          rc, part.size, part.cached - part.uncached);
+    if (rc) return;
+    const uint16_t ids[] = {428, 435, 478, 479, 480};
+    for (uint16_t id : ids) {
+        uint32_t at = 0, bytes = 0;
+        const int found = houji_smem_item_ro(&reader, &part, id, &at, &bytes);
+        IOLog("HOUJI MPSS: item=%u lookup_rc=%d bytes=%u\n", (unsigned)id, found, bytes);
+        if (found || id != 435) continue;
+        if ((at & 3) || bytes < QCOM_SMP2P_ITEM_BYTES) {
+            IOLog("HOUJI MPSS: invalid inbound extent\n");
+            continue;
+        }
         QcomSmp2p view = {};
         view.in = reinterpret_cast<volatile uint32_t *>(gSmemW.va + at);
         view.remote_pid = 1;
-        rc = qcom_smp2p_check_in(view.in, 0, 1);
-        if (!rc) {
-            const int index = qcom_smp2p_find_in(&view, "slave-kernel");
-            if (index < 0) rc = HoujiSmemMissing;
-            else state = qcom_smp2p_in_value(&view, index);
+        const int header = qcom_smp2p_check_in(view.in, 0, 1);
+        const int index = header ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
+        IOLog("HOUJI MPSS: inbound_header_rc=%d slave_index=%d\n", header, index);
+        if (index >= 0) {
+            const uint32_t state = qcom_smp2p_in_value(&view, index);
+            IOLog("HOUJI MPSS: state=0x%x ready_bit=%d fatal_bit=%d\n",
+                  state, !!(state & kReady), !!(state & kFatal));
         }
     }
-    IOLog("HOUJI MPSS: layout_ok=%d smp2p_rc=%d state=0x%x ready_bit=%d fatal_bit=%d\n",
-          !dtb && !modem, rc, state, !!(state & kReady), !!(state & kFatal));
+}
+
+void surveyMpss() {
+    int enabled = 0;
+    if (!PE_parse_boot_argn("houji-mpss-probe", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2))
+        return;
+    const int dtb = checkMpssImage("modem_dtb", 0x9b000000, 0x80000);
+    const int modem = checkMpssImage("modem", 0x8bc00000, 0xf400000);
+    IOLog("HOUJI MPSS: layout_ok=%d\n", !dtb && !modem);
+    surveyMpssChannel();
+    if (!dtb && !modem && surveyMpssResources() && enabled == 2) {
+        const int rc = prepareMpssOutbound();
+        IOLog("HOUJI MPSS: master-kernel create_rc=%d\n", rc);
+        if (!rc) surveyMpssChannel();
+    }
 }
 
 void adspWorker() {
