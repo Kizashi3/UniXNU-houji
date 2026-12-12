@@ -944,10 +944,13 @@ int transitionIpaGsiResource(const Window &control, const IpaGsiResource &resour
     const uint32_t bit = 1u << resource.index;
     uint32_t state = ipaGsiState(context, resource);
     int rc = -EBUSY;
+    const bool irqEnabled = (rd(control, resource.irqMask) & bit) != 0;
     const bool pending = (rd(control, resource.irqStatus) & bit) != 0;
-    if (state == (allocate ? kFree : kAllocated) && !(rd(control, resource.irqMask) & bit) &&
-        (!allocate || !pending)) {
-        if (pending) wr(control, resource.irqClear, bit); // Completion from our preceding allocate.
+    if (state == (allocate ? kFree : kAllocated) && pending) {
+        // The pre-MPSS probe owns these AP commands. A completion bit can outlive its context.
+        wr(control, resource.irqClear, bit);
+    }
+    if (state == (allocate ? kFree : kAllocated) && !(rd(control, resource.irqStatus) & bit)) {
         const uint32_t command = ((allocate ? kAllocate : kDeallocate) << 24) | resource.index;
         wr(control, resource.command, command);
         const uint32_t expected = allocate ? kAllocated : kFree;
@@ -963,8 +966,8 @@ int transitionIpaGsiResource(const Window &control, const IpaGsiResource &resour
         }
     }
     unmap(context);
-    IOLog("HOUJI IPA: GSI command=0x%x index=%u allocate=%d state=%u rc=%d\n",
-          resource.command, resource.index, allocate, state, rc);
+    IOLog("HOUJI IPA: GSI command=0x%x index=%u allocate=%d state=%u irq_enabled=%d was_pending=%d rc=%d\n",
+          resource.command, resource.index, allocate, state, irqEnabled, pending, rc);
     return rc;
 }
 
