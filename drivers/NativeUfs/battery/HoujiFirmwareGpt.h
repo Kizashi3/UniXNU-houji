@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Validate the primary GPT before granting read access to modem_a. No disk or
+/* Validate the primary GPT before granting read access to a firmware partition. No disk or
  * partition GUID is embedded. The caller supplies a 4 KiB header and bounded
  * entry array; this parser performs no I/O and never grants write access. */
 #ifndef HOUJI_FIRMWARE_GPT_H
@@ -39,11 +39,12 @@ static inline uint32_t houji_fw_gpt_bytes(const uint8_t *h, size_t bytes) {
     return count*128;
 }
 static inline int houji_fw_gpt_partition(const uint8_t *h, const uint8_t *entries,
-                                        size_t bytes, HoujiFirmwarePartition *out) {
+                                        size_t bytes, HoujiFirmwarePartition *out, int mpss) {
     uint32_t need=houji_fw_gpt_bytes(h,4096);
     if(!need || !entries || !out || bytes!=need ||
        houji_fw_crc32(entries,bytes,0)!=houji_fw_le32(h+88))return 0;
-    static const char name[]="modem_a";
+    const char *name = mpss ? "modemfirmware_a" : "modem_a";
+    const unsigned length = mpss ? sizeof("modemfirmware_a")-1 : sizeof("modem_a")-1;
     HoujiFirmwarePartition found={0,0};uint32_t selected=0;
     for(uint32_t i=0;i<need/128;i++) {
         const uint8_t *e=entries+i*128;
@@ -51,7 +52,7 @@ static inline int houji_fw_gpt_partition(const uint8_t *h, const uint8_t *entrie
         if(!used)continue;
         unsigned match=1;
         for(unsigned c=0;c<36;c++)
-            if(e[56+c*2]!=(c<sizeof(name)-1?(uint8_t)name[c]:0) || e[57+c*2])match=0;
+            if(e[56+c*2]!=(c<length?(uint8_t)name[c]:0) || e[57+c*2])match=0;
         if(!match)continue;
         uint64_t first=houji_fw_le64(e+32),last=houji_fw_le64(e+40);
         if(found.blocks || first>last || first<houji_fw_le64(h+40) || last>houji_fw_le64(h+48))return 0;

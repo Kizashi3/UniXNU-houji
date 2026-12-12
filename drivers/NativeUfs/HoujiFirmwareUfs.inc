@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The firmware worker enters this path after the existing UFS root is ready.
-// The stock layout places modem_a on LUN 4. The transport lock protects each grant.
+// The stock layout places both firmware partitions on LUN 4. The transport lock protects each grant.
 #include "battery/HoujiFirmware.h"
 #include "battery/HoujiFirmwareGpt.h"
-static HoujiFirmwarePartition gHoujiModem;
+static HoujiFirmwarePartition gHoujiModem, gHoujiMpss;
 static unsigned gHoujiModemStage;
 static uint32_t gHoujiModemResult,gHoujiModemSense;
 extern "C" void houji_modem_status(unsigned *stage,uint32_t *result,uint32_t *sense) {
@@ -28,10 +28,11 @@ static IOReturn houjiFirmwareTransfer(const HoujiFirmwareReadGrant &grant,uint64
     gFirmwareReadGrant={};
     IOLockUnlock(gHost.lock);return status;
 }
-extern "C" int houji_modem_partition(uint64_t *blocks) {
+extern "C" int houji_fw_partition(int mpss, uint64_t *blocks) {
+    HoujiFirmwarePartition &selected = mpss ? gHoujiMpss : gHoujiModem;
     gHoujiModemStage=1;
     if(!blocks || !gHost.ready || gHost.poisoned || !houjiFirmwareReadsEnabled())return 0;
-    if(gHoujiModem.blocks){*blocks=gHoujiModem.blocks;return 1;}
+    if(selected.blocks){*blocks=selected.blocks;return 1;}
     bool ready=false;
     gHoujiModemStage=2;const HoujiFirmwareReadGrant metadata={1,0,0};
     for(unsigned i=0;i<3 && !ready;i++) {
@@ -51,14 +52,18 @@ extern "C" int houji_modem_partition(uint64_t *blocks) {
     if(houjiFirmwareTransfer(metadata,2,(bytes+4095)/4096,entries)!=kIOReturnSuccess)return 0;
     gHoujiModemStage=6;
     HoujiFirmwarePartition part={};
-    if(!houji_fw_gpt_partition(header,entries,bytes,&part))return 0;
+    if(!houji_fw_gpt_partition(header,entries,bytes,&part,mpss))return 0;
     gHoujiModemStage=7;
     if(houjiFirmwareTransfer(metadata,1,1,again)!=kIOReturnSuccess || memcmp(header,again,sizeof(header)))return 0;
-    gHoujiModem=part;*blocks=part.blocks;gHoujiModemStage=8;return 1;
+    selected=part;*blocks=part.blocks;gHoujiModemStage=8;return 1;
 }
-extern "C" int houji_modem_read(uint64_t lba,uint32_t blocks,void *to) {
-    if(!gHoujiModem.blocks || !to || !blocks || blocks>32 ||
-       lba>=gHoujiModem.blocks || blocks>gHoujiModem.blocks-lba)return 0;
-    const HoujiFirmwareReadGrant grant={2,gHoujiModem.first,gHoujiModem.blocks};
-    return houjiFirmwareTransfer(grant,gHoujiModem.first+lba,blocks,to)==kIOReturnSuccess;
+extern "C" int houji_modem_partition(uint64_t *blocks) {
+    return houji_fw_partition(0, blocks);
+}
+extern "C" int houji_fw_blocks(int mpss, uint64_t lba,uint32_t blocks,void *to) {
+    const HoujiFirmwarePartition &selected = mpss ? gHoujiMpss : gHoujiModem;
+    if(!selected.blocks || !to || !blocks || blocks>32 ||
+       lba>=selected.blocks || blocks>selected.blocks-lba)return 0;
+    const HoujiFirmwareReadGrant grant={2,selected.first,selected.blocks};
+    return houjiFirmwareTransfer(grant,selected.first+lba,blocks,to)==kIOReturnSuccess;
 }

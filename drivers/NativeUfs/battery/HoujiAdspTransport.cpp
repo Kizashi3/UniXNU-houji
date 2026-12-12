@@ -588,6 +588,58 @@ bool startGlink() {
     return true;
 }
 
+// Read-only MPSS qualification on the same worker that owns the FAT reader.
+// Houji pineapple-modem-pas reserves separate regions for MPSS and its DTB.
+int checkMpssImage(const char *name, uint64_t base, uint64_t capacity) {
+    static Image image;
+    int rc = openImage(image, name);
+    if (!rc) {
+        const QcomMdtImage &mdt = image.mdt;
+        const QcomMdtSegment &hash = mdt.segment[mdt.hash];
+        if (mdt.min_address != base || mdt.max_address > base + capacity ||
+            !hash.file_size || hash.file_offset > image.size ||
+            hash.file_size > image.size - hash.file_offset)
+            rc = QcomMdtOutside;
+        for (unsigned i = 0; !rc && i < mdt.count; ++i) {
+            if (!mdt.segment[i].load) continue;
+            uint64_t offset = 0;
+            rc = qcom_mdt_place(&mdt, i, base, capacity, &offset);
+        }
+    }
+    IOLog("HOUJI MPSS: image=%s rc=%d bytes=%llu\n", name, rc,
+          (unsigned long long)(rc ? 0 : image.size));
+    release(image);
+    return rc;
+}
+
+void surveyMpss() {
+    int enabled = 0;
+    if (!PE_parse_boot_argn("houji-mpss-probe", &enabled, sizeof(enabled)) || enabled != 1)
+        return;
+    const int dtb = checkMpssImage("modem_dtb", 0x9b000000, 0x80000);
+    const int modem = checkMpssImage("modem", 0x8bc00000, 0xf400000);
+    // /soc/qcom,smp2p-modem on Houji: remote PID 1, inbound item 435.
+    HoujiSmemReader reader = {sparseWord, &gSmemW, (uint32_t)kSmemSize, 0, 8192, 0, 0};
+    HoujiSmemPart part = {};
+    uint32_t at = 0, bytes = 0, state = 0;
+    int rc = houji_smem_partition_ro(&reader, 0, 1, &part);
+    if (!rc) rc = houji_smem_item_ro(&reader, &part, 435, &at, &bytes);
+    if (!rc && ((at & 3) || bytes < QCOM_SMP2P_ITEM_BYTES)) rc = HoujiSmemInvalid;
+    if (!rc) {
+        QcomSmp2p view = {};
+        view.in = reinterpret_cast<volatile uint32_t *>(gSmemW.va + at);
+        view.remote_pid = 1;
+        rc = qcom_smp2p_check_in(view.in, 0, 1);
+        if (!rc) {
+            const int index = qcom_smp2p_find_in(&view, "slave-kernel");
+            if (index < 0) rc = HoujiSmemMissing;
+            else state = qcom_smp2p_in_value(&view, index);
+        }
+    }
+    IOLog("HOUJI MPSS: layout_ok=%d smp2p_rc=%d state=0x%x ready_bit=%d fatal_bit=%d\n",
+          !dtb && !modem, rc, state, !!(state & kReady), !!(state & kFatal));
+}
+
 void adspWorker() {
     if(!mapWindow(gSmemW,kSmem,kSmemSize) || !mapWindow(gMutex,kMutex,0x1000) ||
        !mapWindow(gIpcc,kIpcc,0x1000) || !mapWindow(gAoss,kAoss,0x1000) || !mapWindow(gRsc,kRscDrv,0x10000)) {
@@ -595,6 +647,7 @@ void adspWorker() {
     }
     gSmem={gSmemW.va,(uint32_t)kSmemSize};gLayout=qcom_rsc_layout(rd(gRsc,0));
     stage(StMapped);survey();stage(StSurveyed);
+    surveyMpss();
     if(!(native_adsp_stats[4]&(1<<8)) || !start() || !startGlink())return;
     for(;;) {
         if((gSlave&kFatal) || gGlink.broken) {

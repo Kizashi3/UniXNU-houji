@@ -5,7 +5,7 @@
 struct HoujiFirmwareReadGrant {unsigned active;uint64_t first,blocks;};
 // A grant exists only under the transport lock for one firmware command.
 // active 1: primary GPT metadata (LBA 1..5) and TEST UNIT READY on LUN 4.
-// active 2: READ(10) wholly inside the already validated modem_a range.
+// active 2: READ(10) wholly inside the already validated firmware range.
 static inline bool houjiUfsFirmwareCommandAllowed(const uint8_t *u,unsigned n,unsigned dir,
     uint32_t bytes,const HoujiFirmwareReadGrant &grant) {
     if(!u || n<32 || !grant.active || grant.active>2 || u[0]!=1 || u[2]!=4 ||

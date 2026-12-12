@@ -444,6 +444,63 @@ def extract_video_from_super(super_path: Path, video_out_dir: Path) -> list[dict
 # ---------------------------------------------------------------------------
 # 3. WCN7850 Wi-Fi firmware extraction from modem.img via mtools (zero root)
 # ---------------------------------------------------------------------------
+def prepare_mpss(source: Path, output: Path) -> list[dict]:
+    """Rejoin the stock Houji ELF segments without changing the signed metadata."""
+    regions = {"modem": (0x8bc00000, 0xf400000), "modem_dtb": (0x9b000000, 0x80000)}
+    output.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        for name, (base, capacity) in regions.items():
+            header = (source / f"{name}.b00").read_bytes()
+            if len(header) < 52 or header[:6] != b"\x7fELF\x01\x01":
+                raise ValueError(f"{name}: expected little-endian ELF32")
+            phoff, = struct.unpack_from("<I", header, 28)
+            stride, count = struct.unpack_from("<HH", header, 42)
+            if phoff != 52 or stride != 32 or not 2 <= count <= 64 or len(header) != phoff + stride * count:
+                raise ValueError(f"{name}: invalid program headers")
+            target = Path(tmp) / f"{name}.mbn"
+            lowest, highest = base + capacity, 0
+            hash_piece = None
+            with target.open("wb") as stream:
+                for i in range(count):
+                    kind, offset, _, addr, size, mem, flags, _ = struct.unpack_from("<8I", header, phoff + i * stride)
+                    piece = source / f"{name}.b{i:02d}"
+                    if i == 0 and (kind or offset or size != len(header)):
+                        raise ValueError(f"{name}: inconsistent header segment")
+                    if ((flags >> 24) & 7) == 2:
+                        if hash_piece is not None or not size:
+                            raise ValueError(f"{name}: invalid hash segment")
+                        hash_piece = piece
+                    elif kind == 1 and mem:
+                        if size > mem or addr < base or addr + mem > base + capacity:
+                            raise ValueError(f"{piece.name}: outside Houji reserved memory")
+                        lowest, highest = min(lowest, addr), max(highest, addr + mem)
+                    elif i and size:
+                        raise ValueError(f"{piece.name}: unsupported segment")
+                    if not size:
+                        continue
+                    if offset < stream.tell() or offset + size > capacity or piece.stat().st_size != size:
+                        raise ValueError(f"{piece.name}: invalid offset or length")
+                    stream.seek(offset)
+                    with piece.open("rb") as src:
+                        shutil.copyfileobj(src, stream)
+            if lowest != base or hash_piece is None or header + hash_piece.read_bytes() != (source / f"{name}.mdt").read_bytes():
+                raise ValueError(f"{name}: unexpected load base or mismatched MDT")
+            results.append(dict(file=target.name, bytes=target.stat().st_size, sha256=sha256_file(target),
+                                base=base, span=highest-base, capacity=capacity))
+        for result in results:
+            (Path(tmp) / result["file"]).replace(output / result["file"])
+    return results
+
+
+def extract_mpss(modem: Path, output: Path) -> list[dict]:
+    with tempfile.TemporaryDirectory() as tmp:
+        patterns = [f"::/image/{name}.{suffix}" for name in ("modem", "modem_dtb") for suffix in ("mdt", "b??")]
+        subprocess.run([find_tool("mcopy"), "-i", str(modem), *patterns, tmp],
+                       env=dict(os.environ, MTOOLS_SKIP_CHECK="1"), check=True)
+        return prepare_mpss(Path(tmp), output)
+
+
 def extract_wifi_from_modem(modem_path: Path, wifi_out_dir: Path) -> list[dict]:
     wifi_out_dir.mkdir(parents=True, exist_ok=True)
     mdir = find_tool("mdir")
@@ -626,8 +683,15 @@ def main() -> int:
     ap.add_argument("--device", type=Path, default=Path(os.environ.get("UNIXNU_DEVICE") or ROOT))
     ap.add_argument("--delete-archive", action="store_true", help="Delete the source .tgz after extraction")
     ap.add_argument("--selftest", action="store_true", help="Run offline unit tests for sparse/LP/DTB parsers")
+    ap.add_argument("--mpss", action="store_true", help="Also stage MPSS and its DTB in the firmware cache")
+    ap.add_argument("--mpss-dir", type=Path, help="Only prepare MPSS from an extracted stock image/ directory")
     ap.add_argument("--video-only", action="store_true", help="Extract only Iris33 vpu33_4v.mbn from super.img")
     args = ap.parse_args()
+    if args.mpss_dir:
+        print(json.dumps(prepare_mpss(args.mpss_dir, args.device / ".cache/firmware/modem"), indent=2))
+        return 0
+    if args.mpss and args.video_only:
+        ap.error("--mpss requires the modem image")
 
     if args.selftest:
         return run_selftest()
@@ -686,7 +750,9 @@ def main() -> int:
                         continue
                     base = Path(member.name).name
                     low = base.lower()
-                    if (low != "super.img") if args.video_only else (not WANTED_TAR_RE.fullmatch(low)):
+                    if args.mpss and low in ("modemfirmware.img", "modemfirmware.bin", "mdm.img", "mdm.bin"):
+                        low = "modemfirmware.img"
+                    elif (low != "super.img") if args.video_only else (not WANTED_TAR_RE.fullmatch(low)):
                         if time.monotonic() - last >= 15:
                             print(f"  scanning {base} ({member.size / 1024**2:.0f} MiB, skipped)", flush=True)
                             last = time.monotonic()
@@ -729,6 +795,10 @@ def main() -> int:
 
         dtb_meta = build_houji_dtb(kept["vendor_boot.img"], kept["dtbo.img"], out_dtb)
         wifi_meta = extract_wifi_from_modem(kept["modem"], device / ".cache/firmware/wifi")
+        if args.mpss:
+            if "modemfirmware.img" not in kept:
+                raise SystemExit("Missing MPSS image. Use --mpss-dir with the extracted modemfirmware_a image/ directory.")
+            mpss_meta = extract_mpss(kept["modemfirmware.img"], device / ".cache/firmware/modem")
         kept["modem"].unlink(missing_ok=True)
         gpu_meta = extract_gpu_from_super(kept["super.img"], device / ".cache/firmware/gpu")
         video_meta = extract_video_from_super(kept["super.img"], device / ".cache/firmware/video")
@@ -745,6 +815,7 @@ def main() -> int:
         "gpu": gpu_meta,
         "video": video_meta,
         "wifi": wifi_meta,
+        **({"mpss": mpss_meta} if args.mpss else {}),
         "seconds": round(time.monotonic() - started, 2),
         "archive_deleted": False,
     }
