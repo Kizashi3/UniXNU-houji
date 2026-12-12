@@ -26,8 +26,6 @@ SAPD_JOB = {
     "ThrottleInterval": 5,
     "UserName": "root",
     "ProcessType": "Interactive",
-    "StandardOutPath": "/dev/console",
-    "StandardErrorPath": "/dev/console",
 }
 
 

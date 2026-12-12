@@ -1,16 +1,17 @@
 Opt-in (houji-sapd=1, default 0) on-device FairPlay SAP / Mescal support for iOS 18.6.2 (22G100):
 - Union-mount /private/var/ngpu/xpc over /System/Library/xpc (merged launchd.plist + detached .sig)
   and /private/var/ngpu/usr-libexec over /usr/libexec (sapd-ios) when staged.
-- Combine HoujiKeyboardGeometry.dylib and libhouji-mescal.dylib in DYLD_INSERT_LIBRARIES for shared targets.
+- Combine HoujiKeyboardGeometry.dylib and libhouji-mescal.dylib in DYLD_INSERT_LIBRARIES for shared targets
+  (including WeatherKit com.apple.weatherkit.authservice).
 - Extend AMFI __mac_syscall call 90 flags (0x23) for targeted Mescal processes.
-- Add opt-in (houji_sapd_ready != 0) MAP_JIT/mprotect fallback for sapd-ios and loopback 127.0.0.1:8099
-  bind/listen/connect exemptions. Zero behavior change when houji-sapd=0.
+- Add opt-in (houji_sapd_ready != 0) MAP_JIT/mprotect fallback for sapd-ios, loopback 127.0.0.1:8099
+  bind/listen/connect exemptions, and exec/exit diagnostics. Zero behavior change when houji-sapd=0.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b1873e0..5710577 100644
+index b1873e0..400813f 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -193,6 +193,63 @@
+@@ -193,6 +193,66 @@
  
  extern boolean_t vm_darkwake_mode;
  extern volatile int houji_kb_geom_ready;
@@ -38,6 +39,7 @@ index b1873e0..5710577 100644
 +		"Stocks",
 +		"Weather",
 +		"weatherd",
++		"com.apple.weatherkit.authservice",
 +		"amsaccountsd",
 +		"amsengagementd",
 +		"amsondevicestoraged",
@@ -61,12 +63,14 @@ index b1873e0..5710577 100644
 +	if (p == PROC_NULL) {
 +		return 0;
 +	}
-+	if (houji_sapd_target_name(p->p_comm)) {
++	if (houji_sapd_target_name(p->p_comm) || houji_sapd_target_name(p->p_name)) {
 +		return 1;
 +	}
-+	/* p_comm is capped at MAXCOMLEN (16): cover >16-char daemon basenames. */
++	/* p_comm is capped at 16 chars and p_name at 32 chars: cover longer daemon basenames. */
 +	if (strcmp(p->p_comm, "appstorecomponen") == 0 ||
-+	    strcmp(p->p_comm, "amsondevicestora") == 0) {
++	    strcmp(p->p_comm, "amsondevicestora") == 0 ||
++	    strcmp(p->p_comm, "com.apple.weathe") == 0 ||
++	    strcmp(p->p_name, "com.apple.weatherkit.authservic") == 0) {
 +		return 1;
 +	}
 +	return 0;
@@ -74,7 +78,33 @@ index b1873e0..5710577 100644
  /* enable crash reports on various exec failures */
  static TUNABLE(bool, bootarg_execfailurereports, "execfailurecrashes", false);
  
-@@ -6112,7 +6169,7 @@ exec_extract_strings(struct image_params *imgp)
+@@ -2289,7 +2349,7 @@ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+ 	struct nameidata *ndp = NULL;
+-	const char *excpath;
++	const char *excpath = NULL;
+ 	int error;
+ 	int resid;
+ 	int once = 1;   /* save SGUID-ness for interpreted files */
+@@ -2461,6 +2521,16 @@ bad:
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++	if (__improbable(houji_sapd_ready != 0 && excpath != NULL)) {
++		size_t exlen = strnlen(excpath, MAXPATHLEN);
++		if (strnstr(excpath, "sapd", exlen) != NULL) {
++			static uint32_t houji_sapd_exec_logs = 0;
++			if (__atomic_fetch_add(&houji_sapd_exec_logs, 1u, __ATOMIC_RELAXED) < 32u) {
++				printf("HOUJI-SAPD-EXEC: pid=%d ppid=%d path=%.*s -> err=%d\n",
++				    proc_getpid(p), p->p_ppid, (int)exlen, excpath, error);
++			}
++		}
++	}
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+@@ -6112,7 +6182,7 @@ exec_extract_strings(struct image_params *imgp)
  				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
  			}
  		}
@@ -83,7 +113,7 @@ index b1873e0..5710577 100644
  			const char *ep = imgp->ip_strings;
  			size_t elen = slen;
  			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
-@@ -6120,25 +6177,55 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6120,25 +6190,55 @@ exec_extract_strings(struct image_params *imgp)
  				elen -= 16;
  			}
  			bool want_kb = false;
@@ -157,7 +187,7 @@ index b1873e0..5710577 100644
  				if (error) {
  					goto bad;
  				}
-@@ -6148,10 +6235,19 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6148,10 +6248,19 @@ exec_extract_strings(struct image_params *imgp)
  				}
  				imgp->ip_argspace -= new_ptr_size;
  				imgp->ip_envc++;
@@ -181,7 +211,7 @@ index b1873e0..5710577 100644
  				}
  			}
  		}
-@@ -8417,6 +8513,59 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8417,6 +8526,59 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  			printf("HOUJI-WALLPAPER-7565: stage=%d err=%d\n", wp2_stage, wp2_err);
  		}
  	}
@@ -241,6 +271,54 @@ index b1873e0..5710577 100644
  }
  
  /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index c59c6e8..b42400c 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -95,6 +95,7 @@
+ #include <sys/ptrace.h>
+ #include <sys/proc_info.h>
+ #include <sys/reason.h>
++extern volatile int houji_sapd_ready;
+ #include <sys/_types/_timeval64.h>
+ #include <sys/user.h>
+ #include <sys/aio_kern.h>
+@@ -1524,6 +1525,35 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+ #endif
++	if (__improbable(houji_sapd_ready != 0)) {
++		bool is_sapd = (strnstr(p->p_comm, "sapd", sizeof(p->p_comm)) != NULL ||
++		    strnstr(p->p_name, "sapd", sizeof(p->p_name)) != NULL);
++		bool is_xpc = (strnstr(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != NULL ||
++		    strnstr(p->p_name, "xpcproxy", sizeof(p->p_name)) != NULL);
++		bool is_pid1_err = (p->p_ppid == 1 && rv != 0);
++		if (is_sapd || (is_xpc && rv != 0) || is_pid1_err) {
++			bool emit = false;
++			if (is_sapd) {
++				static uint32_t sapd_exit_logs = 0;
++				emit = (__atomic_fetch_add(&sapd_exit_logs, 1u, __ATOMIC_RELAXED) < 32u);
++			} else if (is_xpc) {
++				static uint32_t xpc_exit_logs = 0;
++				emit = (__atomic_fetch_add(&xpc_exit_logs, 1u, __ATOMIC_RELAXED) < 32u);
++			} else {
++				static uint32_t pid1_exit_logs = 0;
++				emit = (__atomic_fetch_add(&pid1_exit_logs, 1u, __ATOMIC_RELAXED) < 48u);
++			}
++			if (emit) {
++				const char *desc = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;
++				printf("HOUJI-SAPD-EXIT: pid=%d (%s/%s) ppid=%d rv=0x%x (exit=%d sig=%d) reason=%u/0x%llx %s\n",
++				    proc_getpid(p), p->p_comm, p->p_name, p->p_ppid, rv,
++				    WEXITSTATUS(rv), WTERMSIG(rv),
++				    exit_reason ? exit_reason->osr_namespace : 0u,
++				    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
++				    desc ? desc : "-");
++			}
++		}
++	}
+ 
+ 	/*
+ 	 * If a thread in this task has already
 diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
 index b23eb09..89ffc0e 100644
 --- a/bsd/kern/kern_mman.c

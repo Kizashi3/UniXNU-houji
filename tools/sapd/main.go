@@ -2,6 +2,24 @@
 // modeled on HakiOS tools/sapd using ipatool v2.7.0's internal/sap Unicorn engine.
 package main
 
+/*
+#include <os/log.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+__attribute__((constructor))
+static void houji_sapd_early_ctor(void) {
+	os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+	    "HOUJI-SAPD: early ctor pid=%d uid=%d euid=%d",
+	    (int)getpid(), (int)getuid(), (int)geteuid());
+}
+
+static void houji_sapd_oslog(const char *msg) {
+	os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", msg);
+}
+*/
+import "C"
+
 import (
 	"context"
 	"encoding/json"
@@ -12,8 +30,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/majd/ipatool/v2/internal/sap"
 )
@@ -283,6 +303,18 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type osLogWriter struct{}
+
+func (osLogWriter) Write(p []byte) (int, error) {
+	s := strings.TrimRight(string(p), "\r\n")
+	if s != "" {
+		cs := C.CString(s)
+		C.houji_sapd_oslog(cs)
+		C.free(unsafe.Pointer(cs))
+	}
+	return len(p), nil
+}
+
 func setupHomeAndLogging() {
 	home := os.Getenv("SAPD_HOME")
 	if home == "" && runtime.GOOS == "ios" {
@@ -305,7 +337,7 @@ func setupHomeAndLogging() {
 	}
 
 	var writers []io.Writer
-	writers = append(writers, os.Stderr)
+	writers = append(writers, os.Stderr, osLogWriter{})
 	if home != "" {
 		logPath := filepath.Join(home, "sapd.log")
 		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
