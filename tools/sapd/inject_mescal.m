@@ -5848,48 +5848,98 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 				    sc, rlen, ct, act, ecode, snip);
 				static uint32_t g_buy_probe_cnt = 0;
 				if (ecode == 301L && [req isKindOfClass:[NSURLRequest class]] &&
-				    __atomic_fetch_add(&g_buy_probe_cnt, 1, __ATOMIC_RELAXED) < 2u) {
+				    __atomic_fetch_add(&g_buy_probe_cnt, 1, __ATOMIC_RELAXED) < 1u) {
 					NSURLRequest *reqCopy = [(NSURLRequest *)req copy];
 					dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 						@autoreleasepool {
-							long pst = 0;
-							NSData *pd = rw_sync_http_request(rw_sapd_session(), reqCopy, 10, 65536u, &pst, NULL);
-							char psnip[320] = "empty";
-							if (pd.length > 0) {
-								const unsigned char *p = (const unsigned char *)pd.bytes;
-								size_t n = pd.length < 300u ? pd.length : 300u;
-								size_t o = 0u;
-								for (size_t i = 0u; i < n && o + 1u < sizeof(psnip); i++) {
-									unsigned char c = p[i];
-									psnip[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
-								}
-								psnip[o] = '\0';
-							}
-							rw_log("redwood_store[appstored]: buyProduct PROBE1 http=%ld bytes=%lu body=%.300s\n",
-							    pst, (unsigned long)pd.length, psnip);
+							NSDictionary *rh0 = reqCopy.allHTTPHeaderFields;
+							NSString *ua = rh0[@"User-Agent"] ?: @"none";
+							NSString *ta = rh0[@"X-Apple-TA-Device"] ?: @"none";
 							NSData *rb = reqCopy.HTTPBody;
-							if (pst != 200 && rb.length > 0) {
-								unsigned char sha[CC_SHA1_DIGEST_LENGTH];
-								CC_SHA1(rb.bytes, (CC_LONG)rb.length, sha);
-								NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha length:sizeof(sha)]);
-								if (sig.length > 0) {
-									NSMutableURLRequest *mreq = [reqCopy mutableCopy];
-									[mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-Apple-ActionSignature"];
-									long pst2 = 0;
-									NSData *pd2 = rw_sync_http_request(rw_sapd_session(), mreq, 10, 65536u, &pst2, NULL);
-									char psnip2[320] = "empty";
-									if (pd2.length > 0) {
-										const unsigned char *p2 = (const unsigned char *)pd2.bytes;
-										size_t n2 = pd2.length < 300u ? pd2.length : 300u;
-										size_t o2 = 0u;
-										for (size_t i = 0u; i < n2 && o2 + 1u < sizeof(psnip2); i++) {
-											unsigned char c = p2[i];
-											psnip2[o2++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+							id pl0 = (rb.length > 0 && rb.length <= 262144)
+							    ? [NSPropertyListSerialization propertyListWithData:rb options:NSPropertyListMutableContainers format:NULL error:nil]
+							    : nil;
+							NSString *bkeys = [pl0 isKindOfClass:[NSDictionary class]]
+							    ? [[(NSDictionary *)pl0 allKeys] componentsJoinedByString:@","]
+							    : @"not-plist";
+							rw_log("redwood_store[appstored]: buyProduct META ua=%.80s ta=%.40s bkeys=%.220s\n",
+							    ua.UTF8String ?: "none", ta.UTF8String ?: "none", bkeys.UTF8String ?: "none");
+
+							void (^runProbe)(const char *, NSURLRequest *) = ^(const char *tag, NSURLRequest *pr) {
+								dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+								__block long pst = 0;
+								__block NSUInteger plen = 0;
+								__block NSString *hdrSummary = @"none";
+								__block NSString *bodySnip = @"empty";
+								NSURLSessionDataTask *dt = [rw_sapd_session() dataTaskWithRequest:pr
+								    completionHandler:^(NSData *pd, NSURLResponse *resp, NSError *perr) {
+									(void)perr;
+									if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+										NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
+										pst = (long)h.statusCode;
+										NSMutableArray *parts = [NSMutableArray array];
+										for (NSString *k in h.allHeaderFields) {
+											if (![k isKindOfClass:[NSString class]]) continue;
+											if ([k caseInsensitiveCompare:@"Set-Cookie"] == NSOrderedSame) continue;
+											id v = h.allHeaderFields[k];
+											if ([v isKindOfClass:[NSString class]]) {
+												NSString *vs = (NSString *)v;
+												if (vs.length > 48) vs = [vs substringToIndex:48];
+												[parts addObject:[NSString stringWithFormat:@"%@=%@", k, vs]];
+											}
 										}
-										psnip2[o2] = '\0';
+										hdrSummary = [parts componentsJoinedByString:@"; "];
 									}
-									rw_log("redwood_store[appstored]: buyProduct PROBE2_SIG http=%ld bytes=%lu body=%.300s\n",
-									    pst2, (unsigned long)pd2.length, psnip2);
+									plen = pd.length;
+									if (pd.length > 0) {
+										char buf[220];
+										const unsigned char *p = (const unsigned char *)pd.bytes;
+										size_t n = pd.length < 200u ? pd.length : 200u;
+										size_t o = 0u;
+										for (size_t i = 0u; i < n && o + 1u < sizeof(buf); i++) {
+											unsigned char c = p[i];
+											buf[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+										}
+										buf[o] = '\0';
+										bodySnip = [NSString stringWithUTF8String:buf] ?: @"bin";
+									}
+									dispatch_semaphore_signal(sem);
+								}];
+								[dt resume];
+								dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+								rw_log("redwood_store[appstored]: buyProduct %s http=%ld bytes=%lu hdrs=%.240s body=%.180s\n",
+								    tag, pst, (unsigned long)plen,
+								    hdrSummary.UTF8String ?: "none", bodySnip.UTF8String ?: "empty");
+							};
+
+							runProbe("P_ASIS", reqCopy);
+
+							/* Probe A: MZFinance instead of MZBuy */
+							if (reqCopy.URL.absoluteString != nil && [reqCopy.URL.absoluteString containsString:@"MZBuy.woa"]) {
+								NSMutableURLRequest *ma = [reqCopy mutableCopy];
+								NSString *u2 = [reqCopy.URL.absoluteString stringByReplacingOccurrencesOfString:@"MZBuy.woa" withString:@"MZFinance.woa"];
+								ma.URL = [NSURL URLWithString:u2];
+								runProbe("P_FIN", ma);
+							}
+
+							/* Probe B: drop kbsync */
+							if ([pl0 isKindOfClass:[NSMutableDictionary class]]) {
+								NSMutableDictionary *pb = [(NSMutableDictionary *)pl0 mutableCopy];
+								[pb removeObjectForKey:@"kbsync"];
+								NSData *db = [NSPropertyListSerialization dataWithPropertyList:pb format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+								if (db.length > 0) {
+									NSMutableURLRequest *mb = [reqCopy mutableCopy];
+									mb.HTTPBody = db;
+									runProbe("P_NOKB", mb);
+								}
+								/* Probe C: STDQ instead of STDRDL */
+								NSMutableDictionary *pc = [(NSMutableDictionary *)pl0 mutableCopy];
+								pc[@"pricingParameters"] = @"STDQ";
+								NSData *dc = [NSPropertyListSerialization dataWithPropertyList:pc format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+								if (dc.length > 0) {
+									NSMutableURLRequest *mc = [reqCopy mutableCopy];
+									mc.HTTPBody = dc;
+									runProbe("P_STDQ", mc);
 								}
 							}
 						}
@@ -6042,6 +6092,17 @@ rw_is_dummy_guid_str(const char *s)
 		if (c != '0') all_0 = false;
 	}
 	return n < 12u || all_f || all_0;
+}
+
+static id (*orig_ams_hw_platform)(id, SEL);
+static id
+hook_ams_hw_platform(id self, SEL _cmd)
+{
+	id orig = orig_ams_hw_platform != NULL ? orig_ams_hw_platform(self, _cmd) : nil;
+	if ([orig isKindOfClass:[NSString class]] && [(NSString *)orig length] > 0) {
+		return orig;
+	}
+	return @"t8120";
 }
 
 static id (*orig_ams_device_guid)(id, SEL);
@@ -6381,6 +6442,8 @@ install_store_hooks(void)
 		}
 		cnt += rw_hook_method("AMSDevice", "deviceGUID", true,
 		    (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid) ? 1 : 0;
+		cnt += rw_hook_method("AMSDevice", "hardwarePlatform", true,
+		    (IMP)hook_ams_hw_platform, (IMP *)&orig_ams_hw_platform) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
