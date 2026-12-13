@@ -6157,23 +6157,220 @@ rw_adjust_kc_dict(CFDictionaryRef dict)
 	}
 	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
 	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
-	if (ac != NULL) {
+	CFTypeRef lac = CFDictionaryGetValue(dict, kSecUseAuthenticationContext);
+	CFTypeRef laui = CFDictionaryGetValue(dict, kSecUseAuthenticationUI);
+	bool is_akpu = (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly));
+	if (ac != NULL || is_akpu || lac != NULL || laui != NULL) {
 		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
 		if (copy != NULL) {
-			CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
-			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
-		}
-		return copy;
-	}
-	if (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
-	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
-		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
-		if (copy != NULL) {
-			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+			if (ac != NULL) {
+				CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+				CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+			} else if (is_akpu) {
+				CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+			}
+			if (lac != NULL) {
+				CFDictionaryRemoveValue(copy, kSecUseAuthenticationContext);
+			}
+			if (laui != NULL) {
+				CFDictionaryRemoveValue(copy, kSecUseAuthenticationUI);
+			}
 		}
 		return copy;
 	}
 	return NULL;
+}
+
+static NSDictionary *
+rw_adjust_kc_nsdict(NSDictionary *dict)
+{
+	if (dict == nil || ![dict isKindOfClass:[NSDictionary class]]) {
+		return dict;
+	}
+	CFDictionaryRef adj = rw_adjust_kc_dict((__bridge CFDictionaryRef)dict);
+	if (adj != NULL) {
+		return CFBridgingRelease(adj);
+	}
+	return dict;
+}
+
+static id
+rw_adjust_kc_acc_obj(id acc)
+{
+	if (acc != nil && CFGetTypeID((__bridge CFTypeRef)acc) == CFStringGetTypeID() &&
+	    CFEqual((__bridge CFTypeRef)acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
+		return (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+	}
+	return acc;
+}
+
+static uint32_t g_kc_objc_adj_cnt = 0;
+
+static void
+rw_kc_objc_log_adj(const char *tag)
+{
+	if (__atomic_fetch_add(&g_kc_objc_adj_cnt, 1, __ATOMIC_RELAXED) < 16) {
+		rw_log("redwood_store[%s]: ObjC Keychain sanitize (%s)\n", g_proc, tag);
+	}
+}
+
+static BOOL (*orig_acd_kc_add)(id, SEL, id, id, id, id, NSDictionary *, NSError *__autoreleasing *);
+static BOOL
+hook_acd_kc_add(id self, SEL _cmd, id svc, id user, id grp, id pwdData, NSDictionary *opts, NSError *__autoreleasing *err)
+{
+	NSDictionary *adj = rw_adjust_kc_nsdict(opts);
+	if (adj != opts) {
+		rw_kc_objc_log_adj("ACDKeychain_add");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, id, NSDictionary *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_kc_add, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, svc, user, grp, pwdData, adj, err) : NO;
+}
+
+static BOOL (*orig_acd_kc_upd)(id, SEL, id, id, id, NSDictionary *, NSDictionary *, NSError *__autoreleasing *);
+static BOOL
+hook_acd_kc_upd(id self, SEL _cmd, id svc, id user, id grp, NSDictionary *newVals, NSDictionary *opts, NSError *__autoreleasing *err)
+{
+	NSDictionary *adjVals = rw_adjust_kc_nsdict(newVals);
+	NSDictionary *adjOpts = rw_adjust_kc_nsdict(opts);
+	if (adjVals != newVals || adjOpts != opts) {
+		rw_kc_objc_log_adj("ACDKeychain_upd");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, NSDictionary *, NSDictionary *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_kc_upd, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, svc, user, grp, adjVals, adjOpts, err) : NO;
+}
+
+static BOOL (*orig_acd_kc_add_sync)(id, SEL, id, id, id, NSDictionary *, id, NSError *__autoreleasing *);
+static BOOL
+hook_acd_kc_add_sync(id self, SEL _cmd, id svc, id user, id grp, NSDictionary *opts, id ext, NSError *__autoreleasing *err)
+{
+	NSDictionary *adj = rw_adjust_kc_nsdict(opts);
+	if (adj != opts) {
+		rw_kc_objc_log_adj("ACDKeychain_addSync");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, NSDictionary *, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_kc_add_sync, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, svc, user, grp, adj, ext, err) : NO;
+}
+
+static BOOL (*orig_acd_kc_upd_sync)(id, SEL, id, id, id, NSDictionary *, id, NSError *__autoreleasing *);
+static BOOL
+hook_acd_kc_upd_sync(id self, SEL _cmd, id svc, id user, id grp, NSDictionary *newVals, id ext, NSError *__autoreleasing *err)
+{
+	NSDictionary *adj = rw_adjust_kc_nsdict(newVals);
+	if (adj != newVals) {
+		rw_kc_objc_log_adj("ACDKeychain_updSync");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, NSDictionary *, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_kc_upd_sync, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, svc, user, grp, adj, ext, err) : NO;
+}
+
+static BOOL (*orig_acdm_add)(id, SEL, id, id, id, id, id, BOOL, BOOL, NSError *__autoreleasing *);
+static BOOL
+hook_acdm_add(id self, SEL _cmd, id pwd, id svc, id user, id grp, id acc, BOOL syncable, BOOL requiresTouchID, NSError *__autoreleasing *err)
+{
+	id adjAcc = rw_adjust_kc_acc_obj(acc);
+	if (adjAcc != acc || requiresTouchID) {
+		rw_kc_objc_log_adj("ACDKeychainManager_add");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, id, id, BOOL, BOOL, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acdm_add, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, pwd, svc, user, grp, adjAcc, syncable, NO, err) : NO;
+}
+
+static BOOL (*orig_acdm_upd)(id, SEL, id, id, id, id, id, id, NSDictionary *, NSError *__autoreleasing *);
+static BOOL
+hook_acdm_upd(id self, SEL _cmd, id pwd, id existing, id svc, id user, id grp, id acc, NSDictionary *opts, NSError *__autoreleasing *err)
+{
+	id adjAcc = rw_adjust_kc_acc_obj(acc);
+	NSDictionary *adjOpts = rw_adjust_kc_nsdict(opts);
+	if (adjAcc != acc || adjOpts != opts) {
+		rw_kc_objc_log_adj("ACDKeychainManager_upd");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, id, id, id, NSDictionary *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acdm_upd, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, pwd, existing, svc, user, grp, adjAcc, adjOpts, err) : NO;
+}
+
+static BOOL (*orig_acdm_set)(id, SEL, id, id, id, id, id, BOOL, BOOL, NSDictionary *, NSError *__autoreleasing *);
+static BOOL
+hook_acdm_set(id self, SEL _cmd, id pwd, id svc, id user, id grp, id acc, BOOL syncable, BOOL requiresTouchID, NSDictionary *opts, NSError *__autoreleasing *err)
+{
+	id adjAcc = rw_adjust_kc_acc_obj(acc);
+	NSDictionary *adjOpts = rw_adjust_kc_nsdict(opts);
+	if (adjAcc != acc || adjOpts != opts || requiresTouchID) {
+		rw_kc_objc_log_adj("ACDKeychainManager_set");
+	}
+	BOOL (*fn)(id, SEL, id, id, id, id, id, BOOL, BOOL, NSDictionary *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acdm_set, __ATOMIC_ACQUIRE);
+	return fn != NULL ? fn(self, _cmd, pwd, svc, user, grp, adjAcc, syncable, NO, adjOpts, err) : NO;
+}
+
+static NSDictionary *(*orig_aaf_item_attrs)(id, SEL);
+static NSDictionary *
+hook_aaf_item_attrs(id self, SEL _cmd)
+{
+	NSDictionary *(*fn)(id, SEL) = __atomic_load_n(&orig_aaf_item_attrs, __ATOMIC_ACQUIRE);
+	NSDictionary *attrs = fn != NULL ? fn(self, _cmd) : nil;
+	if (!g_needs_kc_compat || attrs == nil) {
+		return attrs;
+	}
+	NSDictionary *adj = rw_adjust_kc_nsdict(attrs);
+	if (adj != attrs) {
+		rw_kc_objc_log_adj("AAFKeychainItem_attrs");
+	}
+	return adj;
+}
+
+static void
+install_kc_objc_hooks(void)
+{
+	static bool done_acd_kc = false;
+	static bool done_acd_km = false;
+	static bool done_aaf_kc = false;
+	if (!g_needs_kc_compat) {
+		return;
+	}
+	int cnt = 0;
+	if (!done_acd_kc && objc_getClass("ACDKeychain") != Nil) {
+		done_acd_kc = true;
+		cnt += rw_hook_method("ACDKeychain",
+		    "addItemWithServiceName:username:accessGroup:passwordData:options:error:",
+		    true, (IMP)hook_acd_kc_add, (IMP *)&orig_acd_kc_add) ? 1 : 0;
+		cnt += rw_hook_method("ACDKeychain",
+		    "updateItemForServiceName:username:accessGroup:newValues:options:error:",
+		    true, (IMP)hook_acd_kc_upd, (IMP *)&orig_acd_kc_upd) ? 1 : 0;
+		cnt += rw_hook_method("ACDKeychain",
+		    "addSyncItemWithServiceName:username:accessGroup:options:extension:error:",
+		    true, (IMP)hook_acd_kc_add_sync, (IMP *)&orig_acd_kc_add_sync) ? 1 : 0;
+		cnt += rw_hook_method("ACDKeychain",
+		    "updateSyncItemForServiceName:username:accessGroup:newValues:extension:error:",
+		    true, (IMP)hook_acd_kc_upd_sync, (IMP *)&orig_acd_kc_upd_sync) ? 1 : 0;
+	}
+	if (!done_acd_km && objc_getClass("ACDKeychainManager") != Nil) {
+		done_acd_km = true;
+		cnt += rw_hook_method("ACDKeychainManager",
+		    "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
+		    true, (IMP)hook_acdm_add, (IMP *)&orig_acdm_add) ? 1 : 0;
+		cnt += rw_hook_method("ACDKeychainManager",
+		    "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:",
+		    true, (IMP)hook_acdm_upd, (IMP *)&orig_acdm_upd) ? 1 : 0;
+		cnt += rw_hook_method("ACDKeychainManager",
+		    "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:",
+		    true, (IMP)hook_acdm_set, (IMP *)&orig_acdm_set) ? 1 : 0;
+	}
+	if (!done_aaf_kc && objc_getClass("AAFKeychainItem") != Nil) {
+		done_aaf_kc = true;
+		cnt += rw_hook_method("AAFKeychainItem", "itemAttributes",
+		    false, (IMP)hook_aaf_item_attrs, (IMP *)&orig_aaf_item_attrs) ? 1 : 0;
+	}
+	if (cnt > 0) {
+		rw_record_boot_hooks(RW_GRP_KC, cnt);
+		rw_log("redwood_store[%s]: ObjC Keychain access-control rewrite armed (%d)\n", g_proc, cnt);
+	}
 }
 
 static OSStatus
@@ -6280,9 +6477,10 @@ install_akd_kc_hooks(void)
 	}
 	kc_done = true;
 	rw_mshook_fn_t mshook = rw_resolve_mshook();
+	install_kc_objc_hooks();
 	if (mshook == NULL) {
 		pthread_mutex_unlock(&g_kc_hook_mu);
-		if (g_store_verbose) { rw_log("redwood_store[%s]: libsubstrate not present, using dyld interpose for SecItem\n", g_proc); }
+		if (g_store_verbose) { rw_log("redwood_store[%s]: libsubstrate not present, using ObjC/dyld SecItem hooks\n", g_proc); }
 		return;
 	}
 	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
@@ -7215,6 +7413,10 @@ rw_aa_login_diag_append(const char *tag, const char *ep, long http_st, long plis
 	}
 	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
 	rw_gsa_diag_write_line(line, wlen);
+	if (line[wlen - 1u] == '\n') {
+		line[wlen - 1u] = '\0';
+	}
+	rw_log("redwood_store: %s\n", line);
 }
 
 static void
@@ -7235,6 +7437,10 @@ rw_aa_delegates_diag_append(long http_st, long plist_st, int mobileme_ok)
 	}
 	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
 	rw_gsa_diag_write_line(line, wlen);
+	if (line[wlen - 1u] == '\n') {
+		line[wlen - 1u] = '\0';
+	}
+	rw_log("redwood_store: %s\n", line);
 }
 
 static void
@@ -7254,6 +7460,10 @@ rw_aa_raw_diag_append(const char *tag, const char *body)
 	}
 	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
 	rw_gsa_diag_write_line(line, wlen);
+	if (line[wlen - 1u] == '\n') {
+		line[wlen - 1u] = '\0';
+	}
+	rw_log("redwood_store: %s\n", line);
 }
 
 static bool
@@ -9986,7 +10196,8 @@ rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
 	memset(out, 0, sizeof(*out));
 	int64_t now_ms = rw_monotonic_ms();
 	pthread_mutex_lock(&g_nac_conf_mu);
-	if (rw_cache_is_fresh(g_nac_conf_cached_at_ms, now_ms, RW_NAC_SIGNER_CONF_CACHE_MS)) {
+	int64_t ttl = g_nac_conf_cache.bridge_enabled ? RW_NAC_SIGNER_CONF_CACHE_MS : 1000LL;
+	if (rw_cache_is_fresh(g_nac_conf_cached_at_ms, now_ms, ttl)) {
 		*out = g_nac_conf_cache;
 		pthread_mutex_unlock(&g_nac_conf_mu);
 		return;
@@ -10108,7 +10319,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		return nil;
 	}
 	struct timeval snd_tv = { 4, 0 };
-	struct timeval rcv_tv = { 8, 0 };
+	struct timeval rcv_tv = { 15, 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
@@ -15270,6 +15481,7 @@ rw_install_all_objc_hooks(void)
 	install_store_hooks();
 	install_anisette_hooks();
 	install_appstored_download_hooks();
+	install_kc_objc_hooks();
 	pthread_mutex_unlock(&g_store_hook_lock);
 }
 
