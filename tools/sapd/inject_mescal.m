@@ -156,7 +156,9 @@ rw_proc_wants_aa_hooks(const char *proc)
 	}
 	return strcmp(proc, "Preferences") == 0 ||
 	    strcmp(proc, "appleaccountd") == 0 ||
-	    strcmp(proc, "accountsd") == 0;
+	    strcmp(proc, "accountsd") == 0 ||
+	    strcmp(proc, "ind") == 0 ||
+	    strcmp(proc, "familycircled") == 0;
 }
 
 static inline bool
@@ -378,6 +380,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
 	    strcmp(base, "AuthKitDaemon") == 0 ||
+	    strcmp(base, "AppleIDAuthSupport") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0;
@@ -2145,7 +2148,9 @@ rw_proc_wants_baa_hooks(const char *proc)
 	return strcmp(proc, "akd") == 0 ||
 	       strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "appleaccountd") == 0 ||
-	       strcmp(proc, "accountsd") == 0;
+	       strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "ind") == 0 ||
+	       strcmp(proc, "familycircled") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2156,7 +2161,8 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 	}
 	return strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "appleaccountd") == 0 ||
-	       strcmp(proc, "accountsd") == 0;
+	       strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "ind") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2200,6 +2206,639 @@ rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool n
 	}
 	return rw_aa_should_skip_absinthe(anisette_enabled, has_completion);
 }
+
+static inline __attribute__((unused)) bool
+rw_aa_absinthe_signer_should_skip_local(
+    const char *proc,
+    bool anisette_enabled,
+    bool has_completion,
+    bool nac_bridge_active)
+{
+	if (proc == NULL || strcmp(proc, "ind") != 0) {
+		return false;
+	}
+	return rw_aa_should_skip_absinthe_ex(anisette_enabled, has_completion, nac_bridge_active);
+}
+
+static inline __attribute__((unused)) bool
+rw_anisette_should_retry_connect(bool is_loopback, long status, int attempt)
+{
+	return is_loopback && status == 0L && attempt >= 0 && attempt < 2;
+}
+
+/* BEGIN RW_V6_GSA_ICLOUD_HELPERS */
+static inline __attribute__((unused)) bool
+rw_url_is_gsa_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_scheme[] = "https://";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	if (len < slen + 13u) {
+		return false;
+	}
+	for (size_t i = 0u; i < slen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_scheme[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com", "idmsa.apple.com" };
+	bool host_ok = false;
+	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
+		size_t hlen = strlen(k_hosts[hi]);
+		if (len < slen + hlen) {
+			continue;
+		}
+		bool eq = true;
+		for (size_t i = 0u; i < hlen; i++) {
+			if (rw_dd_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_hosts[hi][i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (eq) {
+			const char *after = p + hlen;
+			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+				after += 4;
+			}
+			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+				host_ok = true;
+				break;
+			}
+		}
+	}
+	return host_ok;
+}
+
+static inline __attribute__((unused)) const char *
+rw_gsa_safe_op_name(const char *op)
+{
+	if (op == NULL || op[0] == '\0') {
+		return "none";
+	}
+	static const char *const k_ops[] = {
+		"init", "complete", "apptokens", "fetch", "rc", "validate", "lookup", "teardown",
+	};
+	for (size_t i = 0u; i < sizeof(k_ops) / sizeof(k_ops[0]); i++) {
+		if (strcmp(op, k_ops[i]) == 0) {
+			return k_ops[i];
+		}
+	}
+	return "other";
+}
+
+static inline __attribute__((unused)) void
+rw_gsa_format_safe_path(const char *url, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (url == NULL || url[0] == '\0') {
+		return;
+	}
+	const char *p = strstr(url, "://");
+	p = (p != NULL) ? (p + 3) : url;
+	size_t n = 0u;
+	size_t lim = cap - 1u;
+	if (lim > 96u) {
+		lim = 96u;
+	}
+	while (*p != '\0' && *p != '?' && *p != '#' && n < lim) {
+		unsigned char c = (unsigned char)*p;
+		if (c <= 0x20u || c >= 0x7fu) {
+			break;
+		}
+		out[n++] = (char)c;
+		p++;
+	}
+	out[n] = '\0';
+	/* Strip trailing altDSID path segment on /lookup/v2/<altDSID> to preserve zero-PII logs. */
+	char *lv2 = strstr(out, "/lookup/v2/");
+	if (lv2 != NULL) {
+		lv2[10] = '\0';
+		return;
+	}
+	/* Redact any path segment carrying an email, >=7-digit DSID, or UUID/long hex ID. */
+	char *slash = strchr(out, '/');
+	if (slash == NULL) {
+		return;
+	}
+	char cleaned[104];
+	size_t w = (size_t)(slash - out);
+	if (w >= sizeof(cleaned) - 1u) {
+		return;
+	}
+	memcpy(cleaned, out, w);
+	const char *seg = slash;
+	while (*seg != '\0' && w + 1u < sizeof(cleaned)) {
+		if (*seg == '/') {
+			cleaned[w++] = *seg++;
+			continue;
+		}
+		const char *end = seg;
+		bool has_at = false;
+		size_t digs = 0u;
+		size_t hex_chars = 0u;
+		bool all_hex_dash = true;
+		while (*end != '\0' && *end != '/') {
+			unsigned char ch = (unsigned char)*end;
+			if (ch == '@') {
+				has_at = true;
+			}
+			if (ch >= '0' && ch <= '9') {
+				digs++;
+				hex_chars++;
+			} else if ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+				hex_chars++;
+			} else if (ch != '-') {
+				all_hex_dash = false;
+			}
+			end++;
+		}
+		size_t slen = (size_t)(end - seg);
+		bool redact = has_at || digs >= 7u || (all_hex_dash && hex_chars >= 12u);
+		if (redact) {
+			if (w + 1u < sizeof(cleaned)) {
+				cleaned[w++] = '*';
+			}
+		} else {
+			for (size_t k = 0u; k < slen && w + 1u < sizeof(cleaned); k++) {
+				cleaned[w++] = seg[k];
+			}
+		}
+		seg = end;
+	}
+	cleaned[w] = '\0';
+	size_t out_n = w < lim ? w : lim;
+	memcpy(out, cleaned, out_n);
+	out[out_n] = '\0';
+}
+
+static inline __attribute__((unused)) bool
+rw_proc_wants_aa_login_delegates_align(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "Preferences") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_proc_wants_icloud_identity_align(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "ind") == 0 ||
+	       strcmp(proc, "familycircled") == 0 ||
+	       strcmp(proc, "cloudd") == 0;
+}
+
+/*
+ * Strict HTTPS-only matcher for *.icloud.com (and exact icloud.com).
+ * Rejects non-HTTPS, credentials, control/whitespace, double dots, invalid DNS
+ * labels, and lookalike suffixes like evilicloud.com or apple.com.
+ */
+static inline __attribute__((unused)) bool
+rw_url_is_icloud_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	static const char k_https[] = "https://";
+	const size_t slen = sizeof(k_https) - 1u;
+	for (size_t i = 0u; i < slen; i++) {
+		if (url[i] == '\0' ||
+		    rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	size_t hlen = 0u;
+	char host[128];
+	while (p[hlen] != '\0' && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
+		unsigned char c = (unsigned char)p[hlen];
+		if (hlen + 1u >= sizeof(host)) {
+			return false;
+		}
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		          (c >= '0' && c <= '9') || c == '.' || c == '-';
+		if (!ok) {
+			return false;
+		}
+		host[hlen++] = (char)rw_dd_ascii_tolower(c);
+	}
+	host[hlen] = '\0';
+	if (hlen < 10u || host[0] == '.' || host[0] == '-' ||
+	    host[hlen - 1u] == '.' || host[hlen - 1u] == '-') {
+		return false;
+	}
+	for (size_t i = 1u; i < hlen; i++) {
+		if (host[i] == '.' && host[i - 1u] == '.') {
+			return false;
+		}
+	}
+	const char *rest = p + hlen;
+	if (rest[0] == ':') {
+		if (strncmp(rest, ":443", 4u) != 0) {
+			return false;
+		}
+		rest += 4;
+	}
+	if (rest[0] != '\0' && rest[0] != '/' && rest[0] != '?') {
+		return false;
+	}
+	for (size_t i = 0u; rest[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)rest[i];
+		if (i >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') {
+			return false;
+		}
+	}
+	if (strcmp(host, "icloud.com") == 0) {
+		return true;
+	}
+	static const char k_suf[] = ".icloud.com";
+	const size_t suflen = sizeof(k_suf) - 1u;
+	return hlen > suflen && strcmp(host + (hlen - suflen), k_suf) == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_url_is_aa_login_delegates(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_pfx[] = "https://setup.icloud.com";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	if (len < plen + 30u) {
+		return false;
+	}
+	for (size_t i = 0u; i < plen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+			return false;
+		}
+	}
+	const char *p = url + plen;
+	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+		p += 4;
+	}
+	static const char k_path[] = "/setup/iosbuddy/loginDelegates";
+	const size_t path_len = sizeof(k_path) - 1u;
+	if (strncmp(p, k_path, path_len) != 0) {
+		return false;
+	}
+	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
+}
+
+static inline __attribute__((unused)) bool
+rw_url_is_aa_signin_login(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_pfx[] = "https://setup.icloud.com";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	if (len < plen + 22u) {
+		return false;
+	}
+	for (size_t i = 0u; i < plen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+			return false;
+		}
+	}
+	const char *p = url + plen;
+	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+		p += 4;
+	}
+	static const char k_path[] = "/setup/signin/v2/login";
+	const size_t path_len = sizeof(k_path) - 1u;
+	if (strncmp(p, k_path, path_len) != 0) {
+		return false;
+	}
+	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
+}
+
+static inline __attribute__((unused)) bool
+rw_url_is_aa_login_or_create(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_pfx[] = "https://setup.icloud.com";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	if (len < plen + 29u) {
+		return false;
+	}
+	for (size_t i = 0u; i < plen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+			return false;
+		}
+	}
+	const char *p = url + plen;
+	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+		p += 4;
+	}
+	static const char k_path[] = "/setup/login_or_create_account";
+	const size_t path_len = sizeof(k_path) - 1u;
+	if (strncmp(p, k_path, path_len) != 0) {
+		return false;
+	}
+	return p[path_len] == '\0' || p[path_len] == '?' || p[path_len] == '/';
+}
+
+static inline __attribute__((unused)) bool
+rw_url_is_aa_token_exchange(const char *url)
+{
+	return rw_url_is_aa_login_delegates(url) ||
+	       rw_url_is_aa_signin_login(url) ||
+	       rw_url_is_aa_login_or_create(url);
+}
+
+static inline __attribute__((unused)) const char *
+rw_aa_login_safe_endpoint(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return "none";
+	}
+	static const char k_pfx[] = "https://setup.icloud.com/";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	for (size_t i = 0u; i < plen; i++) {
+		if (url[i] == '\0' ||
+		    rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+			return "other";
+		}
+	}
+	const char *path = url + plen;
+	if (strncmp(path, "setup/signin/v2/login", 21u) == 0 &&
+	    (path[21] == '\0' || path[21] == '?' || path[21] == '/')) {
+		return "signin_v2_login";
+	}
+	if (strncmp(path, "setup/iosbuddy/loginDelegates", 29u) == 0 &&
+	    (path[29] == '\0' || path[29] == '?' || path[29] == '/')) {
+		return "loginDelegates";
+	}
+	if (strncmp(path, "setup/login_or_create_account", 29u) == 0 &&
+	    (path[29] == '\0' || path[29] == '?' || path[29] == '/')) {
+		return "login_or_create";
+	}
+	if (strncmp(path, "setup/register/", 15u) == 0) {
+		return "register";
+	}
+	return "other";
+}
+
+/*
+ * Strict zero-PII diagnostic text sanitizer for AppleAccount HTTP error bodies/messages.
+ * Replaces any email-like token ('@'), long digit run (>=7 digits), or long opaque
+ * alnum/hex/base64 token (>=20 chars) with '*', collapses whitespace, and caps output.
+ */
+static inline __attribute__((unused)) void
+rw_aa_sanitize_diag_text(const char *in, size_t in_len, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (in == NULL || in_len == 0u || cap < 2u) {
+		return;
+	}
+	size_t w = 0u;
+	size_t i = 0u;
+	bool prev_sp = true;
+	while (i < in_len && w + 1u < cap) {
+		unsigned char c = (unsigned char)in[i];
+		if (c == '\0') {
+			break;
+		}
+		if (c <= 0x20u || c >= 0x7fu) {
+			if (!prev_sp && w + 1u < cap) {
+				out[w++] = ' ';
+				prev_sp = true;
+			}
+			i++;
+			continue;
+		}
+		/* Scan contiguous non-whitespace word to check for email / long ID / token */
+		size_t ws = i;
+		bool has_at = false;
+		size_t max_dig = 0u;
+		size_t cur_dig = 0u;
+		size_t max_tok = 0u;
+		size_t cur_tok = 0u;
+		while (i < in_len) {
+			unsigned char ch = (unsigned char)in[i];
+			if (ch <= 0x20u || ch >= 0x7fu) {
+				break;
+			}
+			if (ch == '@') {
+				has_at = true;
+			}
+			if (ch >= '0' && ch <= '9') {
+				cur_dig++;
+				if (cur_dig > max_dig) {
+					max_dig = cur_dig;
+				}
+			} else {
+				cur_dig = 0u;
+			}
+			bool is_tok = (ch >= '0' && ch <= '9') ||
+			    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			    ch == '+' || ch == '/' || ch == '=' || ch == '_' || ch == '-';
+			if (is_tok) {
+				cur_tok++;
+				if (cur_tok > max_tok) {
+					max_tok = cur_tok;
+				}
+			} else {
+				cur_tok = 0u;
+			}
+			i++;
+		}
+		size_t wlen = i - ws;
+		if (has_at || max_dig >= 7u || max_tok >= 20u) {
+			if (w + 1u < cap) {
+				out[w++] = '*';
+				prev_sp = false;
+			}
+		} else {
+			for (size_t k = 0u; k < wlen && w + 1u < cap; k++) {
+				char ch = in[ws + k];
+				if (ch == '<' || ch == '>' || ch == '"' || ch == '\'') {
+					ch = ' ';
+				}
+				if (ch == ' ') {
+					if (!prev_sp) {
+						out[w++] = ' ';
+						prev_sp = true;
+					}
+				} else {
+					out[w++] = ch;
+					prev_sp = false;
+				}
+			}
+		}
+	}
+	while (w > 0u && out[w - 1u] == ' ') {
+		w--;
+	}
+	out[w] = '\0';
+}
+
+/*
+ * Irreversible 24-bit FNV-1a token fingerprint (6 hex chars) strictly for zero-PII
+ * change/equality tracking across loginDelegates / signin/v2/login / cloudd / Quota.
+ */
+static inline __attribute__((unused)) uint32_t
+rw_diag_fnv24(const char *s, size_t n)
+{
+	if (s == NULL || n == 0u) {
+		return 0u;
+	}
+	uint32_t h = 2166136261u;
+	for (size_t i = 0u; i < n; i++) {
+		h ^= (uint8_t)s[i];
+		h *= 16777619u;
+	}
+	h = (h ^ (h >> 24)) & 0x00ffffffu;
+	return h == 0u ? 1u : h;
+}
+
+#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
+
+static inline __attribute__((unused)) bool
+rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
+{
+	return anisette_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+}
+
+static inline __attribute__((unused)) bool
+rw_url_is_gsa_grandslam(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_scheme[] = "https://";
+	static const char k_host[] = "gsa.apple.com";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	const size_t hlen = sizeof(k_host) - 1u;
+	if (len < slen + hlen + 10u) {
+		return false;
+	}
+	for (size_t i = 0u; i < slen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_scheme[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	for (size_t i = 0u; i < hlen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_host[i]) {
+			return false;
+		}
+	}
+	p += hlen;
+	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') {
+		p += 4;
+	}
+	if (strncmp(p, "/grandslam", 10u) != 0) {
+		return false;
+	}
+	return p[10] == '/' || p[10] == '?' || p[10] == '\0';
+}
+
+static inline __attribute__((unused)) bool
+rw_gsa_prov_headers_valid(const char *ci, const char *did)
+{
+	if (ci == NULL || did == NULL || ci[0] == '\0' || did[0] == '\0') {
+		return false;
+	}
+	size_t ci_len = 0u;
+	for (; ci[ci_len] != '\0'; ci_len++) {
+		unsigned char c = (unsigned char)ci[ci_len];
+		if (ci_len >= 256u || c < 0x20u || c >= 0x7fu) {
+			return false;
+		}
+	}
+	if (strstr(ci, "<macOS;") != NULL) {
+		return false;
+	}
+	size_t did_len = 0u;
+	for (; did[did_len] != '\0'; did_len++) {
+		unsigned char c = (unsigned char)did[did_len];
+		if (did_len >= 128u || c <= 0x20u || c >= 0x7fu) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_hdr_is_redwood_internal(const char *key)
+{
+	static const char k_pfx[] = "x-redwood-";
+	if (key == NULL) {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(k_pfx) - 1u; i++) {
+		if (key[i] == '\0' || rw_dd_ascii_tolower((unsigned char)key[i]) != (unsigned char)k_pfx[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_anisette_reprov_cooldown_allow(int64_t now_ms, int64_t last_ms, int64_t cooldown_ms)
+{
+	if (cooldown_ms <= 0LL || last_ms <= 0LL || now_ms < last_ms) {
+		return true;
+	}
+	return (now_ms - last_ms) >= cooldown_ms;
+}
+/* END RW_V54_AUTH_LOGIC */
+/* END RW_V6_GSA_ICLOUD_HELPERS */
 
 static inline __attribute__((unused)) bool
 rw_cache_is_fresh(int64_t cached_at_ms, int64_t now_ms, int64_t ttl_ms)
@@ -6154,7 +6793,7 @@ rw_copy_houji_id_field(rw_dev_id_field_t field)
 }
 
 static NSDictionary *
-rw_fetch_anisette_headers(void)
+rw_fetch_anisette_headers_ex(bool include_gsa_meta)
 {
 	if (t_in_anisette_fetch > 0 || rw_cb_is_open(&g_ani_cb_mu, &g_ani_cb)) {
 		return nil;
@@ -6174,8 +6813,17 @@ rw_fetch_anisette_headers(void)
 	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
+	bool is_loopback = rw_anisette_is_loopback_url(urlStr.UTF8String);
 	long status = 0;
-	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
@@ -6198,7 +6846,7 @@ rw_fetch_anisette_headers(void)
 		return nil;
 	}
 
-	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:10];
+	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:12];
 	static NSString *const kCopyKeys[] = {
 		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
 		@"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO",
@@ -6221,11 +6869,27 @@ rw_fetch_anisette_headers(void)
 		out[@"X-MMe-Client-Info"] = ci;
 		out[@"X-Mme-Device-Id"] = devId;
 	}
+	/* Opt-in internal GSA provisioning identity metadata (never returned to generic callers) */
+	if (include_gsa_meta) {
+		id gsaCi = dict[@"X-Redwood-GSA-Client-Info"];
+		id gsaDevId = dict[@"X-Redwood-GSA-Device-Id"];
+		if ([gsaCi isKindOfClass:[NSString class]] && [gsaDevId isKindOfClass:[NSString class]] &&
+		    rw_gsa_prov_headers_valid([(NSString *)gsaCi UTF8String], [(NSString *)gsaDevId UTF8String])) {
+			out[@"X-Redwood-GSA-Client-Info"] = gsaCi;
+			out[@"X-Redwood-GSA-Device-Id"] = gsaDevId;
+		}
+	}
 	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
 		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)RW_ANISETTE_DEFAULT_RINFO];
 	}
 	rw_cache_houji_id_from_dict(dict);
 	return out;
+}
+
+static NSDictionary *
+rw_fetch_anisette_headers(void)
+{
+	return rw_fetch_anisette_headers_ex(false);
 }
 
 static id
@@ -6477,11 +7141,236 @@ hook_ak_device_model_number(id self, SEL _cmd)
 	return orig;
 }
 
+static int64_t g_gsa_id_cache_ts_ms = 0LL;
+#define RW_AKD_GSA_DIAG_LOG_PATH "/private/var/tmp/akd_gsa_diag.log"
+#define RW_AKD_GSA_DIAG_MAX_BYTES 131072LL
+#define RW_AKD_GSA_DIAG_MAX_LINES 1024u
+
+static pthread_mutex_t g_gsa_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_gsa_cached_ci = nil;
+static NSString *g_gsa_cached_did = nil;
+static NSString *g_gsa_cached_lu = nil;
+static pthread_mutex_t g_gsa_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_gsa_diag_lines = 0;
+
+static void
+rw_gsa_diag_write_line(const char *line, size_t wlen)
+{
+	if (line == NULL || wlen == 0u) {
+		return;
+	}
+	pthread_mutex_lock(&g_gsa_diag_mu);
+	int fd = rw_open_retry(RW_AKD_GSA_DIAG_LOG_PATH,
+	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < RW_AKD_GSA_DIAG_MAX_BYTES) {
+			ssize_t wr = write(fd, line, wlen);
+			(void)wr;
+		}
+		close(fd);
+	}
+	pthread_mutex_unlock(&g_gsa_diag_mu);
+}
+
+static void
+rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_cstr,
+    int has_cpd, int aligned)
+{
+	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+		return;
+	}
+	char spath[104];
+	rw_gsa_format_safe_path(url_cstr, spath, sizeof(spath));
+	char line[256];
+	int n = snprintf(line, sizeof(line), "[%s] %s path=%s op=%s cpd=%d aligned=%d\n",
+	    g_proc, hook_name != NULL ? hook_name : "gsa",
+	    spath[0] != '\0' ? spath : "none",
+	    rw_gsa_safe_op_name(op_cstr), has_cpd, aligned);
+	if (n <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+	rw_gsa_diag_write_line(line, wlen);
+}
+
+static void
+rw_aa_login_diag_append(const char *tag, const char *ep, long http_st, long plist_st, int nac_flag)
+{
+	if (!rw_proc_wants_nac_signer_hooks(g_proc)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+		return;
+	}
+	char line[256];
+	int n = snprintf(line, sizeof(line), "[%s] %s ep=%s http=%ld status=%ld nac=%d\n",
+	    g_proc, tag != NULL ? tag : "aa_login",
+	    ep != NULL ? ep : "none", http_st, plist_st, nac_flag);
+	if (n <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+	rw_gsa_diag_write_line(line, wlen);
+}
+
+static void
+rw_aa_delegates_diag_append(long http_st, long plist_st, int mobileme_ok)
+{
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+		return;
+	}
+	char line[256];
+	int n = snprintf(line, sizeof(line),
+	    "[%s] AALoginDelegatesResp ep=loginDelegates http=%ld status=%ld mobileme_ok=%d\n",
+	    g_proc, http_st, plist_st, mobileme_ok);
+	if (n <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+	rw_gsa_diag_write_line(line, wlen);
+}
+
+static void
+rw_aa_raw_diag_append(const char *tag, const char *body)
+{
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc) || body == NULL) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+		return;
+	}
+	char line[384];
+	int n = snprintf(line, sizeof(line), "[%s] %s %s\n",
+	    g_proc, tag != NULL ? tag : "AADiag", body);
+	if (n <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+	rw_gsa_diag_write_line(line, wlen);
+}
+
+static bool
+rw_get_cached_gsa_identity(NSString *__autoreleasing *ciOut, NSString *__autoreleasing *didOut,
+    NSString *__autoreleasing *luOut)
+{
+	int64_t now_ms = rw_monotonic_ms();
+	int64_t cached_ts = __atomic_load_n(&g_gsa_id_cache_ts_ms, __ATOMIC_ACQUIRE);
+	if (cached_ts > 0LL && (now_ms - cached_ts) >= 0LL && (now_ms - cached_ts) < 60000LL) {
+		pthread_mutex_lock(&g_gsa_id_mu);
+		NSString *ci = g_gsa_cached_ci;
+		NSString *did = g_gsa_cached_did;
+		NSString *lu = g_gsa_cached_lu;
+		pthread_mutex_unlock(&g_gsa_id_mu);
+		if (ci.length > 0 && did.length > 0) {
+			if (ciOut != NULL) *ciOut = ci;
+			if (didOut != NULL) *didOut = did;
+			if (luOut != NULL) *luOut = lu;
+			return true;
+		}
+	}
+	NSDictionary *hdrs = rw_fetch_anisette_headers_ex(true);
+	id ciObj = hdrs[@"X-Redwood-GSA-Client-Info"];
+	id didObj = hdrs[@"X-Redwood-GSA-Device-Id"];
+	id luObj = hdrs[@"X-Apple-I-MD-LU"];
+	if (![ciObj isKindOfClass:[NSString class]] || [(NSString *)ciObj length] == 0 ||
+	    ![didObj isKindOfClass:[NSString class]] || [(NSString *)didObj length] == 0) {
+		return false;
+	}
+	NSString *ciStr = [(NSString *)ciObj copy];
+	NSString *didStr = [(NSString *)didObj copy];
+	NSString *luStr = ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0)
+	    ? [(NSString *)luObj copy] : nil;
+	pthread_mutex_lock(&g_gsa_id_mu);
+	g_gsa_cached_ci = ciStr;
+	g_gsa_cached_did = didStr;
+	g_gsa_cached_lu = luStr;
+	pthread_mutex_unlock(&g_gsa_id_mu);
+	__atomic_store_n(&g_gsa_id_cache_ts_ms, now_ms, __ATOMIC_RELEASE);
+	if (ciOut != NULL) *ciOut = ciStr;
+	if (didOut != NULL) *didOut = didStr;
+	if (luOut != NULL) *luOut = luStr;
+	return true;
+}
+
+static bool
+rw_url_wants_aligned_identity(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	if (rw_url_is_gsa_host(url)) {
+		return true;
+	}
+	return rw_proc_wants_icloud_identity_align(g_proc) && rw_url_is_icloud_host(url);
+}
+
+static uint32_t g_icloud_align_log_cnt = 0u;
+
+static void
+rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, const char *hook_name)
+{
+	if (mreq == nil) {
+		return;
+	}
+	NSString *reqUrlStr = mreq.URL.absoluteString;
+	if (reqUrlStr == nil || !rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+		return;
+	}
+	bool isIcloud = rw_url_is_icloud_host(reqUrlStr.UTF8String);
+	NSString *gsaCi = nil;
+	NSString *gsaDevId = nil;
+	NSString *gsaLu = nil;
+	if (hdrs != nil) {
+		id ciObj = hdrs[@"X-Redwood-GSA-Client-Info"];
+		id didObj = hdrs[@"X-Redwood-GSA-Device-Id"];
+		id luObj = hdrs[@"X-Apple-I-MD-LU"];
+		if ([ciObj isKindOfClass:[NSString class]] && [(NSString *)ciObj length] > 0) {
+			gsaCi = (NSString *)ciObj;
+		}
+		if ([didObj isKindOfClass:[NSString class]] && [(NSString *)didObj length] > 0) {
+			gsaDevId = (NSString *)didObj;
+		}
+		if ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0) {
+			gsaLu = (NSString *)luObj;
+		}
+	}
+	if (gsaCi == nil || gsaDevId == nil) {
+		(void)rw_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu);
+	}
+	if (gsaCi.length > 0 && gsaDevId.length > 0) {
+		[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+		if (isIcloud) {
+			[mreq setValue:gsaDevId forHTTPHeaderField:@"Device-UDID"];
+			[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+			if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+				[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Client-UDID"];
+			}
+		}
+		if (gsaLu.length > 0) {
+			[mreq setValue:gsaLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+		}
+		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
+			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
+		}
+	}
+}
+
 /* akd opt-in redacted request/error diagnostics (zero PII/secrets) */
 static uint32_t g_akd_sign_diag_cnt = 0;
 static uint32_t g_akd_err_diag_cnt = 0;
 static void (*orig_ak_load_del_sign)(id, SEL, id);
+static void (*orig_ak_load_del_sign_common)(id, SEL, id);
 static BOOL (*orig_ak_url_prov_sign)(id, SEL, id, NSError * __autoreleasing *);
+static BOOL (*orig_ak_gs_prov_sign)(id, SEL, id, NSError * __autoreleasing *);
 static NSError *(*orig_ak_url_prov_err_dict)(id, SEL, id);
 static NSDictionary *(*orig_ak_srp_server_data)(id, SEL);
 
@@ -6510,7 +7399,7 @@ rw_sanitize_err_str(id obj, char *buf, size_t cap)
 		unsigned char ch = (unsigned char)raw[i];
 		if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '"') {
 			buf[j++] = ' ';
-		} else if (ch >= 0x20u && ch < 0x7fu) {
+		} else if (ch >= 0x20u && ch != 0x7fu) {
 			buf[j++] = (char)ch;
 		}
 	}
@@ -6576,7 +7465,9 @@ rw_log_akd_req_summary(const char *who, id reqObj)
 		strlcpy(rinfo_buf, digits ? rs : "non-num", sizeof(rinfo_buf));
 	}
 	NSString *path = u.path ?: @"/";
-	rw_log("redwood_store[akd]: %s %s%s udid=%s srl=%lu mlb=%lu md=%lu mdm=%lu rinfo=%s lu=%lu ci=%lu(iph=%d) ct=%lu nase=%d nasq=%d baa=%u\n",
+	int ci_iph = ([ci isKindOfClass:[NSString class]] && [ci containsString:@"<iPhone"]) ? 1 : 0;
+	int ci_mac = ([ci isKindOfClass:[NSString class]] && [ci containsString:@"<MacBook"]) ? 1 : 0;
+	rw_log("redwood_store[akd]: %s %s%s udid=%s srl=%lu mlb=%lu md=%lu mdm=%lu rinfo=%s lu=%lu ci=%lu(iph=%d,mac=%d) ct=%lu nase=%d nasq=%d baa=%u\n",
 	    who, host.UTF8String ?: "-", path.UTF8String ?: "/",
 	    udid_tag,
 	    [srl isKindOfClass:[NSString class]] ? (unsigned long)srl.length : 0UL,
@@ -6586,7 +7477,7 @@ rw_log_akd_req_summary(const char *who, id reqObj)
 	    rinfo_buf,
 	    [lu isKindOfClass:[NSString class]] ? (unsigned long)lu.length : 0UL,
 	    [ci isKindOfClass:[NSString class]] ? (unsigned long)ci.length : 0UL,
-	    ([ci isKindOfClass:[NSString class]] && [ci containsString:@"<iPhone"]) ? 1 : 0,
+	    ci_iph, ci_mac,
 	    [ct isKindOfClass:[NSString class]] ? (unsigned long)ct.length : 0UL,
 	    nase != nil ? 1 : 0,
 	    nasq != nil ? 1 : 0,
@@ -6619,6 +7510,16 @@ rw_log_akd_status_dict(const char *tag, NSDictionary *dict, NSError *retErr)
 	long ecode = retErr != nil ? (long)retErr.code : 0L;
 	rw_log("redwood_store[akd]: %s keys=%lu has_status=%d ec=%s em=\"%s\" ed=\"%s\" err=%s:%ld\n",
 	    tag, (unsigned long)dict.count, has_status ? 1 : 0, ec_buf, em_buf, ed_buf, edom, ecode);
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) < RW_AKD_GSA_DIAG_MAX_LINES) {
+		char dline[256];
+		int dn = snprintf(dline, sizeof(dline),
+		    "[akd] GSAResp tag=%s keys=%lu status=%d ec=%s err=%s:%ld\n",
+		    tag, (unsigned long)dict.count, has_status ? 1 : 0, ec_buf, edom, ecode);
+		if (dn > 0) {
+			size_t dw = (size_t)dn >= sizeof(dline) ? (sizeof(dline) - 1u) : (size_t)dn;
+			rw_gsa_diag_write_line(dline, dw);
+		}
+	}
 }
 
 static void
@@ -6628,7 +7529,23 @@ hook_ak_load_del_sign(id self, SEL _cmd, id req)
 	if (orig_fn != NULL) {
 		orig_fn(self, _cmd, req);
 	}
+	if (g_is_akd && rw_anisette_configured_url() != nil && [req isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_apply_gsa_identity_to_mreq((NSMutableURLRequest *)req, nil, "loadDelSign");
+	}
 	rw_log_akd_req_summary("loadDelSign", req);
+}
+
+static void
+hook_ak_load_del_sign_common(id self, SEL _cmd, id req)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ak_load_del_sign_common, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, req);
+	}
+	if (g_is_akd && rw_anisette_configured_url() != nil && [req isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_apply_gsa_identity_to_mreq((NSMutableURLRequest *)req, nil, "loadDelCommon");
+	}
+	rw_log_akd_req_summary("loadDelCommon", req);
 }
 
 static BOOL
@@ -6637,7 +7554,23 @@ hook_ak_url_prov_sign(id self, SEL _cmd, id req, NSError * __autoreleasing *erro
 	BOOL (*orig_fn)(id, SEL, id, NSError * __autoreleasing *) =
 	    __atomic_load_n(&orig_ak_url_prov_sign, __ATOMIC_ACQUIRE);
 	BOOL ok = orig_fn != NULL ? orig_fn(self, _cmd, req, error_out) : NO;
+	if (ok && g_is_akd && rw_anisette_configured_url() != nil && [req isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_apply_gsa_identity_to_mreq((NSMutableURLRequest *)req, nil, "urlProvSign");
+	}
 	rw_log_akd_req_summary(ok ? "urlProvSignOK" : "urlProvSignFAIL", req);
+	return ok;
+}
+
+static BOOL
+hook_ak_gs_prov_sign(id self, SEL _cmd, id req, NSError * __autoreleasing *error_out)
+{
+	BOOL (*orig_fn)(id, SEL, id, NSError * __autoreleasing *) =
+	    __atomic_load_n(&orig_ak_gs_prov_sign, __ATOMIC_ACQUIRE);
+	BOOL ok = orig_fn != NULL ? orig_fn(self, _cmd, req, error_out) : NO;
+	if (ok && g_is_akd && rw_anisette_configured_url() != nil && [req isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_apply_gsa_identity_to_mreq((NSMutableURLRequest *)req, nil, "gsProvSign");
+	}
+	rw_log_akd_req_summary(ok ? "gsProvSignOK" : "gsProvSignFAIL", req);
 	return ok;
 }
 
@@ -6918,6 +7851,35 @@ hook_baa_all_headers(id self, SEL _cmd)
 	return result;
 }
 
+static NSData *rw_anisette_loopback_req(NSString *method, NSString *pathSuffix,
+    NSString *contentType, NSData *reqBody, long *statusOut);
+
+static int64_t g_ani_reprov_last_ms = 0LL;
+static uint32_t g_ani_reprov_log_cnt = 0;
+
+static bool
+rw_trigger_anisette_reprovision(const char *reason)
+{
+	int64_t now_ms = rw_monotonic_ms();
+	int64_t last_ms = __atomic_load_n(&g_ani_reprov_last_ms, __ATOMIC_ACQUIRE);
+	if (!rw_anisette_reprov_cooldown_allow(now_ms, last_ms, 15000LL)) {
+		return rw_fetch_anisette_headers() != nil;
+	}
+	if (!__atomic_compare_exchange_n(&g_ani_reprov_last_ms, &last_ms, now_ms,
+	        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return rw_fetch_anisette_headers() != nil;
+	}
+	long st = 0;
+	NSData *resp = rw_anisette_loopback_req(@"GET", @"/reprovision", nil, nil, &st);
+	bool ok = (st == 200 && resp != nil && resp.length > 0);
+	__atomic_store_n(&g_gsa_id_cache_ts_ms, 0LL, __ATOMIC_RELEASE);
+	if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+		rw_log("redwood_store[%s]: Anisette /reprovision (%s) -> status=%ld ok=%d\n",
+		    g_proc, reason != NULL ? reason : "sync", st, ok ? 1 : 0);
+	}
+	return ok || (rw_fetch_anisette_headers() != nil);
+}
+
 /* AKNativeAnisetteService hooks (inside akd) */
 static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
 static void
@@ -7078,6 +8040,30 @@ hook_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *)
 	}
 }
 
+static void (*orig_nat_erase)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_erase(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_trigger_anisette_reprovision("nat_erase")) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig_nat_erase != NULL) {
+				orig_nat_erase(self, _cmd, cb);
+			} else {
+				cb(NO, nil);
+			}
+		});
+		return;
+	}
+	if (orig_nat_erase != NULL) {
+		orig_nat_erase(self, _cmd, completion);
+	}
+}
+
 static void (*orig_nat_legacy)(id, SEL, id, void (^)(id, NSError *));
 static void
 hook_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
@@ -7209,6 +8195,87 @@ hook_svc_sync_dev(id self, SEL _cmd, id simData, id device, void (^completion)(B
 	}
 	if (orig_svc_sync_dev != NULL) {
 		orig_svc_sync_dev(self, _cmd, simData, device, completion);
+	}
+}
+
+static void (*orig_svc_erase_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_erase_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_trigger_anisette_reprovision("svc_erase_dev")) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig_svc_erase_dev != NULL) {
+				orig_svc_erase_dev(self, _cmd, device, cb);
+			} else {
+				cb(NO, nil);
+			}
+		});
+		return;
+	}
+	if (orig_svc_erase_dev != NULL) {
+		orig_svc_erase_dev(self, _cmd, device, completion);
+	}
+}
+
+static void (*orig_svc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_trigger_anisette_reprovision("svc_reset_id")) {
+				cb(nil);
+				return;
+			}
+			if (orig_svc_reset_id != NULL) {
+				orig_svc_reset_id(self, _cmd, cb);
+			} else {
+				cb(nil);
+			}
+		});
+		return;
+	}
+	if (orig_svc_reset_id != NULL) {
+		orig_svc_reset_id(self, _cmd, completion);
+	}
+}
+
+/* Verified 22G100 (0x10006ffe8): -[AKAnisetteProvisioningService setTimeAdjustmentWithServerTime:completion:] uses void (^)(NSError *) */
+static void (*orig_svc_set_time_adj)(id, SEL, id, void (^)(NSError *));
+static void
+hook_svc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	if (orig_svc_set_time_adj != NULL) {
+		orig_svc_set_time_adj(self, _cmd, serverTime, completion);
+	}
+}
+
+static void (*orig_svc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_refresh_baa(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	if (orig_svc_refresh_baa != NULL) {
+		orig_svc_refresh_baa(self, _cmd, completion);
 	}
 }
 
@@ -7522,6 +8589,87 @@ hook_apc_sync_comp(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSErr
 	}
 	if (orig_apc_sync_comp != NULL) {
 		orig_apc_sync_comp(self, _cmd, simData, completion);
+	}
+}
+
+static void (*orig_apc_erase_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_erase_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_trigger_anisette_reprovision("apc_erase")) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig_apc_erase_comp != NULL) {
+				orig_apc_erase_comp(self, _cmd, cb);
+			} else {
+				cb(NO, nil);
+			}
+		});
+		return;
+	}
+	if (orig_apc_erase_comp != NULL) {
+		orig_apc_erase_comp(self, _cmd, completion);
+	}
+}
+
+static void (*orig_apc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_trigger_anisette_reprovision("apc_reset_id")) {
+				cb(nil);
+				return;
+			}
+			if (orig_apc_reset_id != NULL) {
+				orig_apc_reset_id(self, _cmd, cb);
+			} else {
+				cb(nil);
+			}
+		});
+		return;
+	}
+	if (orig_apc_reset_id != NULL) {
+		orig_apc_reset_id(self, _cmd, completion);
+	}
+}
+
+/* 23G90 AKAnisetteProvisioningController client-side block signature is void (^)(NSError *) */
+static void (*orig_apc_set_time_adj)(id, SEL, id, void (^)(NSError *));
+static void
+hook_apc_set_time_adj(id self, SEL _cmd, id serverTime, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	if (orig_apc_set_time_adj != NULL) {
+		orig_apc_set_time_adj(self, _cmd, serverTime, completion);
+	}
+}
+
+static void (*orig_apc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_refresh_baa(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	if (orig_apc_refresh_baa != NULL) {
+		orig_apc_refresh_baa(self, _cmd, completion);
 	}
 }
 
@@ -8323,54 +9471,300 @@ static BOOL hook_kb_import_legacy(id self, SEL _cmd, id data, NSError *__autorel
 	return rw_kb_import_common(orig_kb_import_legacy, self, _cmd, data, error);
 }
 
-static uint32_t g_req_ani_log_cnt = 0;
-
-static bool
-rw_inject_anisette_headers_on_request(id self, const char *label)
-{
-	if (rw_anisette_configured_url() == nil || ![self isKindOfClass:[NSMutableURLRequest class]]) {
-		return false;
-	}
-	NSDictionary *hdrs = rw_fetch_anisette_headers();
-	if (hdrs == nil) {
-		return false;
-	}
-	NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
-	for (NSString *k in hdrs) {
-		id v = hdrs[k];
-		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-			[mreq setValue:(NSString *)v forHTTPHeaderField:k];
-		}
-	}
-	if (g_store_verbose && __atomic_fetch_add(&g_req_ani_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
-		rw_log("redwood_store[%s]: %s injected Anisette headers\n", g_proc, label);
-	}
-	return true;
-}
-
 /* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
 static void (*orig_ak_add_anisette_hdrs)(id, SEL);
 static void
 hook_ak_add_anisette_hdrs(id self, SEL _cmd)
 {
-	if (rw_inject_anisette_headers_on_request(self, "ak_addAnisetteHeaders")) {
-		return;
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		bool wantAlign = (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String));
+		NSDictionary *hdrs = rw_fetch_anisette_headers_ex(wantAlign);
+		if (hdrs != nil) {
+			for (NSString *k in hdrs) {
+				if (![k isKindOfClass:[NSString class]] || rw_hdr_is_redwood_internal(k.UTF8String)) {
+					continue;
+				}
+				id v = hdrs[k];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
+				}
+			}
+			if (wantAlign) {
+				rw_apply_gsa_identity_to_mreq(mreq, hdrs, "ak_addAnisette");
+			}
+			return;
+		}
 	}
 	if (orig_ak_add_anisette_hdrs != NULL) {
 		orig_ak_add_anisette_hdrs(self, _cmd);
 	}
 }
 
-static void (*orig_ak_add_att_hdrs)(id, SEL);
+/*
+ * NSMutableURLRequest (AuthKit) GSA/iCloud identity alignment hooks for
+ * AKAppleIDServerResourceLoadDelegate & iCloudQuota (p158-quota.icloud.com).
+ * Strictly no-op on AppStore / appstored / non-iCloud hosts.
+ */
+static void (*orig_ak_add_attest_hdrs)(id, SEL);
 static void
-hook_ak_add_att_hdrs(id self, SEL _cmd)
+hook_ak_add_attest_hdrs(id self, SEL _cmd)
 {
-	if (rw_inject_anisette_headers_on_request(self, "ak_addAttestationDataHeaders")) {
+	if (orig_ak_add_attest_hdrs != NULL) {
+		orig_ak_add_attest_hdrs(self, _cmd);
+	}
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSDictionary *hdrs = rw_fetch_anisette_headers_ex(true);
+			if (hdrs != nil) {
+				static NSString *const kAttAniKeys[] = {
+					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+				};
+				for (size_t i = 0; i < sizeof(kAttAniKeys) / sizeof(kAttAniKeys[0]); i++) {
+					id v = hdrs[kAttAniKeys[i]];
+					if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+						[mreq setValue:(NSString *)v forHTTPHeaderField:kAttAniKeys[i]];
+					}
+				}
+				rw_apply_gsa_identity_to_mreq(mreq, hdrs, "ak_addAttest");
+			}
+		}
+	}
+}
+
+static void (*orig_ak_add_client_info_hdr)(id, SEL);
+static void
+hook_ak_add_client_info_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_client_info_hdr != NULL) {
+		orig_ak_add_client_info_hdr(self, _cmd);
+	}
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSString *gsaCi = nil;
+			if (rw_get_cached_gsa_identity(&gsaCi, NULL, NULL) && gsaCi.length > 0) {
+				[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+				if (!rw_url_is_icloud_host(reqUrlStr.UTF8String) ||
+				    __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
+					rw_gsa_diag_append("ak_addClientInfo", reqUrlStr.UTF8String, NULL, 0, 1);
+				}
+			}
+		}
+	}
+}
+
+static void (*orig_ak_add_device_udid_hdr)(id, SEL);
+static void
+hook_ak_add_device_udid_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_device_udid_hdr != NULL) {
+		orig_ak_add_device_udid_hdr(self, _cmd);
+	}
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			rw_apply_gsa_identity_to_mreq(mreq, nil, "ak_addDeviceUDID");
+		}
+	}
+}
+
+static void (*orig_ak_add_prov_udid_hdr)(id, SEL);
+static void
+hook_ak_add_prov_udid_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_prov_udid_hdr != NULL) {
+		orig_ak_add_prov_udid_hdr(self, _cmd);
+	}
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && rw_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSString *gsaDevId = nil;
+			if (rw_get_cached_gsa_identity(NULL, &gsaDevId, NULL) && gsaDevId.length > 0) {
+				[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+				if (!rw_url_is_icloud_host(reqUrlStr.UTF8String) ||
+				    __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
+					rw_gsa_diag_append("ak_addProvUDID", reqUrlStr.UTF8String, NULL, 0, 1);
+				}
+			}
+		}
+	}
+}
+
+static void
+rw_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
+{
+	if (dict == nil || key == nil) {
 		return;
 	}
-	if (orig_ak_add_att_hdrs != NULL) {
-		orig_ak_add_att_hdrs(self, _cmd);
+	NSMutableArray<NSString *> *dups = nil;
+	for (id ek in dict) {
+		if ([ek isKindOfClass:[NSString class]] &&
+		    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame &&
+		    ![(NSString *)ek isEqualToString:key]) {
+			if (dups == nil) {
+				dups = [NSMutableArray arrayWithCapacity:2];
+			}
+			[dups addObject:(NSString *)ek];
+		}
 	}
+	for (NSString *dk in dups) {
+		[dict removeObjectForKey:dk];
+	}
+	if (val != nil) {
+		dict[key] = val;
+	}
+}
+
+/*
+ * AppleIDAuthSupport.framework AIASSession GsService2 identity alignment (strictly akd-only).
+ * 23G90 akd sends SRP init/complete requests through -[AIASSession requestWithURL:data:clientInfo:...]
+ * to https://gsa.apple.com/grandslam/GsService2. Apple GSA enforces that both HTTP headers
+ * (X-MMe-Client-Info, X-Mme-Device-Id) and Request.cpd match the ADI provisioning identity from
+ * redwood_anisetted (otherwise returning ec=-22410 or ec=-80044). Scoped strictly to g_is_akd +
+ * gsa.apple.com/grandslam/... so AppStore/appstored/setup.icloud.com preserve native iOS headers.
+ */
+static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
+static _Thread_local int t_in_aias_hook = 0;
+static uint32_t g_aias_gsa_log_cnt = 0;
+
+static id
+hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
+    id proxiedClientInfo, id companionClientInfo, id teamId, id clientId, id additionalHeaders)
+{
+	id (*orig_fn)(id, SEL, id, id, id, id, id, id, id, id) =
+	    __atomic_load_n(&orig_aias_req_with_url, __ATOMIC_ACQUIRE);
+	id effData = data;
+	id effClientInfo = clientInfo;
+	id effAddHdrs = additionalHeaders;
+
+	if (t_in_aias_hook == 0 && g_is_akd && rw_anisette_configured_url() != nil &&
+	    [url isKindOfClass:[NSURL class]]) {
+		NSString *urlStr = [(NSURL *)url absoluteString];
+		if (urlStr != nil && rw_url_is_gsa_host(urlStr.UTF8String)) {
+			t_in_aias_hook++;
+			NSDictionary *hdrs = rw_fetch_anisette_headers_ex(true);
+			id gsaCi = hdrs[@"X-Redwood-GSA-Client-Info"];
+			id gsaDevId = hdrs[@"X-Redwood-GSA-Device-Id"];
+			const char *opCstr = NULL;
+			if ([data isKindOfClass:[NSDictionary class]]) {
+				id oObj = [(NSDictionary *)data objectForKey:@"o"];
+				if ([oObj isKindOfClass:[NSString class]]) {
+					opCstr = [(NSString *)oObj UTF8String];
+				}
+			}
+			if ([gsaCi isKindOfClass:[NSString class]] && [(NSString *)gsaCi length] > 0 &&
+			    [gsaDevId isKindOfClass:[NSString class]] && [(NSString *)gsaDevId length] > 0) {
+				effClientInfo = gsaCi;
+
+				NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:[NSDictionary class]]
+				    ? [(NSDictionary *)additionalHeaders mutableCopy]
+				    : [NSMutableDictionary dictionaryWithCapacity:8];
+				rw_dict_set_key_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+				rw_dict_set_key_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
+				if (mHdrs[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+					rw_dict_set_key_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+				}
+				static NSString *const kGsaAniKeys[] = {
+					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+				};
+				for (size_t i = 0; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
+					id v = hdrs[kGsaAniKeys[i]];
+					if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+						rw_dict_set_key_ci(mHdrs, kGsaAniKeys[i], v);
+					}
+				}
+				effAddHdrs = [mHdrs copy];
+
+				bool hasCpd = false;
+				if ([data isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *dataDict = (NSDictionary *)data;
+					id cpdObj = dataDict[@"cpd"];
+					if ([cpdObj isKindOfClass:[NSDictionary class]]) {
+						hasCpd = true;
+						NSMutableDictionary *mData = [dataDict mutableCopy];
+						NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
+						rw_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
+						if (mCpd[@"X-MMe-Client-Info"] != nil) {
+							rw_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
+						}
+						if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+							rw_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+						}
+						for (size_t i = 0; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
+							NSString *k = kGsaAniKeys[i];
+							id v = hdrs[k];
+							if (![v isKindOfClass:[NSString class]] || [(NSString *)v length] == 0) {
+								continue;
+							}
+							if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] &&
+							    [mCpd[k] isKindOfClass:[NSNumber class]]) {
+								uint64_t rv = rw_anisette_parse_rinfo([(NSString *)v UTF8String]);
+								rw_dict_set_key_ci(mCpd, k, @(rv));
+							} else {
+								rw_dict_set_key_ci(mCpd, k, v);
+							}
+						}
+						mData[@"cpd"] = [mCpd copy];
+						effData = [mData copy];
+					}
+				}
+				rw_gsa_diag_append("AIASSession", urlStr.UTF8String, opCstr, hasCpd ? 1 : 0, 1);
+				if (__atomic_fetch_add(&g_aias_gsa_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+					rw_log("redwood_store[%s]: AIASSession aligned GSA identity (has_cpd=%d)\n",
+					    g_proc, hasCpd ? 1 : 0);
+				}
+			} else {
+				rw_gsa_diag_append("AIASSession", urlStr.UTF8String, opCstr, 0, 0);
+			}
+			t_in_aias_hook--;
+		}
+	}
+	return orig_fn != NULL
+	    ? orig_fn(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
+	          companionClientInfo, teamId, clientId, effAddHdrs)
+	    : nil;
+}
+
+/*
+ * akd: -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:] (0x1001976ec).
+ * With native standalone APNs active on non-SEP hardware, Apple delivers 2FA login-code push
+ * notifications (command == 0x64 / 100) to this device. Approving the prompt calls
+ * +[AKAppleIDCodeGenerator generateLoginCode:] -> com.apple.adid (ADIGenerateOTPCode), which
+ * always fails -45017 -> AKAnisetteError -8004 ("Unable to generate verification code").
+ * Suppress ONLY command == 100 via Apple's native gate so FollowUp/device-list/PCS/circle
+ * pushes pass through untouched while 2FA approval cleanly stays on real trusted devices/SMS.
+ */
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static uint32_t g_ak_push_suppress_log_cnt = 0;
+
+static BOOL
+hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
+{
+	if (g_is_akd && message != nil) {
+		SEL cmd_sel = sel_registerName("command");
+		if ([message respondsToSelector:cmd_sel]) {
+			uint64_t cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
+			if (rw_ak_push_should_suppress_cmd(rw_anisette_configured_url() != nil, cmd)) {
+				if (__atomic_fetch_add(&g_ak_push_suppress_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[akd]: suppress 2FA login-code push cmd=%llu (non-SEP adid unavailable)\n",
+					    (unsigned long long)cmd);
+				}
+				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "none", 0, 1);
+				return NO;
+			}
+		}
+	}
+	BOOL (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ak_should_process_push, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, message, account) : NO;
 }
 
 /*
@@ -8802,6 +10196,8 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
 				if (outSig != nil) {
 					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
+					rw_aa_login_diag_append("AAAbsintheBridge", "absinthe_sign",
+					    1L, (long)in_len, (int)outSig.length);
 					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 						rw_log("redwood_store[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
 						    g_proc, in_len, (unsigned long)outSig.length);
@@ -8810,6 +10206,8 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 					return;
 				}
 				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
+				rw_aa_login_diag_append("AAAbsintheBridge", "absinthe_sign",
+				    0L, (long)in_len, 0);
 				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 					rw_log("redwood_store[%s]: AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
 					    g_proc, in_len);
@@ -8930,6 +10328,577 @@ hook_aa_absinthe_data18_hdrs(id self, SEL _cmd, id data, void (^completion)(NSDi
 	}
 }
 
+/*
+ * Zero-PII observer for 23G90 -[AALoginAccountResponse _parseResponse:responseBody:]
+ * (0x1b94f95fc: (NSInteger httpStatus, NSDictionary *responseBody) -> void).
+ * Records only allowlisted endpoint label, HTTP status, numeric plist status, and
+ * whether loopback NAC bridge is configured; never reads or logs credentials/PII.
+ */
+static void (*orig_aa_login_acct_parse)(id, SEL, NSInteger, id);
+static void
+hook_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBody)
+{
+	void (*orig_fn)(id, SEL, NSInteger, id) =
+	    __atomic_load_n(&orig_aa_login_acct_parse, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, httpStatus, responseBody);
+	}
+	if (!rw_proc_wants_nac_signer_hooks(g_proc) || self == nil) {
+		return;
+	}
+	const char *ep = "signin_v2_login";
+	SEL hrSel = sel_registerName("httpResponse");
+	if ([self respondsToSelector:hrSel]) {
+		id hrObj = ((id (*)(id, SEL))objc_msgSend)(self, hrSel);
+		if ([hrObj isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSString *u = [(NSHTTPURLResponse *)hrObj URL].absoluteString;
+			if (u != nil && u.UTF8String != NULL) {
+				ep = rw_aa_login_safe_endpoint(u.UTF8String);
+			}
+		}
+	}
+	long plistSt = -9999L;
+	SEL stSel = sel_registerName("status");
+	if ([self respondsToSelector:stSel]) {
+		id stObj = ((id (*)(id, SEL))objc_msgSend)(self, stSel);
+		if ([stObj respondsToSelector:@selector(integerValue)]) {
+			plistSt = (long)[stObj integerValue];
+		}
+	}
+	if (plistSt == -9999L && [responseBody isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *rb = (NSDictionary *)responseBody;
+		id altSt = rb[@"status"];
+		if (altSt == nil) {
+			altSt = rb[@"errorCode"];
+		}
+		if (altSt == nil) {
+			altSt = rb[@"error"];
+		}
+		if ([altSt respondsToSelector:@selector(integerValue)]) {
+			plistSt = (long)[altSt integerValue];
+		}
+	}
+	rw_nac_signer_conf_t nac_conf;
+	rw_read_cached_nac_conf(&nac_conf);
+	rw_aa_login_diag_append("AALoginAccountResp", ep, (long)httpStatus, plistSt,
+	    nac_conf.bridge_enabled ? 1 : 0);
+}
+
+/*
+ * AppleAccount PET->iCloud token-exchange GSA/ADI identity alignment (strictly
+ * accountsd / appleaccountd / Preferences + exact setup.icloud.com
+ * /setup/iosbuddy/loginDelegates and /setup/signin/v2/login):
+ * akd mints the GSA PET on gsa.apple.com using redwood_anisetted's ADI identity
+ * (X-Redwood-GSA-Client-Info + X-Redwood-GSA-Device-Id + X-Apple-I-MD*). Aligning
+ * ONLY these two token-exchange requests keeps all other setup.icloud.com,
+ * AppStore, appstored, and cloudd traffic 100% native iOS.
+ */
+static id
+rw_align_aa_token_exchange_req(id reqObj, const char *hookTag)
+{
+	if (reqObj == nil || !rw_proc_wants_aa_login_delegates_align(g_proc) ||
+	    rw_anisette_configured_url() == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return reqObj;
+	}
+	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
+	if (reqUrlStr == nil || !rw_url_is_aa_token_exchange(reqUrlStr.UTF8String)) {
+		return reqObj;
+	}
+	NSDictionary *hdrs = rw_fetch_anisette_headers_ex(true);
+	id ciObj = hdrs[@"X-Redwood-GSA-Client-Info"];
+	id didObj = hdrs[@"X-Redwood-GSA-Device-Id"];
+	id luObj = hdrs[@"X-Apple-I-MD-LU"];
+	id mdObj = hdrs[@"X-Apple-I-MD"];
+	id mdmObj = hdrs[@"X-Apple-I-MD-M"];
+	if (![ciObj isKindOfClass:[NSString class]] || [(NSString *)ciObj length] == 0 ||
+	    ![didObj isKindOfClass:[NSString class]] || [(NSString *)didObj length] == 0) {
+		rw_gsa_diag_append(hookTag, reqUrlStr.UTF8String, NULL, 0, 0);
+		return reqObj;
+	}
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) {
+		return reqObj;
+	}
+	[mreq setValue:(NSString *)ciObj forHTTPHeaderField:@"X-MMe-Client-Info"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Mme-Device-Id"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"Device-UDID"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+	if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+		[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Client-UDID"];
+	}
+	if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil) {
+		[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Apple-Device-Id"];
+	}
+	if ([luObj isKindOfClass:[NSString class]] && [(NSString *)luObj length] > 0) {
+		[mreq setValue:(NSString *)luObj forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+	}
+	if ([mdObj isKindOfClass:[NSString class]] && [(NSString *)mdObj length] > 0 &&
+	    [mdmObj isKindOfClass:[NSString class]] && [(NSString *)mdmObj length] > 0) {
+		[mreq setValue:(NSString *)mdObj forHTTPHeaderField:@"X-Apple-MD"];
+		[mreq setValue:(NSString *)mdmObj forHTTPHeaderField:@"X-Apple-MD-M"];
+	}
+	rw_gsa_diag_append(hookTag, reqUrlStr.UTF8String, NULL, 0, 1);
+	return mreq;
+}
+
+static id (*orig_aa_base_req_url_req)(id, SEL);
+static id
+hook_aa_base_req_url_req(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_base_req_url_req, __ATOMIC_ACQUIRE);
+	id reqObj = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (reqObj == nil || !rw_proc_wants_icloud_identity_align(g_proc) ||
+	    rw_anisette_configured_url() == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return reqObj;
+	}
+	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
+	if (reqUrlStr == nil || !rw_url_is_icloud_host(reqUrlStr.UTF8String)) {
+		return reqObj;
+	}
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) {
+		return reqObj;
+	}
+	rw_apply_gsa_identity_to_mreq(mreq, nil, "AAReqAlign");
+	return mreq;
+}
+
+static void (*orig_aa_add_devid_hdr)(id, SEL);
+static void
+hook_aa_add_devid_hdr(id self, SEL _cmd)
+{
+	void (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_add_devid_hdr, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd);
+	}
+	if (rw_proc_wants_icloud_identity_align(g_proc) &&
+	    rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_apply_gsa_identity_to_mreq((NSMutableURLRequest *)self, nil, "aa_addDeviceID");
+	}
+}
+
+static id (*orig_aa_login_delegates_url_req)(id, SEL);
+static id
+hook_aa_login_delegates_url_req(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_login_delegates_url_req, __ATOMIC_ACQUIRE);
+	id reqObj = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	return rw_align_aa_token_exchange_req(reqObj, "AALoginDelegatesReq");
+}
+
+static id (*orig_aa_login_acct_url_req)(id, SEL);
+static id
+hook_aa_login_acct_url_req(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_login_acct_url_req, __ATOMIC_ACQUIRE);
+	id reqObj = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	return rw_align_aa_token_exchange_req(reqObj, "AALoginAccountReq");
+}
+
+static id
+rw_dict_get_key_ci(NSDictionary *dict, NSString *key)
+{
+	if (dict == nil || key == nil) {
+		return nil;
+	}
+	id direct = dict[key];
+	if (direct != nil) {
+		return direct;
+	}
+	for (id ek in dict) {
+		if ([ek isKindOfClass:[NSString class]] &&
+		    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame) {
+			return dict[ek];
+		}
+	}
+	return nil;
+}
+
+/*
+ * Verified 23G90 ABI (0x1b950e41c / 0x1b950e67c):
+ * -[AAURLSessionContext URLSession:task:getAppleIDHeadersForResponse:completionHandler:]
+ * completionHandler is void (^)(BOOL shouldRetry, NSDictionary *headers).
+ */
+static void (*orig_aa_ctx_appleid_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+static void
+hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id response,
+    void (^completionHandler)(BOOL, NSDictionary *))
+{
+	void (*orig_fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *)) =
+	    __atomic_load_n(&orig_aa_ctx_appleid_hdrs, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (completionHandler != nil) {
+			completionHandler(NO, nil);
+		}
+		return;
+	}
+	NSString *taskUrlStr = nil;
+	bool hasClientUdid = false;
+	int reqHasAuth = 0;
+	int reqHasMd = 0;
+	unsigned long reqBodyLen = 0UL;
+	if (rw_proc_wants_icloud_identity_align(g_proc) &&
+	    rw_anisette_configured_url() != nil && completionHandler != nil && task != nil) {
+		id req = nil;
+		if ([task respondsToSelector:@selector(currentRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest));
+		}
+		if (req == nil && [task respondsToSelector:@selector(originalRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest));
+		}
+		if ([req isKindOfClass:[NSURLRequest class]]) {
+			NSURLRequest *ureq = (NSURLRequest *)req;
+			taskUrlStr = ureq.URL.absoluteString;
+			hasClientUdid = ([ureq valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+			NSString *authHdr = [ureq valueForHTTPHeaderField:@"Authorization"];
+			reqHasAuth = (authHdr != nil && authHdr.length > 0) ? 1 : 0;
+			NSString *mdHdr = [ureq valueForHTTPHeaderField:@"X-Apple-MD"];
+			reqHasMd = (mdHdr != nil && mdHdr.length > 0) ? 1 : 0;
+			reqBodyLen = (unsigned long)ureq.HTTPBody.length;
+		}
+	}
+	if (taskUrlStr == nil || !rw_url_is_icloud_host(taskUrlStr.UTF8String)) {
+		orig_fn(self, _cmd, session, task, response, completionHandler);
+		return;
+	}
+	void (^cb)(BOOL, NSDictionary *) = [completionHandler copy];
+	NSString *urlCopy = [taskUrlStr copy];
+	orig_fn(self, _cmd, session, task, response, ^(BOOL shouldRetry, NSDictionary *hdrsIn) {
+		if (shouldRetry) {
+			NSString *gsaCi = nil;
+			NSString *gsaDevId = nil;
+			NSString *gsaLu = nil;
+			if (rw_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu) &&
+			    gsaCi.length > 0 && gsaDevId.length > 0) {
+				NSMutableDictionary *m = [hdrsIn isKindOfClass:[NSDictionary class]]
+				    ? [hdrsIn mutableCopy]
+				    : [NSMutableDictionary dictionaryWithCapacity:10];
+				int hadDevId = (rw_dict_get_key_ci(m, @"X-Apple-Device-Id") != nil) ? 1 : 0;
+				id srlObj = rw_dict_get_key_ci(m, @"X-Apple-I-SRL-NO");
+				unsigned long srlLen = [srlObj isKindOfClass:[NSString class]]
+				    ? (unsigned long)[(NSString *)srlObj length] : 0UL;
+				int hasNas = (rw_dict_get_key_ci(m, @"X-MMe-Nas-Qualify") != nil) ? 1 : 0;
+				int hasNasE = (rw_dict_get_key_ci(m, @"X-MMe-Nas-E") != nil) ? 1 : 0;
+				int hasImd = (rw_dict_get_key_ci(m, @"X-Apple-I-MD") != nil &&
+				    rw_dict_get_key_ci(m, @"X-Apple-I-MD-M") != nil) ? 1 : 0;
+				int hasRinfo = (rw_dict_get_key_ci(m, @"X-Apple-I-MD-RINFO") != nil) ? 1 : 0;
+
+				rw_dict_set_key_ci(m, @"X-MMe-Client-Info", gsaCi);
+				rw_dict_set_key_ci(m, @"X-Mme-Device-Id", gsaDevId);
+				rw_dict_set_key_ci(m, @"Device-UDID", gsaDevId);
+				rw_dict_set_key_ci(m, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+				if (hadDevId || rw_url_is_icloud_host(urlCopy.UTF8String)) {
+					rw_dict_set_key_ci(m, @"X-Apple-Device-Id", gsaDevId);
+				}
+				if (hasClientUdid) {
+					rw_dict_set_key_ci(m, @"X-Client-UDID", gsaDevId);
+				}
+				if (gsaLu.length > 0) {
+					rw_dict_set_key_ci(m, @"X-Apple-I-MD-LU", gsaLu);
+				}
+				if (rw_url_is_aa_token_exchange(urlCopy.UTF8String) ||
+				    __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
+					rw_gsa_diag_append("AAURLSessionCtx", urlCopy.UTF8String, NULL, 0, 1);
+				}
+				if (rw_url_is_aa_signin_login(urlCopy.UTF8String) ||
+				    rw_url_is_aa_login_or_create(urlCopy.UTF8String)) {
+					char wbuf[224];
+					snprintf(wbuf, sizeof(wbuf),
+					    "ep=%s auth=%d md=%d imd=%d rinfo=%d nas=%d nas_e=%d had_devid=%d srl_len=%lu body=%lu",
+					    rw_aa_login_safe_endpoint(urlCopy.UTF8String),
+					    reqHasAuth, reqHasMd, hasImd, hasRinfo,
+					    hasNas, hasNasE, hadDevId, srlLen, reqBodyLen);
+					rw_aa_raw_diag_append("AATokenExchWire", wbuf);
+				}
+				cb(shouldRetry, [m copy]);
+				return;
+			}
+			rw_gsa_diag_append("AAURLSessionCtx", urlCopy.UTF8String, NULL, 0, 0);
+		}
+		cb(shouldRetry, hdrsIn);
+	});
+}
+
+/*
+ * Extract strictly zero-PII com.apple.mobileme sub-status & token lengths/FNV24 fingerprints
+ * from AALoginDelegatesResponse / AALoginAccountResponse responseDictionary.
+ */
+static void
+rw_aa_extract_mm_token_diag(NSDictionary *rd, long *mmStOut,
+    unsigned long *mmLenOut, uint32_t *mmH6Out,
+    unsigned long *ckLenOut, uint32_t *ckH6Out)
+{
+	*mmStOut = -9999L;
+	*mmLenOut = 0UL;
+	*mmH6Out = 0u;
+	*ckLenOut = 0UL;
+	*ckH6Out = 0u;
+	if (![rd isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	id dels = rd[@"delegates"];
+	id mmObj = [dels isKindOfClass:[NSDictionary class]]
+	    ? ((NSDictionary *)dels)[@"com.apple.mobileme"] : nil;
+	if (![mmObj isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	NSDictionary *mm = (NSDictionary *)mmObj;
+	id stObj = mm[@"status"];
+	if ([stObj respondsToSelector:@selector(integerValue)]) {
+		*mmStOut = (long)[stObj integerValue];
+	}
+	id sdObj = mm[@"service-data"];
+	id tokObj = [sdObj isKindOfClass:[NSDictionary class]]
+	    ? ((NSDictionary *)sdObj)[@"tokens"] : nil;
+	if (![tokObj isKindOfClass:[NSDictionary class]]) {
+		tokObj = mm[@"tokens"];
+	}
+	if (![tokObj isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	NSDictionary *toks = (NSDictionary *)tokObj;
+	id mmeTok = toks[@"mmeAuthToken"];
+	if ([mmeTok isKindOfClass:[NSString class]] && [(NSString *)mmeTok UTF8String] != NULL) {
+		const char *s = [(NSString *)mmeTok UTF8String];
+		size_t n = strlen(s);
+		*mmLenOut = (unsigned long)n;
+		*mmH6Out = rw_diag_fnv24(s, n);
+	}
+	id ckTok = toks[@"cloudKitToken"];
+	if ([ckTok isKindOfClass:[NSString class]] && [(NSString *)ckTok UTF8String] != NULL) {
+		const char *s = [(NSString *)ckTok UTF8String];
+		size_t n = strlen(s);
+		*ckLenOut = (unsigned long)n;
+		*ckH6Out = rw_diag_fnv24(s, n);
+	}
+}
+
+static void (*orig_aa_set_auth_token)(id, SEL, id);
+static uint32_t g_aa_set_tok_cnt = 0u;
+static void
+hook_aa_set_auth_token(id self, SEL _cmd, id token)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_aa_set_auth_token, __ATOMIC_ACQUIRE);
+	if (rw_proc_wants_aa_login_delegates_align(g_proc) &&
+	    __atomic_fetch_add(&g_aa_set_tok_cnt, 1u, __ATOMIC_RELAXED) < 48u) {
+		unsigned long tlen = 0UL;
+		uint32_t th6 = 0u;
+		if ([token isKindOfClass:[NSString class]] && [(NSString *)token UTF8String] != NULL) {
+			const char *s = [(NSString *)token UTF8String];
+			size_t n = strlen(s);
+			tlen = (unsigned long)n;
+			th6 = rw_diag_fnv24(s, n);
+		}
+		char buf[96];
+		snprintf(buf, sizeof(buf), "len=%lu h6=%06x", tlen, th6);
+		rw_aa_raw_diag_append("AASetAuthToken", buf);
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, token);
+	}
+}
+
+static id (*orig_aa_get_auth_token)(id, SEL);
+static uint64_t g_aa_get_tok_last = UINT64_MAX;
+static id
+hook_aa_get_auth_token(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_get_auth_token, __ATOMIC_ACQUIRE);
+	id ret = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (rw_proc_wants_aa_login_delegates_align(g_proc)) {
+		unsigned long tlen = 0UL;
+		uint32_t th6 = 0u;
+		if ([ret isKindOfClass:[NSString class]] && [(NSString *)ret UTF8String] != NULL) {
+			const char *s = [(NSString *)ret UTF8String];
+			size_t n = strlen(s);
+			tlen = (unsigned long)n;
+			th6 = rw_diag_fnv24(s, n);
+		}
+		uint64_t sig = (((uint64_t)tlen) << 24) | (uint64_t)th6;
+		if (__atomic_exchange_n(&g_aa_get_tok_last, sig, __ATOMIC_RELAXED) != sig) {
+			char buf[96];
+			snprintf(buf, sizeof(buf), "len=%lu h6=%06x", tlen, th6);
+			rw_aa_raw_diag_append("AAGetAuthToken", buf);
+		}
+	}
+	return ret;
+}
+
+static uint32_t g_aa_http401_cnt = 0u;
+static uint32_t g_aa_http200_cnt = 0u;
+
+/*
+ * ARC-safe zero-PII observer for 23G90 -[AAResponse initWithHTTPResponse:data:mediaType:]
+ * (0x1b951bdb8): records ONLY HTTP status, numeric plist status, safe plist key names,
+ * irreversible 24-bit token fingerprints, and strictly sanitized error text.
+ */
+typedef id (*rw_aa_resp_init_media_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
+    __attribute__((ns_returns_retained));
+static rw_aa_resp_init_media_fn_t orig_aa_resp_init_media = NULL;
+
+__attribute__((ns_returns_retained))
+static id
+hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
+    id httpResponse, id data, id mediaType)
+{
+	rw_aa_resp_init_media_fn_t orig_fn =
+	    __atomic_load_n(&orig_aa_resp_init_media, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	id ret = orig_fn(self, _cmd, httpResponse, data, mediaType);
+	if (ret != nil && rw_proc_wants_aa_login_delegates_align(g_proc) &&
+	    [httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+		NSHTTPURLResponse *hr = (NSHTTPURLResponse *)httpResponse;
+		NSString *u = hr.URL.absoluteString;
+		SEL rdSel = sel_registerName("responseDictionary");
+		id rdObj = [ret respondsToSelector:rdSel]
+		    ? ((id (*)(id, SEL))objc_msgSend)(ret, rdSel) : nil;
+		if (u != nil && rw_url_is_aa_login_delegates(u.UTF8String)) {
+			long httpSt = (long)hr.statusCode;
+			long plistSt = -9999L;
+			int mmOk = -1;
+			SEL stSel = sel_registerName("status");
+			if ([ret respondsToSelector:stSel]) {
+				id stObj = ((id (*)(id, SEL))objc_msgSend)(ret, stSel);
+				if ([stObj respondsToSelector:@selector(integerValue)]) {
+					plistSt = (long)[stObj integerValue];
+				}
+			}
+			SEL rpSel = sel_registerName("responseParametersForServiceIdentifier:");
+			if ([ret respondsToSelector:rpSel]) {
+				id mmDict = ((id (*)(id, SEL, id))objc_msgSend)(ret, rpSel, @"com.apple.mobileme");
+				if ([mmDict isKindOfClass:[NSDictionary class]]) {
+					id mmSt = [(NSDictionary *)mmDict objectForKey:@"status"];
+					if ([mmSt respondsToSelector:@selector(integerValue)]) {
+						mmOk = ([(id)mmSt integerValue] == 0) ? 1 : 0;
+					}
+				}
+			}
+			rw_aa_delegates_diag_append(httpSt, plistSt, mmOk);
+			long mmSt2 = -9999L;
+			unsigned long mmLen = 0UL, ckLen = 0UL;
+			uint32_t mmH6 = 0u, ckH6 = 0u;
+			rw_aa_extract_mm_token_diag([rdObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)rdObj : nil,
+			    &mmSt2, &mmLen, &mmH6, &ckLen, &ckH6);
+			char tbuf[160];
+			snprintf(tbuf, sizeof(tbuf), "ep=loginDelegates mm_st=%ld mm_len=%lu mm_h6=%06x ck_len=%lu ck_h6=%06x",
+			    mmSt2, mmLen, mmH6, ckLen, ckH6);
+			rw_aa_raw_diag_append("AATokenExchTokens", tbuf);
+		} else if (u != nil && (rw_url_is_aa_signin_login(u.UTF8String) ||
+		    rw_url_is_aa_login_or_create(u.UTF8String))) {
+			long httpSt = (long)hr.statusCode;
+			unsigned long dlen = [data isKindOfClass:[NSData class]]
+			    ? (unsigned long)[(NSData *)data length] : 0UL;
+			char ctBuf[40] = "none";
+			NSString *ctStr = [hr valueForHTTPHeaderField:@"Content-Type"];
+			if ([ctStr isKindOfClass:[NSString class]] && ctStr.UTF8String != NULL) {
+				const char *cs = ctStr.UTF8String;
+				size_t cl = strcspn(cs, "; \t\r\n");
+				rw_aa_sanitize_diag_text(cs, cl, ctBuf, sizeof(ctBuf));
+			}
+			char keysBuf[96] = "none";
+			char msgBuf[112] = "none";
+			if ([rdObj isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *rd = (NSDictionary *)rdObj;
+				size_t kp = 0u;
+				keysBuf[0] = '\0';
+				for (id k in rd) {
+					if (![k isKindOfClass:[NSString class]]) {
+						continue;
+					}
+					const char *ks = [(NSString *)k UTF8String];
+					if (ks == NULL) {
+						continue;
+					}
+					char sk[32];
+					rw_aa_sanitize_diag_text(ks, strlen(ks), sk, sizeof(sk));
+					if (sk[0] == '\0') {
+						continue;
+					}
+					int wn = snprintf(keysBuf + kp, sizeof(keysBuf) - kp, "%s%s",
+					    kp > 0u ? "," : "", sk);
+					if (wn <= 0 || kp + (size_t)wn >= sizeof(keysBuf) - 1u) {
+						break;
+					}
+					kp += (size_t)wn;
+				}
+				if (keysBuf[0] == '\0') {
+					strlcpy(keysBuf, "empty", sizeof(keysBuf));
+				}
+				static NSString *const kMsgKeys[] = {
+					@"status-message", @"localizedError", @"errorMessage",
+					@"message", @"error", @"title",
+				};
+				for (size_t mi = 0u; mi < sizeof(kMsgKeys) / sizeof(kMsgKeys[0]); mi++) {
+					id mv = rd[kMsgKeys[mi]];
+					if ([mv isKindOfClass:[NSString class]] && [(NSString *)mv UTF8String] != NULL) {
+						const char *ms = [(NSString *)mv UTF8String];
+						rw_aa_sanitize_diag_text(ms, strlen(ms), msgBuf, sizeof(msgBuf));
+						if (msgBuf[0] != '\0') {
+							break;
+						}
+					}
+				}
+			}
+			if (strcmp(msgBuf, "none") == 0 && httpSt != 200L &&
+			    [data isKindOfClass:[NSData class]] && dlen > 0UL) {
+				NSData *nd = (NSData *)data;
+				size_t scanLen = (size_t)(dlen > 512UL ? 512UL : dlen);
+				rw_aa_sanitize_diag_text((const char *)nd.bytes, scanLen, msgBuf, sizeof(msgBuf));
+				if (msgBuf[0] == '\0') {
+					strlcpy(msgBuf, "binary", sizeof(msgBuf));
+				}
+			}
+			long mmSt2 = -9999L;
+			unsigned long mmLen = 0UL, ckLen = 0UL;
+			uint32_t mmH6 = 0u, ckH6 = 0u;
+			rw_aa_extract_mm_token_diag([rdObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)rdObj : nil,
+			    &mmSt2, &mmLen, &mmH6, &ckLen, &ckH6);
+			char rbuf[352];
+			snprintf(rbuf, sizeof(rbuf),
+			    "ep=%s http=%ld bytes=%lu ct=%s keys=%s mm_st=%ld mm_len=%lu mm_h6=%06x ck_len=%lu ck_h6=%06x msg=%s",
+			    rw_aa_login_safe_endpoint(u.UTF8String),
+			    httpSt, dlen, ctBuf, keysBuf, mmSt2, mmLen, mmH6, ckLen, ckH6, msgBuf);
+			rw_aa_raw_diag_append("AATokenExchResp", rbuf);
+		} else if (u != nil && (long)hr.statusCode == 401L &&
+		    strstr(u.UTF8String, "icloud.com") != NULL &&
+		    __atomic_fetch_add(&g_aa_http401_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+			char safePath[96] = "other";
+			rw_gsa_format_safe_path(u.UTF8String, safePath, sizeof(safePath));
+			char msgBuf[96] = "none";
+			unsigned long dlen = [data isKindOfClass:[NSData class]]
+			    ? (unsigned long)[(NSData *)data length] : 0UL;
+			if ([rdObj isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *rd = (NSDictionary *)rdObj;
+				id mv = rd[@"status-message"] ?: rd[@"localizedError"] ?: rd[@"errorMessage"] ?: rd[@"error"];
+				if ([mv isKindOfClass:[NSString class]] && [(NSString *)mv UTF8String] != NULL) {
+					rw_aa_sanitize_diag_text([(NSString *)mv UTF8String],
+					    strlen([(NSString *)mv UTF8String]), msgBuf, sizeof(msgBuf));
+				}
+			}
+			char ebuf[256];
+			snprintf(ebuf, sizeof(ebuf), "path=%s bytes=%lu msg=%s", safePath, dlen, msgBuf);
+			rw_aa_raw_diag_append("AAHttp401", ebuf);
+		} else if (u != nil && (long)hr.statusCode == 200L &&
+		    rw_url_is_icloud_host(u.UTF8String) &&
+		    __atomic_fetch_add(&g_aa_http200_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			char safePath[96] = "other";
+			rw_gsa_format_safe_path(u.UTF8String, safePath, sizeof(safePath));
+			unsigned long dlen = [data isKindOfClass:[NSData class]]
+			    ? (unsigned long)[(NSData *)data length] : 0UL;
+			char ebuf[192];
+			snprintf(ebuf, sizeof(ebuf), "path=%s bytes=%lu", safePath, dlen);
+			rw_aa_raw_diag_append("AAHttp200", ebuf);
+		}
+	}
+	return ret;
+}
+
 static volatile int g_passd_all_done = 0;
 static volatile int g_pref_all_done = 0;
 static volatile int g_akd_all_done = 0;
@@ -8944,6 +10913,7 @@ install_anisette_hooks(void)
 	static bool done_ams_ani = false;
 	static bool done_ams_kb = false;
 	static bool done_req_ani = false;
+	static bool done_aias = false;
 	static bool done_akd_aps = false;
 	static bool done_ak_aps_str = false;
 	static bool done_baa_dev = false;
@@ -8955,17 +10925,35 @@ install_anisette_hooks(void)
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+	static bool done_aa_login_diag = false;
+	static bool done_aa_ld_req = false;
+	static bool done_aa_la_req = false;
+	static bool done_aa_ctx_hdr = false;
+	static bool done_aa_resp_diag = false;
+	static bool done_aa_set_tok = false;
+	static bool done_aa_get_tok = false;
+	static bool done_aa_base_req = false;
+	static bool done_aa_add_devid = false;
 	static bool done_akd_diag_ld = false;
 	static bool done_akd_diag_up = false;
+	static bool done_akd_diag_gs = false;
 	static bool done_akd_diag_srp = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
+		int pcnt = 0;
 		if (rw_hook_method("AKAppleIDPushHelperService", "_publicAPSToken",
 		        false, (IMP)hook_ak_public_aps_token, (IMP *)&orig_ak_public_aps_token)) {
-			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			pcnt++;
+		}
+		if (rw_hook_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",
+		        false, (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push)) {
+			pcnt++;
+		}
+		if (pcnt > 0) {
+			rw_record_boot_hooks(RW_GRP_AK_APS, pcnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[akd]: AKAppleIDPushHelperService _publicAPSToken fast-nil guard armed\n");
+				rw_log("redwood_store[akd]: AKAppleIDPushHelperService hooks armed (%d)\n", pcnt);
 			}
 		}
 	}
@@ -9115,6 +11103,8 @@ install_anisette_hooks(void)
 			done_akd_diag_ld = true;
 			diag_cnt += rw_hook_method("AKAppleIDServerResourceLoadDelegate", "_signRequest:",
 			    false, (IMP)hook_ak_load_del_sign, (IMP *)&orig_ak_load_del_sign) ? 1 : 0;
+			diag_cnt += rw_hook_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:",
+			    false, (IMP)hook_ak_load_del_sign_common, (IMP *)&orig_ak_load_del_sign_common) ? 1 : 0;
 		}
 		if (!done_akd_diag_up && objc_getClass("AKURLRequestProviderImpl") != Nil) {
 			done_akd_diag_up = true;
@@ -9123,13 +11113,18 @@ install_anisette_hooks(void)
 			diag_cnt += rw_hook_method("AKURLRequestProviderImpl", "_errorFromResponseDictionary:",
 			    false, (IMP)hook_ak_url_prov_err_dict, (IMP *)&orig_ak_url_prov_err_dict) ? 1 : 0;
 		}
+		if (!done_akd_diag_gs && objc_getClass("AKGrandSlamRequestProvider") != Nil) {
+			done_akd_diag_gs = true;
+			diag_cnt += rw_hook_method("AKGrandSlamRequestProvider", "signRequest:error:",
+			    false, (IMP)hook_ak_gs_prov_sign, (IMP *)&orig_ak_gs_prov_sign) ? 1 : 0;
+		}
 		if (!done_akd_diag_srp && objc_getClass("AKSRPContext") != Nil) {
 			done_akd_diag_srp = true;
 			diag_cnt += rw_hook_method("AKSRPContext", "serverProvidedData",
 			    false, (IMP)hook_ak_srp_server_data, (IMP *)&orig_ak_srp_server_data) ? 1 : 0;
 		}
 		if (g_store_verbose && diag_cnt > 0) {
-			rw_log("redwood_store[akd]: AuthKit/SRP redacted diagnostics armed (%d)\n", diag_cnt);
+			rw_log("redwood_store[akd]: AuthKit/SRP GSA align+diagnostics armed (%d)\n", diag_cnt);
 		}
 	}
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
@@ -9143,6 +11138,74 @@ install_anisette_hooks(void)
 				}
 			}
 		}
+		if (!done_aa_login_diag && objc_getClass("AALoginAccountResponse") != Nil) {
+			done_aa_login_diag = true;
+			if (rw_hook_method("AALoginAccountResponse", "_parseResponse:responseBody:",
+			        false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+	}
+	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
+		if (!done_aa_base_req && objc_getClass("AARequest") != Nil) {
+			done_aa_base_req = true;
+			if (rw_hook_method("AARequest", "urlRequest",
+			        false, (IMP)hook_aa_base_req_url_req, (IMP *)&orig_aa_base_req_url_req)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_add_devid && objc_getClass("NSMutableURLRequest") != Nil) {
+			if (rw_hook_method("NSMutableURLRequest", "aa_addDeviceIDHeader",
+			        false, (IMP)hook_aa_add_devid_hdr, (IMP *)&orig_aa_add_devid_hdr)) {
+				done_aa_add_devid = true;
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_ctx_hdr && objc_getClass("AAURLSessionContext") != Nil) {
+			done_aa_ctx_hdr = true;
+			if (rw_hook_method("AAURLSessionContext",
+			        "URLSession:task:getAppleIDHeadersForResponse:completionHandler:",
+			        false, (IMP)hook_aa_ctx_appleid_hdrs, (IMP *)&orig_aa_ctx_appleid_hdrs)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+	}
+	if (rw_proc_wants_aa_login_delegates_align(g_proc)) {
+		if (!done_aa_ld_req && objc_getClass("AALoginDelegatesRequest") != Nil) {
+			done_aa_ld_req = true;
+			if (rw_hook_method("AALoginDelegatesRequest", "urlRequest",
+			        false, (IMP)hook_aa_login_delegates_url_req, (IMP *)&orig_aa_login_delegates_url_req)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_la_req && objc_getClass("AALoginAccountRequest") != Nil) {
+			done_aa_la_req = true;
+			if (rw_hook_method("AALoginAccountRequest", "urlRequest",
+			        false, (IMP)hook_aa_login_acct_url_req, (IMP *)&orig_aa_login_acct_url_req)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_resp_diag && objc_getClass("AAResponse") != Nil) {
+			done_aa_resp_diag = true;
+			if (rw_hook_method("AAResponse", "initWithHTTPResponse:data:mediaType:",
+			        false, (IMP)hook_aa_resp_init_media, (IMP *)&orig_aa_resp_init_media)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_set_tok && objc_getClass("ACAccount") != Nil) {
+			if (rw_hook_method("ACAccount", "aa_setAuthToken:",
+			        false, (IMP)hook_aa_set_auth_token, (IMP *)&orig_aa_set_auth_token)) {
+				done_aa_set_tok = true;
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aa_get_tok && objc_getClass("ACAccount") != Nil) {
+			if (rw_hook_method("ACAccount", "aa_authToken",
+			        false, (IMP)hook_aa_get_auth_token, (IMP *)&orig_aa_get_auth_token)) {
+				done_aa_get_tok = true;
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
 	}
 
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
@@ -9154,6 +11217,8 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_nat_prov, (IMP *)&orig_nat_prov) ? 1 : 0;
 		cnt += rw_hook_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",
 		    false, (IMP)hook_nat_sync, (IMP *)&orig_nat_sync) ? 1 : 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "eraseAnisetteWithCompletion:",
+		    false, (IMP)hook_nat_erase, (IMP *)&orig_nat_erase) ? 1 : 0;
 		cnt += rw_hook_method("AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:",
 		    false, (IMP)hook_nat_legacy, (IMP *)&orig_nat_legacy) ? 1 : 0;
 		cnt += rw_hook_method("AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:",
@@ -9182,6 +11247,14 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_svc_prov_dev, (IMP *)&orig_svc_prov_dev) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "syncAnisetteWithSIMData:device:completion:",
 		    false, (IMP)hook_svc_sync_dev, (IMP *)&orig_svc_sync_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "eraseAnisetteForDevice:completion:",
+		    false, (IMP)hook_svc_erase_dev, (IMP *)&orig_svc_erase_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "resetDeviceIdentityWithCompletion:",
+		    false, (IMP)hook_svc_reset_id, (IMP *)&orig_svc_reset_id) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "setTimeAdjustmentWithServerTime:completion:",
+		    false, (IMP)hook_svc_set_time_adj, (IMP *)&orig_svc_set_time_adj) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "refreshBAADeviceTokenWithCompletion:",
+		    false, (IMP)hook_svc_refresh_baa, (IMP *)&orig_svc_refresh_baa) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:",
 		    false, (IMP)hook_svc_legacy_dev, (IMP *)&orig_svc_legacy_dev) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:",
@@ -9218,6 +11291,14 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_apc_legacy_comp, (IMP *)&orig_apc_legacy_comp) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningController", "syncWithSIMData:completion:",
 		    false, (IMP)hook_apc_sync_comp, (IMP *)&orig_apc_sync_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "eraseWithCompletion:",
+		    false, (IMP)hook_apc_erase_comp, (IMP *)&orig_apc_erase_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "resetDeviceIdentityWithCompletion:",
+		    false, (IMP)hook_apc_reset_id, (IMP *)&orig_apc_reset_id) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "setTimeAdjustmentWithServerTime:completion:",
+		    false, (IMP)hook_apc_set_time_adj, (IMP *)&orig_apc_set_time_adj) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "refreshBAADeviceTokenWithCompletion:",
+		    false, (IMP)hook_apc_refresh_baa, (IMP *)&orig_apc_refresh_baa) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningController", "provisionWithCompletion:",
 		    false, (IMP)hook_apc_prov_comp, (IMP *)&orig_apc_prov_comp) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningController", "attestationDataForRequest:error:",
@@ -9242,12 +11323,30 @@ install_anisette_hooks(void)
 		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
 		    false, (IMP)hook_ak_add_anisette_hdrs, (IMP *)&orig_ak_add_anisette_hdrs) ? 1 : 0;
 		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addAttestationDataHeaders",
-		    false, (IMP)hook_ak_add_att_hdrs, (IMP *)&orig_ak_add_att_hdrs) ? 1 : 0;
+		    false, (IMP)hook_ak_add_attest_hdrs, (IMP *)&orig_ak_add_attest_hdrs) ? 1 : 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addClientInfoHeader",
+		    false, (IMP)hook_ak_add_client_info_hdr, (IMP *)&orig_ak_add_client_info_hdr) ? 1 : 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader",
+		    false, (IMP)hook_ak_add_device_udid_hdr, (IMP *)&orig_ak_add_device_udid_hdr) ? 1 : 0;
+		rcnt += rw_hook_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader",
+		    false, (IMP)hook_ak_add_prov_udid_hdr, (IMP *)&orig_ak_add_prov_udid_hdr) ? 1 : 0;
 		if (rcnt > 0) {
 			done_req_ani = true;
 			rw_record_boot_hooks(RW_GRP_AK_REQ, rcnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[%s]: NSMutableURLRequest ak_addAnisette+Attestation relay armed (%d)\n", g_proc, rcnt);
+				rw_log("redwood_store[%s]: NSMutableURLRequest AuthKit GSA header hooks armed (%d)\n",
+				    g_proc, rcnt);
+			}
+		}
+	}
+	if (g_is_akd && !done_aias && objc_getClass("AIASSession") != Nil) {
+		if (rw_hook_method("AIASSession",
+		        "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+		        false, (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url)) {
+			done_aias = true;
+			rw_record_boot_hooks(RW_GRP_AK_REQ, 1);
+			if (g_store_verbose) {
+				rw_log("redwood_store[akd]: AIASSession GSA identity alignment hook armed\n");
 			}
 		}
 	}
@@ -9296,11 +11395,13 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_baa_dev && done_apc && done_req_ani) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_aa_login_diag &&
+	    done_aa_ld_req && done_aa_la_req && done_aa_ctx_hdr && done_aa_resp_diag &&
+	    done_baa_dev && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_ak_aps_str && done_baa_dev && done_baa_signer && done_baa_data &&
-	    done_nat && done_svc && done_apc && done_req_ani) {
+	    done_nat && done_svc && done_apc && done_req_ani && done_aias) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }
@@ -12566,6 +14667,7 @@ hook_c2_session_cfg_name(id self, SEL _cmd, NSString *name)
 }
 
 /* Hook 7: -[C2RequestOptions copyAndDecorateRequest:] (23G90 C2 0x2490d42e8) */
+static uint64_t g_ck_out_tok_last = UINT64_MAX;
 static id (*orig_c2_copy_decorate_req)(id, SEL, id);
 static id
 hook_c2_copy_decorate_req(id self, SEL _cmd, id req)
@@ -12573,6 +14675,58 @@ hook_c2_copy_decorate_req(id self, SEL _cmd, id req)
 	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_c2_copy_decorate_req, __ATOMIC_ACQUIRE);
 	id decorated = orig_fn != NULL ? orig_fn(self, _cmd, req) : nil;
 	if (g_is_cloudd && decorated != nil) {
+		if ([decorated isKindOfClass:[NSURLRequest class]]) {
+			NSURLRequest *ureq = (NSURLRequest *)decorated;
+			NSString *uStr = ureq.URL.absoluteString;
+			int alignedCk = 0;
+			int hadCkDid = ([ureq valueForHTTPHeaderField:@"X-CloudKit-DeviceID"] != nil) ? 1 : 0;
+			if (uStr != nil && rw_url_is_icloud_host(uStr.UTF8String) &&
+			    rw_anisette_configured_url() != nil &&
+			    [decorated isKindOfClass:[NSMutableURLRequest class]]) {
+				NSString *gsaCi = nil;
+				NSString *gsaDevId = nil;
+				if (rw_get_cached_gsa_identity(&gsaCi, &gsaDevId, NULL) &&
+				    gsaCi.length > 0 && gsaDevId.length > 0) {
+					NSMutableURLRequest *mreq = (NSMutableURLRequest *)decorated;
+					[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+					if (hadCkDid) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-CloudKit-DeviceID"];
+					}
+					if ([mreq valueForHTTPHeaderField:@"X-Mme-Device-Id"] != nil) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+					}
+					if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+					}
+					alignedCk = 1;
+				}
+			}
+			NSString *ckTok = [ureq valueForHTTPHeaderField:@"X-CloudKit-AuthToken"];
+			if ([ckTok isKindOfClass:[NSString class]] && ckTok.UTF8String != NULL && ckTok.length > 0) {
+				const char *ts = ckTok.UTF8String;
+				size_t tn = strlen(ts);
+				uint32_t th6 = rw_diag_fnv24(ts, tn);
+				int hasMd = ([ureq valueForHTTPHeaderField:@"X-Apple-I-MD"] != nil) ? 1 : 0;
+				uint64_t sig = (((uint64_t)tn) << 27) | (((uint64_t)alignedCk) << 26) |
+				    (((uint64_t)hadCkDid) << 25) | (((uint64_t)hasMd) << 24) | (uint64_t)th6;
+				if (__atomic_exchange_n(&g_ck_out_tok_last, sig, __ATOMIC_RELAXED) != sig &&
+				    __atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) < RW_AKD_GSA_DIAG_MAX_LINES) {
+					char hbuf[64] = "none";
+					NSString *h = ureq.URL.host;
+					if ([h isKindOfClass:[NSString class]] && h.UTF8String != NULL) {
+						rw_aa_sanitize_diag_text(h.UTF8String, strlen(h.UTF8String), hbuf, sizeof(hbuf));
+					}
+					char line[256];
+					int ln = snprintf(line, sizeof(line),
+					    "[cloudd] CKOutToken len=%zu h6=%06x md=%d aligned=%d ckd_did=%d host=%s\n",
+					    tn, th6, hasMd, alignedCk, hadCkDid, hbuf);
+					if (ln > 0) {
+						size_t wlen = (size_t)ln >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)ln;
+						rw_gsa_diag_write_line(line, wlen);
+					}
+				}
+			}
+		}
 		bool match = rw_cloudd_c2_opts_should_disable_http3(self, nil);
 		if (!match && [decorated isKindOfClass:[NSURLRequest class]]) {
 			match = rw_cloudd_url_should_disable_http3(((NSURLRequest *)decorated).URL);

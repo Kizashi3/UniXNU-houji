@@ -14,9 +14,11 @@
  *     per-IP connect skips blackholed carrier edge IPs automatically, verifies
  *     certificates via iOS Security.framework built-in Apple Root CA trust).
  *   - Provisions with Mac OS X 26.6 identity (required by Apple Nov 2026 GSA
- *     edge/ADI policy) and intentionally OMITS X-MMe-Client-Info from GET /
- *     JSON so iOS akd preserves its authentic native iPhone OS 26.6.2 header
- *     (proven to pass GsService2 and avoid -22410 Device-Id mismatch).
+ *     edge/ADI policy), intentionally OMITS raw X-MMe-Client-Info / X-Mme-Device-Id
+ *     from GET / JSON so generic iOS callers (AppStore/appstored/setup.icloud.com)
+ *     preserve their authentic native headers, and exposes dedicated internal metadata
+ *     keys (X-Redwood-GSA-Client-Info / X-Redwood-GSA-Device-Id) consumed by akd/AA
+ *     for GSA/iCloud identity alignment (prevents GsService2 ec=-22410/-80044).
  */
 #import <Foundation/Foundation.h>
 #include <os/log.h>
@@ -1745,6 +1747,8 @@ struct AnisetteState {
 					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
+					@"X-Redwood-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+					@"X-Redwood-GSA-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 					@"houji_udid": rw_safe_nsstr(houji_udid_locked().c_str(), @""),
 					@"houji_serial": rw_safe_nsstr(houji_serial_locked().c_str(), @""),
 					@"houji_mlb": rw_safe_nsstr(houji_mlb_locked().c_str(), @""),
