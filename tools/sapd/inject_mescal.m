@@ -5777,11 +5777,56 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
 	bool want_dd_cap = false;
+	bool is_buy_diag = false;
 	if (g_is_appstored) {
 		rw_dd_capture_request_headers(req);
 		NSString *host = u.host;
+		NSString *path = u.path;
 		if (host != nil && rw_dd_cookie_host_allowed(host.UTF8String)) {
 			want_dd_cap = true;
+			if (rw_dd_is_buy_host(host.UTF8String) && path != nil &&
+			    rw_dd_is_buy_product_path(path.UTF8String)) {
+				is_buy_diag = true;
+				if ([req isKindOfClass:[NSURLRequest class]]) {
+					NSURLRequest *ur = (NSURLRequest *)req;
+					NSDictionary<NSString *, NSString *> *hs = ur.allHTTPHeaderFields;
+					int has_sig = 0, has_amd = 0, has_md = 0, has_tok = 0, has_dsid = 0, has_ta = 0;
+					for (NSString *hk in hs) {
+						if (![hk isKindOfClass:[NSString class]]) continue;
+						if ([hk caseInsensitiveCompare:@"X-Apple-ActionSignature"] == NSOrderedSame) has_sig = 1;
+						else if ([hk caseInsensitiveCompare:@"X-Apple-AMD"] == NSOrderedSame) has_amd = 1;
+						else if ([hk caseInsensitiveCompare:@"X-Apple-MD"] == NSOrderedSame) has_md = 1;
+						else if ([hk caseInsensitiveCompare:@"X-Token"] == NSOrderedSame) has_tok = 1;
+						else if ([hk caseInsensitiveCompare:@"X-Dsid"] == NSOrderedSame) has_dsid = 1;
+						else if ([hk caseInsensitiveCompare:@"X-Apple-TA-Device"] == NSOrderedSame) has_ta = 1;
+					}
+					NSData *bd = ur.HTTPBody;
+					int has_kb = 0, guid_len = 0;
+					char guid_p4[5] = "none";
+					char pparam[24] = "none";
+					if (bd.length > 0 && bd.length <= 262144) {
+						id pl = [NSPropertyListSerialization propertyListWithData:bd options:NSPropertyListImmutable format:NULL error:nil];
+						if ([pl isKindOfClass:[NSDictionary class]]) {
+							NSDictionary *d = (NSDictionary *)pl;
+							if (d[@"kbsync"] != nil) has_kb = 1;
+							if ([d[@"guid"] isKindOfClass:[NSString class]]) {
+								NSString *gs = (NSString *)d[@"guid"];
+								guid_len = (int)gs.length;
+								if (gs.UTF8String != NULL && gs.length >= 4) {
+									memcpy(guid_p4, gs.UTF8String, 4);
+									guid_p4[4] = '\0';
+								}
+							}
+							if ([d[@"pricingParameters"] isKindOfClass:[NSString class]] &&
+							    [(NSString *)d[@"pricingParameters"] UTF8String] != NULL) {
+								strlcpy(pparam, [(NSString *)d[@"pricingParameters"] UTF8String], sizeof(pparam));
+							}
+						}
+					}
+					rw_log("redwood_store[appstored]: buyProduct REQ body=%lu pp=%s guid=%d(%s) kb=%d sig=%d amd=%d md=%d tok=%d dsid=%d ta=%d\n",
+					    (unsigned long)bd.length, pparam, guid_len, guid_p4, has_kb, has_sig, has_amd, has_md, has_tok, has_dsid, has_ta);
+				}
+			}
 		}
 	}
 	if ((want_api_tok || want_dd_cap) && h2 != nil) {
@@ -5793,6 +5838,49 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			}
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
+			}
+			if (is_buy_diag) {
+				long sc = 0;
+				const char *ct = "none";
+				const char *act = "none";
+				unsigned long rlen = 0;
+				char snip[240] = "none";
+				if (result != nil) {
+					if ([result respondsToSelector:sel_registerName("response")]) {
+						id hr = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+						if ([hr isKindOfClass:[NSHTTPURLResponse class]]) {
+							NSHTTPURLResponse *h = (NSHTTPURLResponse *)hr;
+							sc = (long)h.statusCode;
+							NSDictionary *rh = h.allHeaderFields;
+							for (NSString *rk in rh) {
+								if (![rk isKindOfClass:[NSString class]] || ![rh[rk] isKindOfClass:[NSString class]]) continue;
+								if ([rk caseInsensitiveCompare:@"Content-Type"] == NSOrderedSame && [(NSString *)rh[rk] UTF8String] != NULL)
+									ct = [(NSString *)rh[rk] UTF8String];
+								else if ([rk caseInsensitiveCompare:@"X-Apple-Action"] == NSOrderedSame && [(NSString *)rh[rk] UTF8String] != NULL)
+									act = [(NSString *)rh[rk] UTF8String];
+							}
+						}
+					}
+					if ([result respondsToSelector:sel_registerName("data")]) {
+						NSData *rd = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+						if ([rd isKindOfClass:[NSData class]]) {
+							rlen = (unsigned long)rd.length;
+							if (sc != 200 && rd.length > 0) {
+								const unsigned char *p = (const unsigned char *)rd.bytes;
+								size_t n = rd.length < 220u ? rd.length : 220u;
+								size_t o = 0u;
+								for (size_t i = 0u; i < n && o + 1u < sizeof(snip); i++) {
+									unsigned char c = p[i];
+									snip[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+								}
+								snip[o] = '\0';
+							}
+						}
+					}
+				}
+				long ecode = [error isKindOfClass:[NSError class]] ? (long)[(NSError *)error code] : 0L;
+				rw_log("redwood_store[appstored]: buyProduct RESP http=%ld bytes=%lu ct=%.40s action=%.24s err=%ld snip=%.200s\n",
+				    sc, rlen, ct, act, ecode, snip);
 			}
 			origDone(result, error);
 		};
@@ -5922,6 +6010,51 @@ rw_fix_icons_walk(id obj, int depth)
 		}
 	}
 	return changed;
+}
+
+static id (*orig_proto_decode_data)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_proto_decode_data(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
+{
+	if (g_is_appstored && [task isKindOfClass:[NSURLSessionTask class]]) {
+		NSURLSessionTask *st = (NSURLSessionTask *)task;
+		NSURL *u = st.originalRequest.URL != nil ? st.originalRequest.URL : st.currentRequest.URL;
+		NSString *host = u.host;
+		NSString *path = u.path;
+		if (host != nil && path != nil &&
+		    rw_dd_is_buy_host(host.UTF8String) && rw_dd_is_buy_product_path(path.UTF8String) &&
+		    [st.response isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSHTTPURLResponse *hr = (NSHTTPURLResponse *)st.response;
+			long sc = (long)hr.statusCode;
+			if (sc != 200) {
+				NSData *rd = [data isKindOfClass:[NSData class]] ? (NSData *)data : nil;
+				const char *ct = "none";
+				const char *act = "none";
+				NSDictionary *rh = hr.allHeaderFields;
+				for (NSString *rk in rh) {
+					if (![rk isKindOfClass:[NSString class]] || ![rh[rk] isKindOfClass:[NSString class]]) continue;
+					if ([rk caseInsensitiveCompare:@"Content-Type"] == NSOrderedSame && [(NSString *)rh[rk] UTF8String] != NULL)
+						ct = [(NSString *)rh[rk] UTF8String];
+					else if ([rk caseInsensitiveCompare:@"X-Apple-Action"] == NSOrderedSame && [(NSString *)rh[rk] UTF8String] != NULL)
+						act = [(NSString *)rh[rk] UTF8String];
+				}
+				char snip[280] = "none";
+				if (rd.length > 0) {
+					const unsigned char *p = (const unsigned char *)rd.bytes;
+					size_t n = rd.length < 260u ? rd.length : 260u;
+					size_t o = 0u;
+					for (size_t i = 0u; i < n && o + 1u < sizeof(snip); i++) {
+						unsigned char c = p[i];
+						snip[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+					}
+					snip[o] = '\0';
+				}
+				rw_log("redwood_store[appstored]: buyProduct DECODE http=%ld bytes=%lu ct=%.40s action=%.24s snip=%.250s\n",
+				    sc, (unsigned long)rd.length, ct, act, snip);
+			}
+		}
+	}
+	return orig_proto_decode_data != NULL ? orig_proto_decode_data(self, _cmd, data, task, error) : nil;
 }
 
 static id (*orig_result_data)(id, SEL);
@@ -6115,6 +6248,10 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
+		if (g_is_appstored) {
+			cnt += rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
+			    (IMP)hook_proto_decode_data, (IMP *)&orig_proto_decode_data) ? 1 : 0;
+		}
 		if (cnt > 0) {
 			done_ams = true;
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
@@ -10280,11 +10417,10 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	}
 	int one = 1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-		close(fd);
-		return nil;
-	}
+	struct timeval snd_tv = { 4, 0 };
+	struct timeval rcv_tv = { 15, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -10293,35 +10429,15 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	addr.sin_port = htons(conf->port);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	/* Blocking loopback connect avoids poll() (syscall 230), which accountsd Protobox denies. */
+	int rc;
+	do {
+		rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	} while (rc != 0 && errno == EINTR);
 	if (rc != 0) {
-		if (errno != EINPROGRESS) {
-			close(fd);
-			return nil;
-		}
-		struct pollfd pfd;
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		pfd.revents = 0;
-		int pr;
-		do {
-			pr = poll(&pfd, 1, 2000);
-		} while (pr < 0 && errno == EINTR);
-		int so_err = 0;
-		socklen_t so_len = sizeof(so_err);
-		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-			close(fd);
-			return nil;
-		}
-	}
-	if (fcntl(fd, F_SETFL, flags) != 0) {
 		close(fd);
 		return nil;
 	}
-	struct timeval snd_tv = { 4, 0 };
-	struct timeval rcv_tv = { 15, 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
 	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
 	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
