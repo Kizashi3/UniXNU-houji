@@ -24,6 +24,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <os/log.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -6012,6 +6013,117 @@ rw_fix_icons_walk(id obj, int depth)
 	return changed;
 }
 
+static bool
+rw_is_dummy_guid_str(const char *s)
+{
+	if (s == NULL || s[0] == '\0') {
+		return true;
+	}
+	bool all_f = true;
+	bool all_0 = true;
+	size_t n = 0u;
+	for (; s[n] != '\0'; n++) {
+		char c = s[n];
+		if (c == '-' || c == ':') continue;
+		if (c != 'f' && c != 'F') all_f = false;
+		if (c != '0') all_0 = false;
+	}
+	return n < 12u || all_f || all_0;
+}
+
+static id (*orig_ams_device_guid)(id, SEL);
+static id
+hook_ams_device_guid(id self, SEL _cmd)
+{
+	id orig = orig_ams_device_guid != NULL ? orig_ams_device_guid(self, _cmd) : nil;
+	if ([orig isKindOfClass:[NSString class]] && !rw_is_dummy_guid_str([(NSString *)orig UTF8String])) {
+		return orig;
+	}
+	static _Thread_local int t_in_guid_fetch = 0;
+	static NSString *s_fallback_guid = nil;
+	static pthread_mutex_t s_guid_mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&s_guid_mu);
+	if (s_fallback_guid == nil) {
+		char seed[64] = "houji-22G100-store-default";
+		/* Try reading persistent store_guid from local redwood_anisetted without recursion. */
+		if (t_in_guid_fetch == 0) {
+			NSString *baseStr = rw_anisette_configured_url();
+			if (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String)) {
+				NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
+				NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@/kbsync?dsid=1", trimmed]];
+				if (u != nil) {
+					t_in_guid_fetch++;
+					NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:u];
+					r.HTTPMethod = @"GET";
+					long st = 0;
+					NSData *d = rw_sync_http_request(rw_sapd_session(), r, 3, 4096u, &st, NULL);
+					t_in_guid_fetch--;
+					if (st == 200 && d != nil) {
+						id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+						if ([obj isKindOfClass:[NSDictionary class]] &&
+						    [obj[@"guid"] isKindOfClass:[NSString class]] &&
+						    [(NSString *)obj[@"guid"] UTF8String] != NULL &&
+						    !rw_is_dummy_guid_str([(NSString *)obj[@"guid"] UTF8String])) {
+							snprintf(seed, sizeof(seed), "houji-store-guid:%s", [(NSString *)obj[@"guid"] UTF8String]);
+						}
+					}
+				}
+			}
+		}
+		unsigned char dig[CC_SHA1_DIGEST_LENGTH];
+		CC_SHA1(seed, (CC_LONG)strlen(seed), dig);
+		char hex[41];
+		static const char kH[] = "0123456789abcdef";
+		for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) {
+			hex[i * 2] = kH[dig[i] >> 4];
+			hex[i * 2 + 1] = kH[dig[i] & 0x0f];
+		}
+		hex[40] = '\0';
+		s_fallback_guid = [[NSString alloc] initWithUTF8String:hex];
+		rw_log("redwood_store[%s]: AMSDevice.deviceGUID replaced dummy orig -> %.8s... (40 hex)\n",
+		    g_proc, hex);
+	}
+	NSString *ret = s_fallback_guid;
+	pthread_mutex_unlock(&s_guid_mu);
+	return ret != nil ? ret : orig;
+}
+
+static void (*orig_ams_sess_did_recv_data)(id, SEL, id, id, id);
+static void
+hook_ams_sess_did_recv_data(id self, SEL _cmd, id session, id dataTask, id data)
+{
+	if (g_is_appstored && [dataTask isKindOfClass:[NSURLSessionTask class]] &&
+	    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+		NSURLSessionTask *st = (NSURLSessionTask *)dataTask;
+		NSURL *u = st.originalRequest.URL != nil ? st.originalRequest.URL : st.currentRequest.URL;
+		NSString *host = u.host;
+		NSString *path = u.path;
+		if (host != nil && path != nil &&
+		    rw_dd_is_buy_host(host.UTF8String) && rw_dd_is_buy_product_path(path.UTF8String) &&
+		    [st.response isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSHTTPURLResponse *hr = (NSHTTPURLResponse *)st.response;
+			long sc = (long)hr.statusCode;
+			if (sc != 200) {
+				NSData *rd = (NSData *)data;
+				char snip[320] = "";
+				const unsigned char *p = (const unsigned char *)rd.bytes;
+				size_t n = rd.length < 300u ? rd.length : 300u;
+				size_t o = 0u;
+				for (size_t i = 0u; i < n && o + 1u < sizeof(snip); i++) {
+					unsigned char c = p[i];
+					snip[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+				}
+				snip[o] = '\0';
+				rw_log("redwood_store[appstored]: buyProduct WIRE_ERR http=%ld chunk=%lu body=%.300s\n",
+				    sc, (unsigned long)rd.length, snip);
+			}
+		}
+	}
+	if (orig_ams_sess_did_recv_data != NULL) {
+		orig_ams_sess_did_recv_data(self, _cmd, session, dataTask, data);
+	}
+}
+
 static id (*orig_proto_decode_data)(id, SEL, id, id, NSError *__autoreleasing *);
 static id
 hook_proto_decode_data(id self, SEL _cmd, id data, id task, NSError *__autoreleasing *error)
@@ -6251,7 +6363,11 @@ install_store_hooks(void)
 		if (g_is_appstored) {
 			cnt += rw_hook_method("AMSURLProtocolHandler", "decodeData:task:error:", false,
 			    (IMP)hook_proto_decode_data, (IMP *)&orig_proto_decode_data) ? 1 : 0;
+			cnt += rw_hook_method("AMSURLSession", "URLSession:dataTask:didReceiveData:", false,
+			    (IMP)hook_ams_sess_did_recv_data, (IMP *)&orig_ams_sess_did_recv_data) ? 1 : 0;
 		}
+		cnt += rw_hook_method("AMSDevice", "deviceGUID", true,
+		    (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
