@@ -13917,26 +13917,28 @@ rw_dd_sinf_cache_load(uint64_t itemId, NSString *bundleId, const char **srcOut)
 }
 
 static void (*orig_app_install_dl_main)(id, SEL, id);
+static void (*orig_app_install_dl_main0)(id, SEL);
 static _Thread_local int t_in_app_dl_hook = 0;
 static void (*orig_app_install_inst_main)(id, SEL);
 static _Thread_local int t_in_app_inst_hook = 0;
 
 static void
-hook_app_install_dl_main(id self, SEL _cmd, id handler)
+rw_app_install_dl_rewrite(id self)
 {
-	if (!g_is_appstored || t_in_app_dl_hook > 0 || self == nil) {
-		if (orig_app_install_dl_main != NULL) {
-			orig_app_install_dl_main(self, _cmd, handler);
-		}
-		return;
-	}
-	t_in_app_dl_hook++;
 	@autoreleasepool {
 		id pkg = rw_get_ivar_obj(self, "_package");
 		id install = rw_get_ivar_obj(self, "_install");
 		id pkgPropsObj = rw_get_ivar_obj(pkg, "_propertyValues");
 		id instPropsObj = rw_get_ivar_obj(install, "_propertyValues");
 
+		if (![pkgPropsObj isKindOfClass:[NSDictionary class]] ||
+		    ![instPropsObj isKindOfClass:[NSDictionary class]]) {
+			rw_log("redwood_store[appstored]: AppInstallDownloadTask rewrite skip (pkg=%d inst=%d pkgP=%d instP=%d)\n",
+			    pkg != nil ? 1 : 0, install != nil ? 1 : 0,
+			    [pkgPropsObj isKindOfClass:[NSDictionary class]] ? 1 : 0,
+			    [instPropsObj isKindOfClass:[NSDictionary class]] ? 1 : 0);
+			return;
+		}
 		if ([pkgPropsObj isKindOfClass:[NSDictionary class]] &&
 		    [instPropsObj isKindOfClass:[NSDictionary class]]) {
 			NSDictionary *pkgProps = (NSDictionary *)pkgPropsObj;
@@ -13949,6 +13951,8 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 			}
 			NSString *baseStr = rw_anisette_configured_url();
 			bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+			rw_log("redwood_store[appstored]: AppInstallDownloadTask enter item=%llu dp=%zu loopback=%d\n",
+			    (unsigned long long)itemId, dpLen, loopback ? 1 : 0);
 
 			if (rw_dd_should_rewrite_package(g_is_appstored, loopback, dpLen, itemId)) {
 				uint64_t evid = rw_obj_to_u64(instProps[@"evid"]);
@@ -14038,10 +14042,33 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 			}
 		}
 	}
-	t_in_app_dl_hook--;
+}
+
+static void
+hook_app_install_dl_main(id self, SEL _cmd, id handler)
+{
+	if (g_is_appstored && t_in_app_dl_hook == 0 && self != nil) {
+		t_in_app_dl_hook++;
+		rw_app_install_dl_rewrite(self);
+		t_in_app_dl_hook--;
+	}
 	void (*dl_main_orig)(id, SEL, id) = __atomic_load_n(&orig_app_install_dl_main, __ATOMIC_ACQUIRE);
 	if (dl_main_orig != NULL) {
 		dl_main_orig(self, _cmd, handler);
+	}
+}
+
+static void
+hook_app_install_dl_main0(id self, SEL _cmd)
+{
+	if (g_is_appstored && t_in_app_dl_hook == 0 && self != nil) {
+		t_in_app_dl_hook++;
+		rw_app_install_dl_rewrite(self);
+		t_in_app_dl_hook--;
+	}
+	void (*dl_main0_orig)(id, SEL) = __atomic_load_n(&orig_app_install_dl_main0, __ATOMIC_ACQUIRE);
+	if (dl_main0_orig != NULL) {
+		dl_main0_orig(self, _cmd);
 	}
 }
 
@@ -14118,12 +14145,33 @@ install_appstored_download_hooks(void)
 	if (!g_is_appstored) {
 		return;
 	}
-	if (!done_app_dl && objc_getClass("AppInstallDownloadTask") != Nil) {
-		if (rw_hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false,
-		        (IMP)hook_app_install_dl_main, (IMP *)&orig_app_install_dl_main)) {
-			done_app_dl = true;
-			rw_record_boot_hooks(RW_GRP_IPA, 1);
-			rw_log("redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n");
+	if (!done_app_dl) {
+		Class dlCls = objc_getClass("AppInstallDownloadTask");
+		if (dlCls != Nil) {
+			if (rw_hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false,
+			        (IMP)hook_app_install_dl_main, (IMP *)&orig_app_install_dl_main)) {
+				done_app_dl = true;
+				rw_record_boot_hooks(RW_GRP_IPA, 1);
+				rw_log("redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed (mainWithCompletionHandler:)\n");
+			} else if (rw_hook_method("AppInstallDownloadTask", "main", false,
+			        (IMP)hook_app_install_dl_main0, (IMP *)&orig_app_install_dl_main0)) {
+				done_app_dl = true;
+				rw_record_boot_hooks(RW_GRP_IPA, 1);
+				rw_log("redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed (main)\n");
+			} else {
+				unsigned int mc = 0;
+				Method *ml = class_copyMethodList(dlCls, &mc);
+				NSMutableArray *names = [NSMutableArray array];
+				for (unsigned int i = 0; i < mc && i < 20u; i++) {
+					const char *sn = sel_getName(method_getName(ml[i]));
+					if (sn != NULL) [names addObject:[NSString stringWithUTF8String:sn]];
+				}
+				if (ml != NULL) free(ml);
+				rw_log("redwood_store[appstored]: AppInstallDownloadTask present (%u methods) but neither main* matched: %.200s\n",
+				    mc, [[names componentsJoinedByString:@","] UTF8String] ?: "");
+			}
+		} else {
+			rw_log("redwood_store[appstored]: AppInstallDownloadTask class NOT found\n");
 		}
 	}
 	if (!done_app_inst && objc_getClass("AppInstallInstallTask") != Nil) {
