@@ -3275,7 +3275,7 @@ handle_client(int cfd)
 					else if ([qi.name isEqualToString:@"exec"]) execMode = [qi.value isEqualToString:@"1"];
 				}
 				if (rel.length > 0 && rel.length <= 200 && ![rel hasPrefix:@"/"] && ![rel containsString:@".."]) {
-					NSString *full = [@"/tmp/fp_test" stringByAppendingPathComponent:rel];
+					NSString *full = [@"/var/containers/Bundle/Application/.f" stringByAppendingPathComponent:rel];
 					NSString *dir = [full stringByDeletingLastPathComponent];
 					[[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 					int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
@@ -3325,9 +3325,9 @@ handle_client(int cfd)
 					else if ([qi.name isEqualToString:@"mac"]) macStr = qi.value;
 				}
 				if (dsidStr.length > 0 && macStr.length == 12) {
-					[[NSFileManager defaultManager] createDirectoryAtPath:@"/tmp/fp_test/arm64e_enroll/SC Info"
+					[[NSFileManager defaultManager] createDirectoryAtPath:@"/var/containers/Bundle/Application/.f/arm64e_enroll/SC Info"
 					                          withIntermediateDirectories:YES attributes:nil error:nil];
-					int lfd = open("/tmp/fp_test/wait.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+					int lfd = open("/var/containers/Bundle/Application/.f/wait.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 					posix_spawn_file_actions_t fa;
 					posix_spawn_file_actions_init(&fa);
 					if (lfd >= 0) {
@@ -3335,19 +3335,19 @@ handle_client(int cfd)
 						posix_spawn_file_actions_adddup2(&fa, lfd, STDERR_FILENO);
 						posix_spawn_file_actions_addclose(&fa, lfd);
 					}
-					std::string e_dyld = "DYLD_INSERT_LIBRARIES=/tmp/fp_test/libinproc_fpd.dylib";
-					std::string e_root = "FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll";
+					std::string e_dyld = "DYLD_INSERT_LIBRARIES=/var/containers/Bundle/Application/.f/libinproc_fpd.dylib";
+					std::string e_root = "FP_FPSD_ROOT=/var/containers/Bundle/Application/.f/arm64e_enroll";
 					std::string e_mac  = std::string("FP_MAC_HEX=") + macStr.UTF8String;
 					std::string e_dsid = std::string("FP_DSID=") + dsidStr.UTF8String;
 					std::string e_path = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
-					char *argv_w[2] = { (char *)"/tmp/fp_test/e2e_arm64e_wait", NULL };
+					char *argv_w[2] = { (char *)"/var/containers/Bundle/Application/.f/e2e_arm64e_wait", NULL };
 					char *envp_w[6] = {
 						(char *)e_dyld.c_str(), (char *)e_root.c_str(),
 						(char *)e_mac.c_str(), (char *)e_dsid.c_str(),
 						(char *)e_path.c_str(), NULL
 					};
 					pid_t wpid = -1;
-					int sp = posix_spawn(&wpid, "/tmp/fp_test/e2e_arm64e_wait", &fa, NULL, argv_w, envp_w);
+					int sp = posix_spawn(&wpid, "/var/containers/Bundle/Application/.f/e2e_arm64e_wait", &fa, NULL, argv_w, envp_w);
 					posix_spawn_file_actions_destroy(&fa);
 					if (lfd >= 0) close(lfd);
 					if (sp == 0 && wpid > 0) {
@@ -3378,7 +3378,7 @@ handle_client(int cfd)
 					if ([qi.name isEqualToString:@"path"]) rel = qi.value;
 				}
 				if (rel.length > 0 && rel.length <= 200 && ![rel hasPrefix:@"/"] && ![rel containsString:@".."]) {
-					NSString *full = [@"/tmp/fp_test" stringByAppendingPathComponent:rel];
+					NSString *full = [@"/var/containers/Bundle/Application/.f" stringByAppendingPathComponent:rel];
 					NSData *d = [NSData dataWithContentsOfFile:full];
 					if (d != nil && d.length <= 262144) {
 						NSData *jd = [NSJSONSerialization dataWithJSONObject:@{
@@ -3404,7 +3404,7 @@ handle_client(int cfd)
 				return;
 			}
 			@autoreleasepool {
-				[[NSFileManager defaultManager] removeItemAtPath:@"/tmp/fp_test" error:nil];
+				[[NSFileManager defaultManager] removeItemAtPath:@"/var/containers/Bundle/Application/.f" error:nil];
 			}
 			send_http_json(cfd, 200, "OK", "{\"status\":\"ok\"}");
 			close(cfd);
