@@ -105,7 +105,7 @@ rw_ani_oslog(const char *fmt, ...)
 
 /* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */
 #define RW_ANI_MAX_HDR_BYTES        4096u
-#define RW_ANI_MAX_BODY_BYTES       16384u
+#define RW_ANI_MAX_BODY_BYTES       (2u * 1024u * 1024u)
 #define RW_ANI_MAX_PROV_SESSIONS    16u
 #define RW_ANI_PROV_SESSION_TTL_SEC 120LL
 #define RW_ANI_MAX_MD_CACHE         16u
@@ -3253,6 +3253,160 @@ handle_client(int cfd)
 				}
 			}
 			send_http_json(cfd, http_code, http_code == 200 ? "OK" : (http_code == 400 ? "Bad Request" : "Internal Server Error"), out_json);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/enroll/stage")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			int http_code = 400;
+			std::string out_json = "{\"status\":\"error\",\"error\":\"bad_path\"}";
+			@autoreleasepool {
+				NSURLComponents *uc = [NSURLComponents componentsWithString:[NSString stringWithFormat:@"http://127.0.0.1%s", path]];
+				NSString *rel = nil;
+				BOOL append = NO;
+				BOOL execMode = NO;
+				for (NSURLQueryItem *qi in uc.queryItems) {
+					if ([qi.name isEqualToString:@"path"]) rel = qi.value;
+					else if ([qi.name isEqualToString:@"append"]) append = [qi.value isEqualToString:@"1"];
+					else if ([qi.name isEqualToString:@"exec"]) execMode = [qi.value isEqualToString:@"1"];
+				}
+				if (rel.length > 0 && rel.length <= 200 && ![rel hasPrefix:@"/"] && ![rel containsString:@".."]) {
+					NSString *full = [@"/tmp/fp_test" stringByAppendingPathComponent:rel];
+					NSString *dir = [full stringByDeletingLastPathComponent];
+					[[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+					int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+					mode_t mode = execMode ? 0755 : 0644;
+					int fd = open(full.UTF8String, flags, mode);
+					if (fd >= 0) {
+						size_t off = 0;
+						bool ok = true;
+						while (off < req_body.size()) {
+							ssize_t wn = write(fd, req_body.data() + off, req_body.size() - off);
+							if (wn <= 0) { ok = false; break; }
+							off += (size_t)wn;
+						}
+						if (execMode) (void)fchmod(fd, 0755);
+						close(fd);
+						if (ok) {
+							http_code = 200;
+							out_json = "{\"status\":\"ok\",\"bytes\":" + std::to_string(req_body.size()) + "}";
+						} else {
+							http_code = 500;
+							out_json = "{\"status\":\"error\",\"error\":\"write_failed\"}";
+						}
+					} else {
+						http_code = 500;
+						out_json = "{\"status\":\"error\",\"error\":\"open_failed\"}";
+					}
+				}
+			}
+			send_http_json(cfd, http_code, http_code == 200 ? "OK" : "Bad Request", out_json);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/enroll/start")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			int http_code = 400;
+			std::string out_json = "{\"status\":\"error\",\"error\":\"bad_params\"}";
+			@autoreleasepool {
+				NSURLComponents *uc = [NSURLComponents componentsWithString:[NSString stringWithFormat:@"http://127.0.0.1%s", path]];
+				NSString *dsidStr = nil;
+				NSString *macStr = nil;
+				for (NSURLQueryItem *qi in uc.queryItems) {
+					if ([qi.name isEqualToString:@"dsid"]) dsidStr = qi.value;
+					else if ([qi.name isEqualToString:@"mac"]) macStr = qi.value;
+				}
+				if (dsidStr.length > 0 && macStr.length == 12) {
+					[[NSFileManager defaultManager] createDirectoryAtPath:@"/tmp/fp_test/arm64e_enroll/SC Info"
+					                          withIntermediateDirectories:YES attributes:nil error:nil];
+					int lfd = open("/tmp/fp_test/wait.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+					posix_spawn_file_actions_t fa;
+					posix_spawn_file_actions_init(&fa);
+					if (lfd >= 0) {
+						posix_spawn_file_actions_adddup2(&fa, lfd, STDOUT_FILENO);
+						posix_spawn_file_actions_adddup2(&fa, lfd, STDERR_FILENO);
+						posix_spawn_file_actions_addclose(&fa, lfd);
+					}
+					std::string e_dyld = "DYLD_INSERT_LIBRARIES=/tmp/fp_test/libinproc_fpd.dylib";
+					std::string e_root = "FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll";
+					std::string e_mac  = std::string("FP_MAC_HEX=") + macStr.UTF8String;
+					std::string e_dsid = std::string("FP_DSID=") + dsidStr.UTF8String;
+					std::string e_path = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+					char *argv_w[2] = { (char *)"/tmp/fp_test/e2e_arm64e_wait", NULL };
+					char *envp_w[6] = {
+						(char *)e_dyld.c_str(), (char *)e_root.c_str(),
+						(char *)e_mac.c_str(), (char *)e_dsid.c_str(),
+						(char *)e_path.c_str(), NULL
+					};
+					pid_t wpid = -1;
+					int sp = posix_spawn(&wpid, "/tmp/fp_test/e2e_arm64e_wait", &fa, NULL, argv_w, envp_w);
+					posix_spawn_file_actions_destroy(&fa);
+					if (lfd >= 0) close(lfd);
+					if (sp == 0 && wpid > 0) {
+						http_code = 200;
+						out_json = "{\"status\":\"ok\",\"pid\":" + std::to_string((long)wpid) + "}";
+					} else {
+						http_code = 500;
+						out_json = "{\"status\":\"error\",\"spawn_rc\":" + std::to_string(sp) + "}";
+					}
+				}
+			}
+			send_http_json(cfd, http_code, http_code == 200 ? "OK" : "Bad Request", out_json);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/enroll/file")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			int http_code = 404;
+			std::string out_json = "{\"status\":\"error\",\"error\":\"not_found\"}";
+			@autoreleasepool {
+				NSURLComponents *uc = [NSURLComponents componentsWithString:[NSString stringWithFormat:@"http://127.0.0.1%s", path]];
+				NSString *rel = nil;
+				for (NSURLQueryItem *qi in uc.queryItems) {
+					if ([qi.name isEqualToString:@"path"]) rel = qi.value;
+				}
+				if (rel.length > 0 && rel.length <= 200 && ![rel hasPrefix:@"/"] && ![rel containsString:@".."]) {
+					NSString *full = [@"/tmp/fp_test" stringByAppendingPathComponent:rel];
+					NSData *d = [NSData dataWithContentsOfFile:full];
+					if (d != nil && d.length <= 262144) {
+						NSData *jd = [NSJSONSerialization dataWithJSONObject:@{
+							@"status": @"ok",
+							@"size": @(d.length),
+							@"data_b64": [d base64EncodedStringWithOptions:0] ?: @"",
+						} options:0 error:nil];
+						if (jd.length > 0) {
+							http_code = 200;
+							out_json.assign((const char *)jd.bytes, jd.length);
+						}
+					}
+				}
+			}
+			send_http_json(cfd, http_code, http_code == 200 ? "OK" : "Not Found", out_json);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/enroll/cleanup")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			@autoreleasepool {
+				[[NSFileManager defaultManager] removeItemAtPath:@"/tmp/fp_test" error:nil];
+			}
+			send_http_json(cfd, 200, "OK", "{\"status\":\"ok\"}");
 			close(cfd);
 			return;
 		}
