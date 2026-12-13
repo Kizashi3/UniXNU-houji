@@ -147,10 +147,17 @@ for lib in libmbedtls.a libmbedx509.a libmbedcrypto.a libeverest.a libp256m.a; d
   fi
 done
 
+"$WORK/ios-arm64e-clang" -Os -Wall -Wextra \
+  -Dmain=rw_fpdec_cli_main \
+  -I"$SRC_DIR" \
+  -c "$SRC_DIR/redwood_fpdec.c" \
+  -o "$WORK/redwood_fpdec.o"
+
 "$WORK/ios-arm64e-clang++" -std=c++20 -Os -fobjc-arc -Wall -Wextra \
   -DAPPLE_AUTH_STATIC_DEFINE \
   -I"$WORK/install-deps/include" \
   "$SRC_DIR/redwood_anisetted.mm" \
+  "$WORK/redwood_fpdec.o" \
   "$WORK/install-deps/lib/libapple_auth.a" \
   "${MBED_STATIC_LIBS[@]}" \
   -framework Foundation -framework Security \

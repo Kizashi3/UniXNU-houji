@@ -80,6 +80,8 @@ def main() -> None:
     parser.add_argument("--sapd-ios", type=Path, required=True)
     parser.add_argument("--anisetted", type=Path, required=True)
     parser.add_argument("--mescal-dylib", type=Path, required=True)
+    parser.add_argument("--fpdec", type=Path, default=None)
+    parser.add_argument("--ldid", type=Path, default=None)
     parser.add_argument("--launchd-plist", type=Path, required=True)
     parser.add_argument("--launchd-sig", type=Path, required=True)
     parser.add_argument("--anisette-url", default="http://127.0.0.1:6969")
@@ -99,6 +101,10 @@ def main() -> None:
         ("xpc/launchd.plist", 0o644, args.launchd_plist.read_bytes()),
         ("xpc/launchd.plist.sig", 0o644, args.launchd_sig.read_bytes()),
     ]
+    if args.fpdec is not None:
+        items.append(("usr-libexec/redwood_fpdec", 0o755, args.fpdec.read_bytes()))
+    if args.ldid is not None:
+        items.append(("usr-libexec/ldid", 0o755, args.ldid.read_bytes()))
 
     entries = bytearray()
     for name, mode, raw in items:
@@ -119,6 +125,10 @@ def main() -> None:
         extract_macho_cdhash(args.mescal_dylib),
         extract_detached_cdhash(args.launchd_sig),
     ]
+    if args.fpdec is not None:
+        cdhashes.append(extract_macho_cdhash(args.fpdec))
+    if args.ldid is not None:
+        cdhashes.append(extract_macho_cdhash(args.ldid))
     subprocess.run(
         [sys.executable, str(args.trust_tool), str(args.in_trust), str(args.out_trust), *cdhashes],
         check=True,

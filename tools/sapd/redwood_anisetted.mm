@@ -476,8 +476,8 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 /* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
 #define RW_FPDEC_CRED_DIR_DEFAULT    "/private/var/hakios/fairplay"
 #define RW_FPDEC_APPS_ROOT_DEFAULT   "/private/var/containers/Bundle/Application"
-#define RW_FPDEC_BIN_DEFAULT         "/usr/libexec/redwood_fpdec"
-#define RW_FPDEC_LDID_DEFAULT        "/var/jb/usr/bin/ldid"
+#define RW_FPDEC_BIN_DEFAULT         "/usr/libexec/redwood_anisetted"
+#define RW_FPDEC_LDID_DEFAULT        "/usr/libexec/ldid"
 #define RW_FPDEC_LOG_PATH_DEFAULT    "/var/log/redwood_fpdec.log"
 #define RW_FPDEC_DEBOUNCE_MS         1500u
 #define RW_FPDEC_MAX_DEBOUNCE_MS     10000u
@@ -2580,8 +2580,9 @@ struct FairPlayAutoDecrypt {
 	}
 
 	std::string run_scan_sync(const char *trigger) {
-		char *argv_scan[10] = {
+		char *argv_scan[11] = {
 			(char *)fpdec_bin.c_str(),
+			(char *)"--fpdec",
 			(char *)"--scan-installed",
 			(char *)"--apps-root", (char *)apps_root.c_str(),
 			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
@@ -2610,8 +2611,9 @@ struct FairPlayAutoDecrypt {
 		if (strncmp(bun_real, root_real, rlen) != 0 || bun_real[rlen] != '/') {
 			return "{\"status\":\"error\",\"error\":\"bundle_outside_root\"}";
 		}
-		char *argv_bun[10] = {
+		char *argv_bun[11] = {
 			(char *)fpdec_bin.c_str(),
+			(char *)"--fpdec",
 			(char *)"--bundle",   bun_real,
 			(char *)"--cred-dir", (char *)cred_dir.c_str(),
 			(char *)"--resign",   (char *)ldid_bin.c_str(),
@@ -3163,6 +3165,97 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+		if (path_is_endpoint(path, "/v1/fairplay/sinf")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string resp_json = "{\"status\":\"ok\",\"sinfs\":[]}";
+			@autoreleasepool {
+				NSFileManager *fm = [NSFileManager defaultManager];
+				NSString *root = [NSString stringWithUTF8String:g_fpdec.apps_root.c_str()];
+				NSMutableArray *arr = [NSMutableArray array];
+				for (NSString *uuid in ([fm contentsOfDirectoryAtPath:root error:nil] ?: @[])) {
+					NSString *udir = [root stringByAppendingPathComponent:uuid];
+					for (NSString *item in ([fm contentsOfDirectoryAtPath:udir error:nil] ?: @[])) {
+						if (![item hasSuffix:@".app"]) continue;
+						NSString *scDir = [[udir stringByAppendingPathComponent:item] stringByAppendingPathComponent:@"SC_Info"];
+						for (NSString *sf in ([fm contentsOfDirectoryAtPath:scDir error:nil] ?: @[])) {
+							if (![sf hasSuffix:@".sinf"]) continue;
+							NSString *sp = [scDir stringByAppendingPathComponent:sf];
+							NSData *sd = [NSData dataWithContentsOfFile:sp];
+							if (sd.length > 0 && sd.length <= 65536) {
+								[arr addObject:@{
+									@"app": item,
+									@"file": sf,
+									@"path": sp,
+									@"size": @(sd.length),
+									@"sinf_b64": [sd base64EncodedStringWithOptions:0] ?: @"",
+								}];
+							}
+						}
+					}
+				}
+				NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"status": @"ok", @"sinfs": arr} options:0 error:nil];
+				if (jd.length > 0) {
+					resp_json.assign((const char *)jd.bytes, jd.length);
+				}
+			}
+			send_http_json(cfd, 200, "OK", resp_json);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/credential")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string out_json = "{\"status\":\"error\",\"error\":\"bad_request\"}";
+			int http_code = 400;
+			@autoreleasepool {
+				NSData *bd = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+				id obj = [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil];
+				if ([obj isKindOfClass:[NSDictionary class]]) {
+					NSString *name = obj[@"name"];
+					NSString *b64 = obj[@"data_b64"];
+					if ([name isKindOfClass:[NSString class]] && [b64 isKindOfClass:[NSString class]] &&
+					    name.length > 0 && name.length <= 64 &&
+					    ![name containsString:@"/"] && ![name containsString:@".."] &&
+					    rw_fpdec_is_cred_filename(name.UTF8String)) {
+						NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+						if (raw.length == 16) {
+							NSString *cdir = [NSString stringWithUTF8String:g_fpdec.cred_dir.c_str()];
+							[[NSFileManager defaultManager] createDirectoryAtPath:cdir
+							    withIntermediateDirectories:YES
+							                     attributes:@{NSFilePosixPermissions: @(0700)}
+							                          error:nil];
+							NSString *dst = [cdir stringByAppendingPathComponent:name];
+							int fd = open(dst.UTF8String, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+							if (fd >= 0) {
+								ssize_t wn = write(fd, raw.bytes, raw.length);
+								(void)fchmod(fd, 0600);
+								close(fd);
+								if (wn == 16) {
+									http_code = 200;
+									out_json = g_fpdec.run_scan_sync("cred_upload");
+								} else {
+									http_code = 500;
+									out_json = "{\"status\":\"error\",\"error\":\"write_failed\"}";
+								}
+							} else {
+								http_code = 500;
+								out_json = "{\"status\":\"error\",\"error\":\"open_failed\"}";
+							}
+						}
+					}
+				}
+			}
+			send_http_json(cfd, http_code, http_code == 200 ? "OK" : (http_code == 400 ? "Bad Request" : "Internal Server Error"), out_json);
+			close(cfd);
+			return;
+		}
 		if (strcmp(path, "/shutdown") == 0) {
 			/* Security gate: only honor loopback /shutdown after anisette_url.txt has been removed */
 			if (g_state.state_dir == RW_ANI_DEFAULT_STATE_DIR &&
@@ -3342,9 +3435,15 @@ handle_client(int cfd)
 	}
 }
 
+extern "C" int rw_fpdec_cli_main(int argc, char **argv);
+
 int
 main(int argc, char **argv)
 {
+	if (argc >= 2 && strcmp(argv[1], "--fpdec") == 0) {
+		argv[1] = argv[0];
+		return rw_fpdec_cli_main(argc - 1, argv + 1);
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
