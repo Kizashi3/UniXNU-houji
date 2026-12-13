@@ -5574,44 +5574,8 @@ hook_ams_encode_purchase(id self, SEL _cmd)
 		if ([info respondsToSelector:bpSel]) {
 			has_bp = (((id (*)(id, SEL))objc_msgSend)(info, bpSel) != nil) ? 1 : 0;
 		}
-		/* v58-wave12: Mirror 23G90 appstored universal-variant path ("Requesting universal variant,
-		 * not adding thinning headers") BEFORE AMSMescal signs the native buyProduct request. */
-		NSString *baseStr = g_is_appstored ? rw_anisette_configured_url() : nil;
-		bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
-		SEL ahSel = sel_registerName("additionalHeaders");
-		SEL setAhSel = sel_registerName("setAdditionalHeaders:");
-		if (loopback && [info respondsToSelector:ahSel] && [info respondsToSelector:setAhSel]) {
-			id ahObj = ((id (*)(id, SEL))objc_msgSend)(info, ahSel);
-			if ([ahObj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)ahObj count] > 0) {
-				NSDictionary *ah = (NSDictionary *)ahObj;
-				NSMutableDictionary *cleanAh = [NSMutableDictionary dictionaryWithCapacity:ah.count];
-				char strippedNames[128] = "";
-				size_t spos = 0u;
-				for (id k in ah) {
-					if ([k isKindOfClass:[NSString class]] &&
-					    rw_dd_is_thinning_header([(NSString *)k UTF8String])) {
-						char kn[64];
-						if (rw_dd_sanitize_key_name([(NSString *)k UTF8String], kn, sizeof(kn))) {
-							size_t kl = strlen(kn);
-							if (spos + kl + 2u < sizeof(strippedNames)) {
-								if (spos > 0u) strippedNames[spos++] = ',';
-								memcpy(strippedNames + spos, kn, kl);
-								spos += kl;
-								strippedNames[spos] = '\0';
-							}
-						}
-						stripped_thin++;
-						continue;
-					}
-					cleanAh[k] = ah[k];
-				}
-				if (stripped_thin > 0) {
-					((void (*)(id, SEL, id))objc_msgSend)(info, setAhSel, cleanAh);
-					rw_log("redwood_store[%s]: AMSPurchaseRequestEncoder stripped thinning headers (%d: %s)\n",
-					    g_proc, stripped_thin, strippedNames[0] ? strippedNames : "unknown");
-				}
-			}
-		}
+		/* v10(ios18): Keep X-Apple-TA-Device intact on native 22G100 buyProduct (AppInstallDownloadTask handles Variant B rewrite). */
+		(void)stripped_thin;
 	}
 	rw_log("redwood_store[%s]: AMSPurchaseRequestEncoder encodeRequest acct=%d free=%d bp=%d thin_strip=%d\n",
 	    g_proc, has_acct, is_free, has_bp, stripped_thin);
@@ -5882,6 +5846,55 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 				long ecode = [error isKindOfClass:[NSError class]] ? (long)[(NSError *)error code] : 0L;
 				rw_log("redwood_store[appstored]: buyProduct RESP http=%ld bytes=%lu ct=%.40s action=%.24s err=%ld snip=%.200s\n",
 				    sc, rlen, ct, act, ecode, snip);
+				static uint32_t g_buy_probe_cnt = 0;
+				if (ecode == 301L && [req isKindOfClass:[NSURLRequest class]] &&
+				    __atomic_fetch_add(&g_buy_probe_cnt, 1, __ATOMIC_RELAXED) < 2u) {
+					NSURLRequest *reqCopy = [(NSURLRequest *)req copy];
+					dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+						@autoreleasepool {
+							long pst = 0;
+							NSData *pd = rw_sync_http_request(rw_sapd_session(), reqCopy, 10, 65536u, &pst, NULL);
+							char psnip[320] = "empty";
+							if (pd.length > 0) {
+								const unsigned char *p = (const unsigned char *)pd.bytes;
+								size_t n = pd.length < 300u ? pd.length : 300u;
+								size_t o = 0u;
+								for (size_t i = 0u; i < n && o + 1u < sizeof(psnip); i++) {
+									unsigned char c = p[i];
+									psnip[o++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+								}
+								psnip[o] = '\0';
+							}
+							rw_log("redwood_store[appstored]: buyProduct PROBE1 http=%ld bytes=%lu body=%.300s\n",
+							    pst, (unsigned long)pd.length, psnip);
+							NSData *rb = reqCopy.HTTPBody;
+							if (pst != 200 && rb.length > 0) {
+								unsigned char sha[CC_SHA1_DIGEST_LENGTH];
+								CC_SHA1(rb.bytes, (CC_LONG)rb.length, sha);
+								NSData *sig = rw_sapd_sign([NSData dataWithBytes:sha length:sizeof(sha)]);
+								if (sig.length > 0) {
+									NSMutableURLRequest *mreq = [reqCopy mutableCopy];
+									[mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-Apple-ActionSignature"];
+									long pst2 = 0;
+									NSData *pd2 = rw_sync_http_request(rw_sapd_session(), mreq, 10, 65536u, &pst2, NULL);
+									char psnip2[320] = "empty";
+									if (pd2.length > 0) {
+										const unsigned char *p2 = (const unsigned char *)pd2.bytes;
+										size_t n2 = pd2.length < 300u ? pd2.length : 300u;
+										size_t o2 = 0u;
+										for (size_t i = 0u; i < n2 && o2 + 1u < sizeof(psnip2); i++) {
+											unsigned char c = p2[i];
+											psnip2[o2++] = (c >= 0x20u && c < 0x7fu) ? (char)c : ' ';
+										}
+										psnip2[o2] = '\0';
+									}
+									rw_log("redwood_store[appstored]: buyProduct PROBE2_SIG http=%ld bytes=%lu body=%.300s\n",
+									    pst2, (unsigned long)pd2.length, psnip2);
+								}
+							}
+						}
+					});
+				}
 			}
 			origDone(result, error);
 		};
