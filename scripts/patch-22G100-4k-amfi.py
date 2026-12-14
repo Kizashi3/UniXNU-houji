@@ -61,8 +61,25 @@ def main():
             f"{[hex(x) for x in got]} != {[hex(x) for x in EXPECTED_SEQ]}"
         )
     struct.pack_into("<I", data, seq_off + 28, NOP)
-    open(args.output, "wb").write(data)
     print(f"Patched AMFI 4K stack guard at {hex(PATCH_VA)} (off {hex(seq_off+28)}): 0x54000243 -> NOP")
+
+    # Also apply 8-byte AMFI CoreTrust patch for ldid-resigned App Store binaries:
+    # 0xfffffff0091b59b8: mov w1, #0xa (0x52800141) -> mov w1, #0x4 (0x52800081, CS_VALIDATION_CATEGORY_APP_STORE)
+    # 0xfffffff0091b59c0: mov w23, #0x1 (0x52800037) -> mov w23, #0x0 (0x52800017)
+    AMFICT_VA = 0xfffffff0091b59b8
+    ct_off = va_to_off(data, AMFICT_VA - 8)
+    ct_orig = bytes.fromhex("42302b91e0031caa410180521cf6ff9737008052fb4740f9730300b4f6031baa")
+    ct_pat  = bytes.fromhex("42302b91e0031caa810080521cf6ff9717008052fb4740f9730300b4f6031baa")
+    cur_ct = bytes(data[ct_off:ct_off + 32])
+    if cur_ct == ct_pat:
+        print("AMFI CoreTrust 8-byte patch already applied.")
+    elif cur_ct == ct_orig:
+        data[ct_off:ct_off + 32] = ct_pat
+        print(f"Patched AMFI CoreTrust at {hex(AMFICT_VA)} (off {hex(ct_off+8)}): w1=#0x4, w23=#0x0")
+    else:
+        raise RuntimeError(f"Unexpected AMFI CoreTrust sequence at {hex(AMFICT_VA-8)}: {cur_ct.hex()}")
+
+    open(args.output, "wb").write(data)
 
 if __name__ == "__main__":
     main()
