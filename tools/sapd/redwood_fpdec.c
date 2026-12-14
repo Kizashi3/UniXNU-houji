@@ -2838,9 +2838,49 @@ rw_fpdec_stamp_cd_teamid_file(const char *macho_path, const char *teamid)
 		close(fd);
 		return RW_FPDEC_ERR_IO;
 	}
+	uint32_t magic_be = rd_be32(mh + 0u);
+	if (magic_be == 0xCAFEBABEu || magic_be == 0xCAFEBABFu) {
+		/* Universal/FAT Mach-O: thin in-place to the running arm64e/arm64 slice
+		 * so TeamID can be stamped cleanly into its CodeDirectory. */
+		rw_fpdec_macho_t fat_m;
+		if (parse_macho_common(read_from_fd_cb, &fd, file_size, &fat_m) == RW_FPDEC_OK &&
+		    fat_m.slice_count > 0u) {
+			const rw_fpdec_slice_t *best = NULL;
+			for (size_t si = 0u; si < fat_m.slice_count; si++) {
+				if (fat_m.slices[si].cpu_type == RW_FPDEC_CPU_TYPE_ARM64) {
+					if (best == NULL || ((fat_m.slices[si].cpu_subtype & 0x00ffffffu) == 2u)) {
+						best = &fat_m.slices[si];
+					}
+				}
+			}
+			if (best != NULL && best->slice_size >= 4096ULL &&
+			    best->slice_offset + best->slice_size <= file_size) {
+				uint8_t *copy_buf = (uint8_t *)malloc(65536u);
+				if (copy_buf == NULL) { close(fd); return RW_FPDEC_ERR_OOM; }
+				uint64_t rem = best->slice_size, done_b = 0ULL;
+				bool ok = true;
+				while (rem > 0ULL) {
+					size_t chunk = (rem > 65536ULL) ? 65536u : (size_t)rem;
+					if (read_all_at(fd, copy_buf, chunk, best->slice_offset + done_b) != 0 ||
+					    write_all_at(fd, copy_buf, chunk, done_b) != 0) {
+						ok = false; break;
+					}
+					done_b += chunk; rem -= chunk;
+				}
+				free(copy_buf);
+				if (!ok || ftruncate(fd, (off_t)best->slice_size) != 0) {
+					close(fd); return RW_FPDEC_ERR_IO;
+				}
+				file_size = best->slice_size;
+				if (read_all_at(fd, mh, sizeof(mh), 0ULL) != 0) {
+					close(fd); return RW_FPDEC_ERR_IO;
+				}
+			}
+		}
+	}
 	if (rd_le32(mh + 0u) != 0xFEEDFACFu || rd_le32(mh + 4u) != RW_FPDEC_CPU_TYPE_ARM64) {
 		close(fd);
-		return RW_FPDEC_OK; /* FAT or non-arm64 thin: leave valid ldid sig untouched */
+		return RW_FPDEC_OK; /* Non-arm64 thin: leave valid ldid sig untouched */
 	}
 	uint32_t ncmds = rd_le32(mh + 16u);
 	uint32_t sizeofcmds = rd_le32(mh + 20u);
@@ -4195,6 +4235,49 @@ discover_bundle_targets(const char *bundle_path, char root_real[PATH_MAX], targe
 }
 
 static rw_fpdec_err_t
+rw_fpdec_repair_teamid_atomic(const char *bin_path, const char *ldid_path, const char *teamid)
+{
+	if (bin_path == NULL || !rw_fpdec_teamid_is_valid(teamid)) return RW_FPDEC_ERR_INVALID_ARG;
+	int sfd = open_retry(bin_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (sfd < 0) return RW_FPDEC_ERR_IO;
+	struct stat st;
+	if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) {
+		close(sfd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	char tmp_path[PATH_MAX];
+	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.fpdec.tid.%d", bin_path, (int)getpid());
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) { close(sfd); return RW_FPDEC_ERR_BOUNDS; }
+	(void)unlink(tmp_path);
+	int dfd = open_retry(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (dfd < 0) { close(sfd); return RW_FPDEC_ERR_IO; }
+	uint8_t *buf = (uint8_t *)malloc(65536u);
+	if (buf == NULL) { close(dfd); close(sfd); (void)unlink(tmp_path); return RW_FPDEC_ERR_OOM; }
+	uint64_t rem = (uint64_t)st.st_size, off = 0ULL;
+	bool ok = true;
+	while (rem > 0ULL) {
+		size_t chunk = (rem > 65536ULL) ? 65536u : (size_t)rem;
+		if (read_all_at(sfd, buf, chunk, off) != 0 || write_all_at(dfd, buf, chunk, off) != 0) {
+			ok = false; break;
+		}
+		off += chunk; rem -= chunk;
+	}
+	free(buf);
+	close(dfd);
+	close(sfd);
+	if (!ok) { (void)unlink(tmp_path); return RW_FPDEC_ERR_IO; }
+
+	/* Re-sign via ldid (preserving entitlements & identifier) then stamp bundle TeamID. */
+	rw_fpdec_err_t rerr = resign_preserving_entitlements(ldid_path, bin_path, tmp_path);
+	if (rerr != RW_FPDEC_OK) { (void)unlink(tmp_path); return rerr; }
+	rerr = rw_fpdec_stamp_cd_teamid_file(tmp_path, teamid);
+	if (rerr != RW_FPDEC_OK) { (void)unlink(tmp_path); return rerr; }
+	(void)chmod(tmp_path, st.st_mode & 07777u);
+	if (rename(tmp_path, bin_path) != 0) { (void)unlink(tmp_path); return RW_FPDEC_ERR_IO; }
+	return RW_FPDEC_OK;
+}
+
+static rw_fpdec_err_t
 process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cred_count,
     const char *ldid_path, bool dry_run, rw_fpdec_backend_t backend, rw_fpdec_stats_t *stats,
     bool emit_items_json, bool *first_item_flag)
@@ -4211,6 +4294,22 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 	stats->bundles_scanned++;
 	bool any_decrypted_in_bundle = false;
 	rw_fpdec_err_t worst_err = RW_FPDEC_OK;
+
+	/* Resolve the bundle's authoritative TeamID from the main executable (first target)
+	 * so embedded frameworks/dylibs always match the host process TeamID for dyld. */
+	char bundle_teamid[RW_FPDEC_MAX_TEAMID_BYTES];
+	bundle_teamid[0] = '\0';
+	for (size_t ti = 0u; ti < tl.count && bundle_teamid[0] == '\0'; ti++) {
+		int tfd = open_retry(tl.items[ti].bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+		if (tfd >= 0) {
+			struct stat tst;
+			if (fstat(tfd, &tst) == 0 && S_ISREG(tst.st_mode) && tst.st_size >= 32) {
+				(void)rw_fpdec_extract_cd_teamid_fd(tfd, (uint64_t)tst.st_size,
+				    bundle_teamid, sizeof(bundle_teamid));
+			}
+			close(tfd);
+		}
+	}
 
 	for (size_t i = 0u; i < tl.count; i++) {
 		const bundle_target_t *t = &tl.items[i];
@@ -4234,6 +4333,24 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 			continue;
 		}
 		if (macho.encrypted_count == 0u) {
+			if (!dry_run && bundle_teamid[0] != '\0' && ldid_path != NULL && ldid_path[0] != '\0') {
+				char cur_tid[RW_FPDEC_MAX_TEAMID_BYTES];
+				cur_tid[0] = '\0';
+				int cfd = open_retry(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+				if (cfd >= 0) {
+					struct stat cst;
+					if (fstat(cfd, &cst) == 0 && S_ISREG(cst.st_mode) && cst.st_size >= 32) {
+						(void)rw_fpdec_extract_cd_teamid_fd(cfd, (uint64_t)cst.st_size,
+						    cur_tid, sizeof(cur_tid));
+					}
+					close(cfd);
+				}
+				if (strcmp(cur_tid, bundle_teamid) != 0) {
+					if (rw_fpdec_repair_teamid_atomic(t->bin_path, ldid_path, bundle_teamid) == RW_FPDEC_OK) {
+						any_decrypted_in_bundle = true;
+					}
+				}
+			}
 			stats->binaries_already_clear++;
 			continue;
 		}
@@ -4290,6 +4407,22 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 		if (*rel_bin == '/') rel_bin++;
 
 		if (derr == RW_FPDEC_OK) {
+			if (!dry_run && bundle_teamid[0] != '\0' && ldid_path != NULL && ldid_path[0] != '\0') {
+				char post_tid[RW_FPDEC_MAX_TEAMID_BYTES];
+				post_tid[0] = '\0';
+				int pfd = open_retry(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+				if (pfd >= 0) {
+					struct stat pst;
+					if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size >= 32) {
+						(void)rw_fpdec_extract_cd_teamid_fd(pfd, (uint64_t)pst.st_size,
+						    post_tid, sizeof(post_tid));
+					}
+					close(pfd);
+				}
+				if (strcmp(post_tid, bundle_teamid) != 0) {
+					(void)rw_fpdec_repair_teamid_atomic(t->bin_path, ldid_path, bundle_teamid);
+				}
+			}
 			stats->binaries_decrypted++;
 			stats->pages_decrypted += pages;
 			any_decrypted_in_bundle = true;
