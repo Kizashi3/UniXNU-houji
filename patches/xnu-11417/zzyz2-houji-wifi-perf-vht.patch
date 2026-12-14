@@ -1,5 +1,5 @@
---- a/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 20:13:11
+--- a/iokit/Kernel/arm/houji_wifi_network.h
++++ b/iokit/Kernel/arm/houji_wifi_network.h
 @@ -33,7 +33,7 @@
      unsigned active_policy;
      uint32_t tx_kbps;unsigned tx_rate_valid;
@@ -9,9 +9,9 @@
  #define GWN_FRAME_BYTES 1518u
  struct gwn_packet {size_t bytes;uint8_t data[GWN_FRAME_BYTES];};
  struct gwn_queue {unsigned head,tail,count;struct gwn_packet packets[GWN_QUEUE_COUNT];};
---- a/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 20:13:11
-@@ -73,7 +73,7 @@
+--- a/iokit/Kernel/arm/houji_wifi_dp.h
++++ b/iokit/Kernel/arm/houji_wifi_dp.h
+@@ -73,13 +73,16 @@
  struct gwd_state {
      unsigned prepared,active,quarantine,error,stage,endpoint,max_message,connecting,version,seq;
      unsigned peer_selected,peer_mapped,peer_id,vdev,pmac,pdev,ast_index,ast_hash,encrypted,authorized,queues;
@@ -20,7 +20,16 @@
      /* First rejected REO completion, kept for the diagnostic report. */
      uint32_t rx_fail_hi,rx_fail_lo;
      uint32_t rx_fail_off;unsigned diag;
-@@ -111,10 +111,14 @@
+     unsigned fail_ring,fail_site,fail_head,fail_tail,fail_logged;uint32_t fail_words;
+     /* Bit per gwd_rx_msdu rejection reason, reported by the probe. */
+     unsigned rx_drop_mask;
++    unsigned drop_t0,drop_t144,drop_crypto,drop_other,rx_link_calls,cur_rx_path;
++    unsigned drop_log_count,drop_log_printed;
++    struct { uint32_t reason,slot,msdu,p0,p144,len,decap,done,err,mpdu,e0,e1,e2,e3,path; } drop_log[16];
+     unsigned rx_data_seen,rx_data_protected,rx_error_ring_packets;
+     uint32_t rx_error_ring_last,rx_crypto_reject;
+     unsigned peer_maps,peer_unmaps,last_htt_type;
+@@ -111,10 +114,14 @@
       * ath12k_legacy_rates. CCK codes 4..6 select the short preamble. */
      static const uint16_t ofdm[8]={48000,24000,12000,6000,54000,36000,18000,9000};
      static const uint16_t cck[7]={11000,5500,2000,1000,11000,5500,2000};
@@ -39,7 +48,7 @@
  }
  static inline void gwd_rate_observe(struct gwd_rate_sample *sample,const struct gwd_io *io,
                                     uint32_t raw,unsigned packet_type,unsigned code,unsigned bw) {
-@@ -333,20 +337,27 @@
+@@ -333,20 +340,27 @@
      }
      return 0;
  }
@@ -75,7 +84,38 @@
  static inline int gwd_start(struct gwd_state *s,const struct gwd_io *io) {
      GWD_REPORT_STAGE(440,0);
      if(!s || !gwd_valid(io) || !s->prepared || !s->endpoint || s->error || s->active)return GWD_ARGUMENT;
-@@ -496,13 +507,13 @@
+@@ -468,11 +482,25 @@
+     const uint8_t *p=io->memory+offset;unsigned pad=(gwq_u16(p+50)>>10)&3;
+     unsigned reported=gwq_u32(p+80)&0x3fff,decap=(gwq_u32(p+84)>>8)&3;
+     uint32_t errors=gwq_u32(p+128),done=gwq_u32(p+132),mpdu=gwq_u32(p+196);
+-    if(((gwq_u32(p)>>1)&0x1ff)!=197){s->rx_drop_mask|=1u<<3;return 0;}
+-    if(((gwq_u32(p+144)>>1)&0x1ff)!=194){s->rx_drop_mask|=1u<<4;return 0;}
+-    if(!(done&0x80000000)){s->rx_drop_mask|=1u<<5;return 0;}
+-    if(errors&0xfcc31380u){s->rx_drop_mask|=1u<<6;return 0;}
+-    if(decap!=2){s->rx_drop_mask|=1u<<7;return 0;}
++    unsigned drop_reason=0;
++    if(((gwq_u32(p)>>1)&0x1ff)!=197){s->rx_drop_mask|=1u<<3;s->drop_t0++;drop_reason=3;}
++    else if(((gwq_u32(p+144)>>1)&0x1ff)!=194){s->rx_drop_mask|=1u<<4;s->drop_t144++;drop_reason=4;}
++    else if(!(done&0x80000000)){s->rx_drop_mask|=1u<<5;s->drop_other++;drop_reason=5;}
++    else if(errors&0xfcc31380u){s->rx_drop_mask|=1u<<6;s->drop_other++;drop_reason=6;}
++    else if(decap!=2){s->rx_drop_mask|=1u<<7;s->drop_other++;drop_reason=7;}
++    if(drop_reason) {
++        if(s->drop_log_count<16u) {
++            unsigned di=s->drop_log_count++;
++            s->drop_log[di].reason=drop_reason;s->drop_log[di].slot=slot;s->drop_log[di].msdu=msdu;
++            s->drop_log[di].p0=gwq_u32(p);s->drop_log[di].p144=gwq_u32(p+144);
++            s->drop_log[di].len=reported;s->drop_log[di].decap=decap;s->drop_log[di].done=done;
++            s->drop_log[di].err=errors;s->drop_log[di].mpdu=mpdu;
++            s->drop_log[di].e0=gwq_u32(p+272);s->drop_log[di].e1=gwq_u32(p+276);
++            s->drop_log[di].e2=gwq_u32(p+280);s->drop_log[di].e3=gwq_u32(p+284);
++            s->drop_log[di].path=s->cur_rx_path;
++        }
++        return 0;
++    }
+     unsigned length=reported;
+     if(length<14||length>1518||length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad){s->rx_drop_mask|=1u<<8;return 0;}
+     const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;int eapol=frame[12]==0x88 && frame[13]==0x8e;
+@@ -496,13 +524,13 @@
          if(!(mpdu&(1u<<7)))tid=16;
          uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
          if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
@@ -84,15 +124,24 @@
              s->rx_crypto_reject=((mpdu>>9)&1)|(((gwq_u32(p+180)>>2)&15)<<4)|
                  (((done>>10)&7)<<8)|(key<<12)|((unsigned)!!s->key_valid[key]<<16)|
 -                ((unsigned)(pn<=s->pn[key][tid])<<17);
+-            s->rx_drop_mask|=1u<<15;return 0;
 +                ((unsigned)(pn+64ULL<s->pn[key][tid])<<17);
-             s->rx_drop_mask|=1u<<15;return 0;
++            s->rx_drop_mask|=1u<<15;s->drop_crypto++;return 0;
          }
 -        s->pn[key][tid]=pn;
 +        if(pn>s->pn[key][tid])s->pn[key][tid]=pn;
      } else if(s->encrypted && !eapol){s->rx_drop_mask|=1u<<9;return 0;}
      uint32_t rate=gwq_u32(p+96); /* WCN7850 MSDU_END.info12, not PPDU timestamp */
      if(io->receive(io->context,frame,length))return 0;
-@@ -529,7 +540,7 @@
+@@ -516,6 +544,7 @@
+     uint64_t first=io->dma+GWD_LINK_DESC,limit=first+(uint64_t)GWD_LINK_ENTRIES*128;
+     s->rx_fail_off=(uint32_t)(address-io->dma);
+     if(address<first || address+128>limit || (address&127)){s->diag=1;return gwd_fail(s,GWD_COOKIE);}
++    s->rx_link_calls++;s->cur_rx_path=1;
+     size_t offset=GWD_LINK_DESC+(size_t)(address-first);
+     io->sync(io->context,offset,128,0);
+     const uint8_t *p=io->memory+offset;
+@@ -529,7 +558,7 @@
          unsigned slot=delta/GWD_BUFFER;
          if(!s->rx_owned[slot]){s->diag=3;return gwd_fail(s,GWD_COOKIE);}
          if(gwd_rx_msdu(s,io,slot,gwq_u32(entry+8)))s->rx_packets++;else s->rx_dropped++;
@@ -101,7 +150,7 @@
      }
      return 0;
  }
-@@ -711,19 +722,17 @@
+@@ -711,19 +740,17 @@
      if(!s || !gwd_valid(io) || !s->active || s->error || !budget || budget>1024)return GWD_ARGUMENT;
      for(unsigned which=GWD_TX_COMPLETE;which<=GWD_REO;which++) {
          struct gwd_ring *r=&s->ring[which];unsigned head=0;if(gwd_ring_remote(s,io,r,&head))return (int)s->error;
@@ -123,9 +172,12 @@
                  unsigned source=info&7, status=(info>>13)&15;
                  if((source!=0 && source!=3) || status!=0) s->tx_bad++;
                  if(!s->tx_packets) { s->tx_info_first=info; s->tx_info_second=gwq_u32(d+12); }
-@@ -755,15 +764,16 @@
+@@ -753,17 +780,18 @@
+                 if((uint32_t)link>=base && delta<GWD_RX_COUNT*GWD_BUFFER &&
+                    !(delta&(GWD_BUFFER-1)) && s->rx_owned[delta/GWD_BUFFER]) {
                      /* Buffer interpretation: the entry names the receive buffer. */
-                     unsigned slot=delta/GWD_BUFFER;
+-                    unsigned slot=delta/GWD_BUFFER;
++                    unsigned slot=delta/GWD_BUFFER;s->cur_rx_path=0;
                      if(gwd_rx_msdu(s,io,slot,gwq_u32(d+16)))s->rx_packets++;else s->rx_dropped++;
 -                    s->rx_owned[slot]=0;
 +                    s->rx_owned[slot]=0;s->rx_free_count++;
@@ -142,7 +194,7 @@
      }
      for(unsigned i=GWD_RXDMA_ERROR;i<=GWD_REO_ERROR;i++) {
          struct gwd_ring *r=&s->ring[i];unsigned head=0;if(gwd_ring_remote(s,io,r,&head))return (int)s->error;
-@@ -773,7 +783,7 @@
+@@ -773,7 +801,7 @@
                  uint32_t flags=gwq_u32(d+8);unsigned slot;
                  if((flags&0x800101c0) || ((flags&7)!=1 && (flags&7)!=2))return gwd_fail(s,GWD_FRAME);
                  if(gwd_rx_slot(s,io,d,&slot))return (int)s->error;
@@ -151,7 +203,7 @@
              } else {
                  uint32_t flags=gwq_u32(d+(i==GWD_REO_ERROR?28:24));
                  if(i==GWD_REO_ERROR?(!(flags&1) || ((flags>>1)&3)>1):((flags&3)>2))return gwd_fail(s,GWD_FRAME);
-@@ -784,10 +794,22 @@
+@@ -784,10 +812,22 @@
              r->tail=(r->tail+1)&(r->count-1);gwd_ring_publish(io,r);
          }
      }
@@ -178,8 +230,8 @@
      }
      return gwd_reo_progress(s,io);
  }
---- a/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 20:13:11
+--- a/iokit/Kernel/arm/houji_wifi_station.h
++++ b/iokit/Kernel/arm/houji_wifi_station.h
 @@ -12,7 +12,7 @@
  #include "houji_sha256.h"
  enum { GWT_OPEN,GWT_WPA2_CCMP,GWT_WPA3_SAE };
@@ -358,8 +410,8 @@
      return at;
  }
  static inline int gwt_mgmt_send(struct gwt_state *s,const uint8_t *frame,size_t bytes) {
---- a/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 20:13:11
+--- a/iokit/Kernel/arm/houji_wifi_session_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
 @@ -10,7 +10,7 @@
      for(unsigned i=0;i<r->wmi.bss_count;i++) {
          const struct gww_bss *b=&r->wmi.bss[i];struct gwt_channel channel;
@@ -381,31 +433,9 @@
                  gn_join_failed(r,GWN_RESULT_TIMEOUT,0);
              }
              else if(gwn_station_request(&r->join_request,&r->join,peer))r->join_pending=GWN_JOIN_LEAVE;
---- a/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 20:13:11
-@@ -3,11 +3,20 @@
-  * BSD never accesses device registers. RX and EAPOL are deferred until the
-  * current ring entry has been retired, avoiding recursive polling of a ring.
-  */
--static void gd_sync(void *v,size_t offset,size_t bytes,int) {
-+static void gd_sync(void *v,size_t offset,size_t bytes,int to_device) {
-     houji_wifi_runtime *r=(houji_wifi_runtime *)v;size_t absolute=0;
-     if(!gwmap_dma_allocated_offset(&r->dma,r->dp_offset,GWD_BYTES,offset,bytes,&absolute)) {
-         r->mapping_error=1;return;
-     }
-+    uintptr_t first=((uintptr_t)r->memory+r->dp_offset+offset)&~(uintptr_t)63;
-+    uintptr_t last=(uintptr_t)r->memory+r->dp_offset+offset+bytes;
-+    if(to_device) {
-+        for(uintptr_t line=first;line<last;line+=64)
-+            __asm__ volatile("dc cvac, %0"::"r"(line):"memory");
-+    } else {
-+        for(uintptr_t line=first;line<last;line+=64)
-+            __asm__ volatile("dc civac, %0"::"r"(line):"memory");
-+    }
-     __asm__ volatile("dsb sy" ::: "memory");
- }
- static int gd_receive(void *v,const void *data,size_t bytes) {
-@@ -276,7 +285,7 @@
+--- a/iokit/Kernel/arm/houji_wifi_network_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
+@@ -276,7 +276,7 @@
          gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
          gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
      }
@@ -414,7 +444,7 @@
          const struct gwn_packet *p=gwn_front(&r->tx_queue);
          int error=gwd_send(&r->dp,&r->dio,p->data,p->bytes,++r->net_token);
          if(error==GWD_FULL)break;if(error)r->net_tx_errors++;gwn_pop(&r->tx_queue);
-@@ -327,7 +336,7 @@
+@@ -327,7 +327,7 @@
          }
          if(result==GWN_RESULT_SUCCESS && security){uint32_t status=0;gn_event(20,&status,sizeof(status));}
      }
@@ -423,7 +453,7 @@
          struct gwn_packet packet;
          IOLockLock(r->lock);const struct gwn_packet *p=gwn_front(&r->rx_queue);
          if(!p){IOLockUnlock(r->lock);break;}
-@@ -395,7 +404,7 @@
+@@ -395,7 +395,7 @@
              }
              const struct gww_bss *peer=gn_choose(r,&join);
              r->disconnect_pending=0;r->scan_pending=0;r->assoc_notice=0;r->assoc_modern=join.modern;
@@ -432,8 +462,8 @@
              r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000;r->net_result=GWN_RESULT_PENDING;r->net_status=0;
              if(peer)(void)gwn_station_request(&r->join_request,&join,peer);
              gwn_clear(&join,sizeof(join));
---- a/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 20:13:11
-+++ b/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 20:13:11
+--- a/iokit/Kernel/arm/HoujiWiFi.cpp
++++ b/iokit/Kernel/arm/HoujiWiFi.cpp
 @@ -103,7 +103,7 @@
      struct gns_state security;
      struct gwn_join join,profile;struct gwt_request join_request;
@@ -460,23 +490,32 @@
      (void)PE_parse_boot_argn("houji-wifi-m2",&r->m2_boot_enabled,sizeof(r->m2_boot_enabled));
      (void)PE_parse_boot_argn("houji-wifi-l1ss",&r->l1ss_boot_enabled,sizeof(r->l1ss_boot_enabled));
      (void)PE_parse_boot_argn("houji-wifi-ps",&r->ps_boot_enabled,sizeof(r->ps_boot_enabled));
-@@ -1126,13 +1127,34 @@
-                 r->last_chip_diag_ms=now_ms;
+@@ -1127,12 +1128,43 @@
                  gw_pm_chip_diag(r,"wake");
              }
-+        }
+         }
 +        static uint64_t last_perf_ms=0;static unsigned last_perf_rx=0,last_perf_tx=0;
 +        uint64_t pnow=gw_now(r);
 +        if(r->dp.authorized && pnow>=last_perf_ms+5000ULL && (r->dp.rx_packets!=last_perf_rx || r->dp.tx_packets!=last_perf_tx)) {
-+            IOLog("HOUJI WIFI PERF: phy=%u nss=%u rx=%u(+%u) drop=%u dmask=0x%x netdrop=%u rxerr=%u crypto=0x%x tx=%u(+%u) bad=%u rxk=%u txk=%u msi=%u/0x%x\n",
++            IOLog("HOUJI WIFI PERF: phy=%u nss=%u rx=%u(+%u) drop=%u dc=%u/%u/%u/%u lnk=%u dmask=0x%x netdrop=%u rxerr=%u crypto=0x%x tx=%u(+%u) bad=%u rxk=%u txk=%u msi=%u/0x%x\n",
 +                r->station.active_phymode,r->station.active_nss,
-+                r->dp.rx_packets,r->dp.rx_packets-last_perf_rx,r->dp.rx_dropped,r->dp.rx_drop_mask,
-+                r->net_rx_drops,r->dp.rx_error_ring_packets,r->dp.rx_crypto_reject,
++                r->dp.rx_packets,r->dp.rx_packets-last_perf_rx,r->dp.rx_dropped,
++                r->dp.drop_t0,r->dp.drop_t144,r->dp.drop_crypto,r->dp.drop_other,r->dp.rx_link_calls,
++                r->dp.rx_drop_mask,r->net_rx_drops,r->dp.rx_error_ring_packets,r->dp.rx_crypto_reject,
 +                r->dp.tx_packets,r->dp.tx_packets-last_perf_tx,r->dp.tx_bad,
 +                r->dp.rx_rate.valid?r->dp.rx_rate.kbps:0u,r->dp.tx_rate.valid?r->dp.tx_rate.kbps:0u,
 +                __atomic_load_n(&r->msi_irqs,__ATOMIC_RELAXED),__atomic_load_n(&r->msi_seen_mask,__ATOMIC_RELAXED));
++            while(r->dp.drop_log_printed<r->dp.drop_log_count && r->dp.drop_log_printed<16u) {
++                unsigned di=r->dp.drop_log_printed++;
++                IOLog("HOUJI WIFI RXDROP: #%u r=%u path=%u slot=%u msdu=0x%x t0=%u t144=%u p0=0x%x p144=0x%x len=%u dec=%u done=0x%x err=0x%x mpdu=0x%x eth=%08x.%08x.%08x.%08x\n",
++                    di,r->dp.drop_log[di].reason,r->dp.drop_log[di].path,r->dp.drop_log[di].slot,r->dp.drop_log[di].msdu,
++                    (r->dp.drop_log[di].p0>>1)&0x1ff,(r->dp.drop_log[di].p144>>1)&0x1ff,
++                    r->dp.drop_log[di].p0,r->dp.drop_log[di].p144,r->dp.drop_log[di].len,r->dp.drop_log[di].decap,
++                    r->dp.drop_log[di].done,r->dp.drop_log[di].err,r->dp.drop_log[di].mpdu,
++                    r->dp.drop_log[di].e0,r->dp.drop_log[di].e1,r->dp.drop_log[di].e2,r->dp.drop_log[di].e3);
++            }
 +            last_perf_ms=pnow;last_perf_rx=r->dp.rx_packets;last_perf_tx=r->dp.tx_packets;
-         }
++        }
 +        unsigned more_work=(r->rx_queue.count || r->tx_queue.count || r->eapol_queue.count);
          IOLockUnlock(r->lock);
          gn_deliver(r);
@@ -499,7 +538,7 @@
      }
      if(r->error)IOLog("HOUJI WIFI: failure stage=%u error_domain=%s error_code=%u operation=%s pci_ready=%u mapping_error=%u bar=0x%llx bytes=0x%llx\n",
          r->stage,r->error_domain,r->error,r->operation,r->pci.ready,r->mapping_error,
-@@ -1404,6 +1426,7 @@
+@@ -1404,6 +1436,7 @@
                  }}}
      }
      IOLockUnlock(r->lock);
