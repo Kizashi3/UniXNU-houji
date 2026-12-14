@@ -1,5 +1,5 @@
---- a/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 19:46:11
+--- a/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/houji_wifi_network.h	2026-12-13 20:13:11
 @@ -33,7 +33,7 @@
      unsigned active_policy;
      uint32_t tx_kbps;unsigned tx_rate_valid;
@@ -9,8 +9,8 @@
  #define GWN_FRAME_BYTES 1518u
  struct gwn_packet {size_t bytes;uint8_t data[GWN_FRAME_BYTES];};
  struct gwn_queue {unsigned head,tail,count;struct gwn_packet packets[GWN_QUEUE_COUNT];};
---- a/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 19:46:11
+--- a/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/houji_wifi_dp.h	2026-12-13 20:13:11
 @@ -73,7 +73,7 @@
  struct gwd_state {
      unsigned prepared,active,quarantine,error,stage,endpoint,max_message,connecting,version,seq;
@@ -178,8 +178,8 @@
      }
      return gwd_reo_progress(s,io);
  }
---- a/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 19:46:11
+--- a/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/houji_wifi_station.h	2026-12-13 20:13:11
 @@ -12,7 +12,7 @@
  #include "houji_sha256.h"
  enum { GWT_OPEN,GWT_WPA2_CCMP,GWT_WPA3_SAE };
@@ -358,8 +358,8 @@
      return at;
  }
  static inline int gwt_mgmt_send(struct gwt_state *s,const uint8_t *frame,size_t bytes) {
---- a/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 19:46:11
+--- a/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/houji_wifi_session_impl.h	2026-12-13 20:13:11
 @@ -10,7 +10,7 @@
      for(unsigned i=0;i<r->wmi.bss_count;i++) {
          const struct gww_bss *b=&r->wmi.bss[i];struct gwt_channel channel;
@@ -381,9 +381,31 @@
                  gn_join_failed(r,GWN_RESULT_TIMEOUT,0);
              }
              else if(gwn_station_request(&r->join_request,&r->join,peer))r->join_pending=GWN_JOIN_LEAVE;
---- a/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 19:46:11
-@@ -276,7 +276,7 @@
+--- a/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/houji_wifi_network_impl.h	2026-12-13 20:13:11
+@@ -3,11 +3,20 @@
+  * BSD never accesses device registers. RX and EAPOL are deferred until the
+  * current ring entry has been retired, avoiding recursive polling of a ring.
+  */
+-static void gd_sync(void *v,size_t offset,size_t bytes,int) {
++static void gd_sync(void *v,size_t offset,size_t bytes,int to_device) {
+     houji_wifi_runtime *r=(houji_wifi_runtime *)v;size_t absolute=0;
+     if(!gwmap_dma_allocated_offset(&r->dma,r->dp_offset,GWD_BYTES,offset,bytes,&absolute)) {
+         r->mapping_error=1;return;
+     }
++    uintptr_t first=((uintptr_t)r->memory+r->dp_offset+offset)&~(uintptr_t)63;
++    uintptr_t last=(uintptr_t)r->memory+r->dp_offset+offset+bytes;
++    if(to_device) {
++        for(uintptr_t line=first;line<last;line+=64)
++            __asm__ volatile("dc cvac, %0"::"r"(line):"memory");
++    } else {
++        for(uintptr_t line=first;line<last;line+=64)
++            __asm__ volatile("dc civac, %0"::"r"(line):"memory");
++    }
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ static int gd_receive(void *v,const void *data,size_t bytes) {
+@@ -276,7 +285,7 @@
          gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
          gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
      }
@@ -392,7 +414,7 @@
          const struct gwn_packet *p=gwn_front(&r->tx_queue);
          int error=gwd_send(&r->dp,&r->dio,p->data,p->bytes,++r->net_token);
          if(error==GWD_FULL)break;if(error)r->net_tx_errors++;gwn_pop(&r->tx_queue);
-@@ -327,7 +327,7 @@
+@@ -327,7 +336,7 @@
          }
          if(result==GWN_RESULT_SUCCESS && security){uint32_t status=0;gn_event(20,&status,sizeof(status));}
      }
@@ -401,7 +423,7 @@
          struct gwn_packet packet;
          IOLockLock(r->lock);const struct gwn_packet *p=gwn_front(&r->rx_queue);
          if(!p){IOLockUnlock(r->lock);break;}
-@@ -395,7 +395,7 @@
+@@ -395,7 +404,7 @@
              }
              const struct gww_bss *peer=gn_choose(r,&join);
              r->disconnect_pending=0;r->scan_pending=0;r->assoc_notice=0;r->assoc_modern=join.modern;
@@ -410,8 +432,8 @@
              r->join_pending=GWN_JOIN_SELECT;r->join_deadline=gw_now(r)+45000;r->net_result=GWN_RESULT_PENDING;r->net_status=0;
              if(peer)(void)gwn_station_request(&r->join_request,&join,peer);
              gwn_clear(&join,sizeof(join));
---- a/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 19:46:11
-+++ b/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 19:46:11
+--- a/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 20:13:11
++++ b/iokit/Kernel/arm/HoujiWiFi.cpp	2026-12-13 20:13:11
 @@ -103,7 +103,7 @@
      struct gns_state security;
      struct gwn_join join,profile;struct gwt_request join_request;
