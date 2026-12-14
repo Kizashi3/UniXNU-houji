@@ -1,0 +1,24 @@
+Mount owner CoreAudio AudioServerPlugIn (/private/var/ngpu/audio -> /System/Library/Audio/Plug-Ins/HAL)
+when present in NGPUADD2 so audiomxd discovers HoujiAudio.driver.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8624,6 +8624,17 @@
+ 			    houji_sapd_ready, has_bin, has_ani, has_ext, has_plist, has_sig,
+ 			    home_err, ani_home_err, xpc_stage, xpc_err, libexec_stage, libexec_err);
+ 		}
++		{
++			volatile int audio_stage = 0, audio_err = -1;
++			static const char audio_src[] = "/private/var/ngpu/audio";
++			static const char audio_dst[] = "/System/Library/Audio/Plug-Ins/HAL";
++			native_gpu_addon_mount(p, scratch, 0x800, audio_src, sizeof(audio_src),
++			    audio_dst, sizeof(audio_dst),
++			    "/System/Library/Audio/Plug-Ins/HAL",
++			    "/System/Library/Audio/Plug-Ins/HAL/HoujiAudio.driver/Info.plist",
++			    &audio_stage, &audio_err);
++			printf("HOUJI-AUDIO-HAL: mount stage=%d err=%d\n", audio_stage, audio_err);
++		}
+ 	}
+ }
+ 
