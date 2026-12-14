@@ -23,7 +23,7 @@
      unsigned fail_ring,fail_site,fail_head,fail_tail,fail_logged;uint32_t fail_words;
      /* Bit per gwd_rx_msdu rejection reason, reported by the probe. */
      unsigned rx_drop_mask;
-+    unsigned drop_t0,drop_t144,drop_crypto,drop_other,rx_link_calls,cur_rx_path;
++    unsigned drop_t0,drop_t144,drop_crypto,drop_other,rx_link_calls,cur_rx_path,amsdu_valid;
 +    unsigned drop_log_count,drop_log_printed;
 +    struct { uint32_t reason,slot,msdu,p0,p144,len,decap,done,err,mpdu,e0,e1,e2,e3,path; } drop_log[16];
      unsigned rx_data_seen,rx_data_protected,rx_error_ring_packets;
@@ -84,7 +84,28 @@
  static inline int gwd_start(struct gwd_state *s,const struct gwd_io *io) {
      GWD_REPORT_STAGE(440,0);
      if(!s || !gwd_valid(io) || !s->prepared || !s->endpoint || s->error || s->active)return GWD_ARGUMENT;
-@@ -468,11 +482,25 @@
+@@ -416,6 +430,7 @@
+ }
+ static inline int gwd_authorize(struct gwd_state *s,int on) {
+     if(!s || (on!=0 && on!=1))return GWD_ARGUMENT;
++    s->amsdu_valid=0;
+     if(on && (!s->active || !s->peer_mapped || s->queues!=0x1ffff ||
+        (s->encrypted && (!s->key_valid[4] || !(s->key_valid[0]|s->key_valid[1]|s->key_valid[2]|s->key_valid[3])))))return GWD_NOT_READY;
+     s->authorized=(unsigned)on;return 0;
+@@ -460,50 +475,72 @@
+ /* One MSDU inside an MSDU link descriptor. rx_msdu_desc.info0 carries the
+  * length and the drop/continuation/last flags written by RXDMA. */
+ static inline int gwd_rx_msdu(struct gwd_state *s,const struct gwd_io *io,unsigned slot,uint32_t msdu) {
+-    /* The REO copy of rx_msdu_desc is advisory here: its continuation/drop
+-     * bits were observed set on frames the buffer descriptor reports as
+-     * complete single MSDUs. Trust the RXDMA fields stored in the buffer. */
++    /* WCN7850 A-MSDU handling: hardware writes HAL_RX_MSDU_END (tag 197 at p+0)
++     * on every MSDU, but writes HAL_RX_MPDU_START (tag 194 at p+144, carrying
++     * peer_id/BSSID/CCMP/PN) ONLY on FIRST_MSDU_IN_MPDU (msdu & 1). Non-first
++     * subframes of a validated A-MSDU share the first subframe's MPDU/CCMP/PN. */
++    unsigned first_msdu=msdu&1u, last_msdu=(msdu>>1)&1u;
+     if((msdu&4)||(msdu&(1u<<18)))s->rx_drop_mask|=1u<<1;
+     size_t offset=GWD_RX_BUFFERS+slot*GWD_BUFFER;io->sync(io->context,offset,GWD_BUFFER,0);
      const uint8_t *p=io->memory+offset;unsigned pad=(gwq_u16(p+50)>>10)&3;
      unsigned reported=gwq_u32(p+80)&0x3fff,decap=(gwq_u32(p+84)>>8)&3;
      uint32_t errors=gwq_u32(p+128),done=gwq_u32(p+132),mpdu=gwq_u32(p+196);
@@ -95,45 +116,92 @@
 -    if(decap!=2){s->rx_drop_mask|=1u<<7;return 0;}
 +    unsigned drop_reason=0;
 +    if(((gwq_u32(p)>>1)&0x1ff)!=197){s->rx_drop_mask|=1u<<3;s->drop_t0++;drop_reason=3;}
-+    else if(((gwq_u32(p+144)>>1)&0x1ff)!=194){s->rx_drop_mask|=1u<<4;s->drop_t144++;drop_reason=4;}
++    else if(first_msdu && ((gwq_u32(p+144)>>1)&0x1ff)!=194){s->rx_drop_mask|=1u<<4;s->drop_t144++;drop_reason=4;}
++    else if(!first_msdu && !s->amsdu_valid){s->rx_drop_mask|=1u<<4;s->drop_t144++;drop_reason=4;}
 +    else if(!(done&0x80000000)){s->rx_drop_mask|=1u<<5;s->drop_other++;drop_reason=5;}
 +    else if(errors&0xfcc31380u){s->rx_drop_mask|=1u<<6;s->drop_other++;drop_reason=6;}
 +    else if(decap!=2){s->rx_drop_mask|=1u<<7;s->drop_other++;drop_reason=7;}
 +    if(drop_reason) {
++        if(first_msdu || last_msdu)s->amsdu_valid=0;
 +        if(s->drop_log_count<16u) {
 +            unsigned di=s->drop_log_count++;
 +            s->drop_log[di].reason=drop_reason;s->drop_log[di].slot=slot;s->drop_log[di].msdu=msdu;
 +            s->drop_log[di].p0=gwq_u32(p);s->drop_log[di].p144=gwq_u32(p+144);
 +            s->drop_log[di].len=reported;s->drop_log[di].decap=decap;s->drop_log[di].done=done;
 +            s->drop_log[di].err=errors;s->drop_log[di].mpdu=mpdu;
-+            s->drop_log[di].e0=gwq_u32(p+272);s->drop_log[di].e1=gwq_u32(p+276);
-+            s->drop_log[di].e2=gwq_u32(p+280);s->drop_log[di].e3=gwq_u32(p+284);
++            s->drop_log[di].e0=gwq_u32(p+GWD_RX_DESC_BYTES);s->drop_log[di].e1=gwq_u32(p+GWD_RX_DESC_BYTES+4);
++            s->drop_log[di].e2=gwq_u32(p+GWD_RX_DESC_BYTES+8);s->drop_log[di].e3=gwq_u32(p+GWD_RX_DESC_BYTES+12);
 +            s->drop_log[di].path=s->cur_rx_path;
 +        }
 +        return 0;
 +    }
      unsigned length=reported;
-     if(length<14||length>1518||length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad){s->rx_drop_mask|=1u<<8;return 0;}
+-    if(length<14||length>1518||length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad){s->rx_drop_mask|=1u<<8;return 0;}
++    if(length<14||length>1518||length>GWD_BUFFER-GWD_RX_DESC_BYTES-pad){
++        if(first_msdu || last_msdu)s->amsdu_valid=0;
++        s->rx_drop_mask|=1u<<8;s->drop_other++;return 0;
++    }
      const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;int eapol=frame[12]==0x88 && frame[13]==0x8e;
-@@ -496,13 +524,13 @@
-         if(!(mpdu&(1u<<7)))tid=16;
-         uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
-         if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
+-    /* EAPOL originates from the peer we just associated with; its descriptor
+-     * address fields are not needed to trust the frame. */
+-    if(!eapol) {
+-        s->rx_data_seen++;
+-        if(mpdu&(1u<<18))s->rx_data_protected++;
+-        if(!s->peer_mapped){s->rx_drop_mask|=1u<<10;return 0;}
+-        if((mpdu&9)!=9||(mpdu&0x7c00)){s->rx_drop_mask|=1u<<11;return 0;}
+-        if(gwq_u16(p+194)!=s->peer_id){s->rx_drop_mask|=1u<<12;return 0;}
+-        if(!gwd_same(p+218,s->bssid)){s->rx_drop_mask|=1u<<13;return 0;}
+-    }
+-    if(!s->authorized && !eapol){s->rx_drop_mask|=1u<<14;return 0;}
+-    if(s->encrypted && (mpdu&(1u<<18))) {
+-        /* WCN7850 hal.c reconstructs the IV as 0x20 | (KEY_ID << 6):
+-         * descriptor KEY_ID already contains the GTK index in its low bits.
+-         * Its MSDU_END MCBC flag describes the protected addr1/RA; Ethernet
+-         * DA may differ after decapsulation and cannot select the cipher key. */
+-        unsigned tid=(gwq_u32(p+180)>>15)&15,group=(errors>>2)&1,key=group?(gwq_u32(p+200)&3):4;
+-        if(!(mpdu&(1u<<7)))tid=16;
+-        uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
+-        if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
 -           !s->key_valid[key] || pn<=s->pn[key][tid]){
-+           !s->key_valid[key] || (pn+64ULL<s->pn[key][tid])){
-             s->rx_crypto_reject=((mpdu>>9)&1)|(((gwq_u32(p+180)>>2)&15)<<4)|
-                 (((done>>10)&7)<<8)|(key<<12)|((unsigned)!!s->key_valid[key]<<16)|
+-            s->rx_crypto_reject=((mpdu>>9)&1)|(((gwq_u32(p+180)>>2)&15)<<4)|
+-                (((done>>10)&7)<<8)|(key<<12)|((unsigned)!!s->key_valid[key]<<16)|
 -                ((unsigned)(pn<=s->pn[key][tid])<<17);
 -            s->rx_drop_mask|=1u<<15;return 0;
-+                ((unsigned)(pn+64ULL<s->pn[key][tid])<<17);
-+            s->rx_drop_mask|=1u<<15;s->drop_crypto++;return 0;
++    if(first_msdu) {
++        if(!eapol) {
++            s->rx_data_seen++;
++            if(mpdu&(1u<<18))s->rx_data_protected++;
++            if(!s->peer_mapped){s->amsdu_valid=0;s->rx_drop_mask|=1u<<10;s->drop_other++;return 0;}
++            if((mpdu&9)!=9||(mpdu&0x7c00)){s->amsdu_valid=0;s->rx_drop_mask|=1u<<11;s->drop_other++;return 0;}
++            if(gwq_u16(p+194)!=s->peer_id){s->amsdu_valid=0;s->rx_drop_mask|=1u<<12;s->drop_other++;return 0;}
++            if(!gwd_same(p+218,s->bssid)){s->amsdu_valid=0;s->rx_drop_mask|=1u<<13;s->drop_other++;return 0;}
          }
 -        s->pn[key][tid]=pn;
-+        if(pn>s->pn[key][tid])s->pn[key][tid]=pn;
-     } else if(s->encrypted && !eapol){s->rx_drop_mask|=1u<<9;return 0;}
+-    } else if(s->encrypted && !eapol){s->rx_drop_mask|=1u<<9;return 0;}
++        if(!s->authorized && !eapol){s->amsdu_valid=0;s->rx_drop_mask|=1u<<14;s->drop_other++;return 0;}
++        if(s->encrypted && (mpdu&(1u<<18))) {
++            unsigned tid=(gwq_u32(p+180)>>15)&15,group=(errors>>2)&1,key=group?(gwq_u32(p+200)&3):4;
++            if(!(mpdu&(1u<<7)))tid=16;
++            uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
++            if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
++               !s->key_valid[key] || (pn+64ULL<s->pn[key][tid])){
++                s->amsdu_valid=0;
++                s->rx_crypto_reject=((mpdu>>9)&1)|(((gwq_u32(p+180)>>2)&15)<<4)|
++                    (((done>>10)&7)<<8)|(key<<12)|((unsigned)!!s->key_valid[key]<<16)|
++                    ((unsigned)(pn+64ULL<s->pn[key][tid])<<17);
++                s->rx_drop_mask|=1u<<15;s->drop_crypto++;return 0;
++            }
++            if(pn>s->pn[key][tid])s->pn[key][tid]=pn;
++        } else if(s->encrypted && !eapol){s->amsdu_valid=0;s->rx_drop_mask|=1u<<9;s->drop_other++;return 0;}
++        s->amsdu_valid=(!last_msdu && !eapol)?1u:0u;
++    } else {
++        if(!s->authorized || !s->peer_mapped){s->amsdu_valid=0;s->rx_drop_mask|=1u<<14;s->drop_other++;return 0;}
++        if(last_msdu)s->amsdu_valid=0;
++    }
      uint32_t rate=gwq_u32(p+96); /* WCN7850 MSDU_END.info12, not PPDU timestamp */
      if(io->receive(io->context,frame,length))return 0;
-@@ -516,6 +544,7 @@
+     gwd_rate_observe(&s->rx_rate,io,rate,(rate>>8)&15,(rate>>14)&15,(rate>>18)&7);
+@@ -516,6 +553,7 @@
      uint64_t first=io->dma+GWD_LINK_DESC,limit=first+(uint64_t)GWD_LINK_ENTRIES*128;
      s->rx_fail_off=(uint32_t)(address-io->dma);
      if(address<first || address+128>limit || (address&127)){s->diag=1;return gwd_fail(s,GWD_COOKIE);}
@@ -141,7 +209,7 @@
      size_t offset=GWD_LINK_DESC+(size_t)(address-first);
      io->sync(io->context,offset,128,0);
      const uint8_t *p=io->memory+offset;
-@@ -529,7 +558,7 @@
+@@ -529,7 +567,7 @@
          unsigned slot=delta/GWD_BUFFER;
          if(!s->rx_owned[slot]){s->diag=3;return gwd_fail(s,GWD_COOKIE);}
          if(gwd_rx_msdu(s,io,slot,gwq_u32(entry+8)))s->rx_packets++;else s->rx_dropped++;
@@ -150,7 +218,7 @@
      }
      return 0;
  }
-@@ -711,19 +740,17 @@
+@@ -711,19 +749,17 @@
      if(!s || !gwd_valid(io) || !s->active || s->error || !budget || budget>1024)return GWD_ARGUMENT;
      for(unsigned which=GWD_TX_COMPLETE;which<=GWD_REO;which++) {
          struct gwd_ring *r=&s->ring[which];unsigned head=0;if(gwd_ring_remote(s,io,r,&head))return (int)s->error;
@@ -172,7 +240,7 @@
                  unsigned source=info&7, status=(info>>13)&15;
                  if((source!=0 && source!=3) || status!=0) s->tx_bad++;
                  if(!s->tx_packets) { s->tx_info_first=info; s->tx_info_second=gwq_u32(d+12); }
-@@ -753,17 +780,18 @@
+@@ -753,17 +789,18 @@
                  if((uint32_t)link>=base && delta<GWD_RX_COUNT*GWD_BUFFER &&
                     !(delta&(GWD_BUFFER-1)) && s->rx_owned[delta/GWD_BUFFER]) {
                      /* Buffer interpretation: the entry names the receive buffer. */
@@ -194,7 +262,7 @@
      }
      for(unsigned i=GWD_RXDMA_ERROR;i<=GWD_REO_ERROR;i++) {
          struct gwd_ring *r=&s->ring[i];unsigned head=0;if(gwd_ring_remote(s,io,r,&head))return (int)s->error;
-@@ -773,7 +801,7 @@
+@@ -773,7 +810,7 @@
                  uint32_t flags=gwq_u32(d+8);unsigned slot;
                  if((flags&0x800101c0) || ((flags&7)!=1 && (flags&7)!=2))return gwd_fail(s,GWD_FRAME);
                  if(gwd_rx_slot(s,io,d,&slot))return (int)s->error;
@@ -203,7 +271,7 @@
              } else {
                  uint32_t flags=gwq_u32(d+(i==GWD_REO_ERROR?28:24));
                  if(i==GWD_REO_ERROR?(!(flags&1) || ((flags>>1)&3)>1):((flags&3)>2))return gwd_fail(s,GWD_FRAME);
-@@ -784,10 +812,22 @@
+@@ -784,10 +821,22 @@
              r->tail=(r->tail+1)&(r->count-1);gwd_ring_publish(io,r);
          }
      }
