@@ -17,7 +17,7 @@ This repository contains **source code, kernel/driver patches, build scripts, an
 | **Kernel** | `xnu-11417.140.69` (Darwin 24.6.0) with 34-root `XnuPrelink` |
 | **Device Profile** | `iPhone15,2` (`D73AP`, Dynamic Island & 120 Hz edge-to-edge display geometry) |
 | **Graphics Stack** | `Adreno740` kernel driver + `UniXNU/NativeMetal` (native Metal pipeline, no translation layer) |
-| **License** | Per-component open-source licenses under the UniXNU ecosystem |
+| **License** | Multi-license open-source components; see [COPYING.md](COPYING.md) |
 
 ---
 
@@ -123,6 +123,18 @@ The following hardware and OS features are not yet implemented and are tracked i
 | **Addon & TrustCache Packing** | [`scripts/pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) | Packages `NativeAdrenoMetal.bundle` + `air-cache.nmpack` into an `NGPUADD2` addon and updates external TrustCache SHA-256 CDHashes |
 | **5-Stage Boot Image Packer** | [`scripts/pack-ios18-boot.py`](scripts/pack-ios18-boot.py) | Runs and asserts 34-root `XnuPrelink` → [`patch-22G100-4k-amfi.py`](scripts/patch-22G100-4k-amfi.py) → [`patch-22g100-edge-latch.py`](scripts/patch-22g100-edge-latch.py) → [`embed-wifi-firmware.py`](scripts/embed-wifi-firmware.py) / [`embed-iris-firmware.py`](scripts/embed-iris-firmware.py) / opt-in [`embed-fp-seed.py`](scripts/embed-fp-seed.py) → [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py) (with [`fix-houji-payload-crc.py`](scripts/fix-houji-payload-crc.py)) |
 | **Dual-Boot UEFI Assembly** | [`uefi/sharkyboot/patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`uefi/sharkyboot/patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | Silences UEFI bring-up logs/fills and assembles a standalone dual-boot `boot_a` image with `SharkyBootDxe.c` |
+
+---
+
+## Acknowledgments & Licensing
+
+This port builds upon the frameworks, drivers, compiler infrastructure, and technical research of the following open-source projects and community efforts:
+
+- **Core Framework & Graphics Infrastructure**: [UniXNU](https://github.com/UniXNU/UniXNU), [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal), [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium), [Apple Open Source](https://github.com/apple-oss-distributions), [Linux Kernel](https://github.com/torvalds/linux), and [Mesa / Freedreno](https://gitlab.freedesktop.org/mesa/mesa).
+- **Snapdragon Bring-up & Subsystem References**: [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) (Xiaomi Pad 6S Pro / SM8550 reference board), along with community research from RedMagic (`NX769J` / `NX789J`), `coachz` baseband bridging, and broader Snapdragon iOS porting projects.
+- **App Ecosystem & Tooling**: [unfairplay](https://github.com/DrWhax/unfairplay), [fairplay-decrypt](https://github.com/EthanArbuckle/fairplay-decrypt), [ipatool](https://github.com/majd/ipatool), [apple-auth](https://github.com/apple-auth/apple-auth), [Unicorn Engine](https://github.com/unicorn-engine/unicorn), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [Procursus ldid](https://github.com/ProcursusTeam/ldid), and [blacktop/ipsw](https://github.com/blacktop/ipsw).
+
+This repository incorporates code and patches under multiple open-source licenses; all upstream copyright notices and license terms are preserved per directory and file. See [COPYING.md](COPYING.md) for details.
 
 ---
 

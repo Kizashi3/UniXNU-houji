@@ -17,7 +17,7 @@
 | **系统内核** | `xnu-11417.140.69`（Darwin 24.6.0）+ 34-root `XnuPrelink` |
 | **设备形态定义** | `iPhone15,2`（`D73AP`，灵动岛与 120 Hz 全面屏几何参数） |
 | **图形渲染栈** | `Adreno740` 内核驱动 + `UniXNU/NativeMetal`（原生 Metal 渲染管线，无转译层） |
-| **许可证** | 遵循仓库各组件源码声明（基于 UniXNU 开源体系） |
+| **许可证** | 多许可证开源组件集合，详见 [COPYING.md](COPYING.md) |
 
 ---
 
@@ -123,6 +123,18 @@
 | **插件与 TrustCache 更新** | [`scripts/pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) | 将新编译的 `NativeAdrenoMetal.bundle` 与 `air-cache.nmpack` 封装入 `NGPUADD2` 插件包并同步更新外部 TrustCache Bundle 的 SHA-256 CDHash |
 | **5 阶段镜像打包** | [`scripts/pack-ios18-boot.py`](scripts/pack-ios18-boot.py) | 统一串联并强校验 34-root `XnuPrelink` → [`patch-22G100-4k-amfi.py`](scripts/patch-22G100-4k-amfi.py) → [`patch-22g100-edge-latch.py`](scripts/patch-22g100-edge-latch.py) → [`embed-wifi-firmware.py`](scripts/embed-wifi-firmware.py) / [`embed-iris-firmware.py`](scripts/embed-iris-firmware.py) / 可选 [`embed-fp-seed.py`](scripts/embed-fp-seed.py) → [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py)（含 [`fix-houji-payload-crc.py`](scripts/fix-houji-payload-crc.py) 校验修正） |
 | **双系统 UEFI 打包** | [`uefi/sharkyboot/patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`uefi/sharkyboot/patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | 静默化 UEFI 启动画面并配合 `SharkyBootDxe.c` 封装独立双系统 `boot_a` 镜像 |
+
+---
+
+## 致谢与许可
+
+感谢以下开源项目与社区移植工作为本仓库提供的核心框架、驱动实现、编译器基础设施及技术研究参考：
+
+- **核心框架与图形基础设施**：[UniXNU](https://github.com/UniXNU/UniXNU)、[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)、[Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)、[Apple Open Source](https://github.com/apple-oss-distributions)、[Linux Kernel](https://github.com/torvalds/linux) 与 [Mesa / Freedreno](https://gitlab.freedesktop.org/mesa/mesa)。
+- **骁龙平台移植与子系统参考**：[UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)（小米平板 6S Pro / SM8550 参考板级），以及 RedMagic（`NX769J` / `NX789J`）、`coachz` 基带桥接研究与社区高通 iOS 移植探索者的公开技术资料。
+- **应用生态与构建工具链**：[unfairplay](https://github.com/DrWhax/unfairplay)、[fairplay-decrypt](https://github.com/EthanArbuckle/fairplay-decrypt)、[ipatool](https://github.com/majd/ipatool)、[apple-auth](https://github.com/apple-auth/apple-auth)、[Unicorn Engine](https://github.com/unicorn-engine/unicorn)、[Mbed TLS](https://github.com/Mbed-TLS/mbedtls)、[Procursus ldid](https://github.com/ProcursusTeam/ldid) 与 [blacktop/ipsw](https://github.com/blacktop/ipsw)。
+
+本仓库包含来自多个开源许可体系的代码与补丁，各文件及目录均完整保留其原作者版权声明与上游许可条款，详见 [COPYING.md](COPYING.md)。
 
 ---
 
