@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""UniXNU [payload.runtime] builder for Xiaomi 14 (houji) iOS 18.6.2 (22G100).
+
+Invoked by UniXNU/scripts/unixnu/runtime.py with --request <request.json>.
+Builds or stages:
+  - 100 GiB APFS Data seed (data.dbr, preserved across rebuilds unless --init-data)
+  - 4 KiB-signed arm64e NativeAdrenoMetal.bundle (NativeMetal V2) + optional air-cache.nmpack
+  - HoujiAudio.driver (CoreAudio Speaker + Actuator HAL)
+  - HoujiKeyboardGeometry.dylib (keyboard geometry + flashlight + haptics clock bridge)
+  - NGPUADD2 gpuaddon archive + external TrustCache bundle combining Apple 22G100 TrustCaches
+    and SHA-256 CDHashes of all newly built arm64e binaries.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+
+def extract_cdhash(path: Path) -> str:
+    res = subprocess.run(
+        ["codesign", "--display", "--verbose=4", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    m = re.search(r"^CDHash=([0-9a-f]{40})$", res.stderr, re.M)
+    if not m or "Page size=4096" not in res.stderr:
+        raise SystemExit(f"4K codesign check failed for {path}:\n{res.stderr}")
+    return m.group(1)
+
+
+def build_trustcache_module(cdhashes: list[str]) -> bytes:
+    uniq = sorted({bytes.fromhex(h) for h in cdhashes})
+    uid = hashlib.sha256(b"".join(uniq)).digest()[:16]
+    header = struct.pack("<I16sI", 1, uid, len(uniq))
+    entries = b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
+    return header + entries
+
+
+def bundle_trustcaches(module_blobs: list[bytes]) -> bytes:
+    cur = 4 + 4 * len(module_blobs)
+    starts = []
+    for blob in module_blobs:
+        starts.append(cur)
+        cur += len(blob)
+    return struct.pack("<I", len(module_blobs)) + struct.pack(f"<{len(module_blobs)}I", *starts) + b"".join(module_blobs)
+
+
+def decode_trustcache_file(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if len(raw) >= 24 and struct.unpack_from("<I", raw, 0)[0] in (1, 2):
+        _ver, _uid, cnt = struct.unpack_from("<I16sI", raw, 0)
+        if len(raw) == 24 + cnt * 24:
+            return raw
+    for off in range(len(raw) - 24):
+        ver = struct.unpack_from("<I", raw, off)[0]
+        if ver in (1, 2):
+            cnt = struct.unpack_from("<I", raw, off + 20)[0]
+            end = off + 24 + cnt * 24
+            if 1 <= cnt <= 200000 and end <= len(raw) and (len(raw) - end) <= 64:
+                return raw[off:end]
+    raise SystemExit(f"Unable to parse TrustCache payload from {path}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--request", type=Path, required=True)
+    args = ap.parse_args()
+
+    req = json.loads(args.request.read_text())
+    tree = Path(req["tree"]).resolve()
+    device = Path(req["device"]).resolve()
+    out_dir = Path(req["output"]).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    data_path = Path(req["data_ramdisk"]).resolve()
+    if not data_path.is_file():
+        if not req.get("init_data"):
+            raise SystemExit(f"Missing Data seed {data_path} and init_data is false")
+        os_dmg = Path(req["os_image"]).resolve()
+        mnt = out_dir / "os-mount"
+        mnt.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mnt), str(os_dmg)], check=True)
+            cmd = [
+                sys.executable, str(tree / "scripts/make-data-seed.py"),
+                str(mnt), str(data_path),
+                "--gib", str(req.get("data_gib", 100)),
+                "--build", str(req.get("build", "22G100")),
+            ]
+            if req.get("skip_setup", True):
+                cmd.append("--skip-setup")
+            subprocess.run(cmd, check=True)
+        finally:
+            subprocess.run(["hdiutil", "detach", str(mnt), "-force"], check=False)
+
+    if req.get("gpu_addon") and req.get("trust_cache"):
+        generated = {
+            "data_ramdisk": str(data_path),
+            "gpu_addon": str(Path(req["gpu_addon"]).resolve()),
+            "trust_cache": str(Path(req["trust_cache"]).resolve()),
+        }
+        (out_dir / "generated.json").write_text(json.dumps(generated, indent=2) + "\n")
+        return
+
+    nm_src = Path(os.environ.get("NATIVE_METAL_DIR", str(tree / "drivers/NativeMetal"))).resolve()
+    nm_bundle = out_dir / "NativeAdrenoMetal.bundle"
+    if not nm_src.is_dir():
+        raise SystemExit(f"NativeMetal checkout not found at {nm_src}; set NATIVE_METAL_DIR")
+    subprocess.run([
+        sys.executable, str(device / req.get("nativemetal_tool", "scripts/build-houji-nativemetal.py")),
+        "--unixnu", str(tree),
+        "--source", str(nm_src),
+        "--pagesize", "4096",
+        "--out", str(nm_bundle),
+    ], check=True)
+
+    kb_dylib = out_dir / "HoujiKeyboardGeometry.dylib"
+    ios_sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    subprocess.run([
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
+        "-dynamiclib", "-O2", "-fobjc-arc", "-Wall",
+        "-install_name", "/System/Library/Extensions/HoujiKeyboardGeometry.dylib",
+        str(device / req.get("kb_source", "userland/HoujiKeyboardGeometry.mm")),
+        "-lobjc", "-framework", "Foundation", "-framework", "CoreGraphics",
+        "-o", str(kb_dylib),
+    ], check=True)
+    subprocess.run(["strip", "-x", str(kb_dylib)], check=True)
+    subprocess.run([
+        "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+        "--identifier", "org.unixnu.HoujiKeyboardGeometry", str(kb_dylib),
+    ], check=True)
+
+    audio_out = out_dir / "audio-hal"
+    audio_out.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        sys.executable, str(device / req.get("audio_tool", "tools/audio/build-houji-audio-hal.py")),
+        str(audio_out),
+    ], check=True)
+    audio_driver = audio_out / "HoujiAudio.driver"
+
+    entries: list[tuple[str, int, bytes]] = [
+        ("addons/NativeAdrenoMetal.publish", 0o644, b"1\n"),
+        ("addons/HoujiKeyboardGeometry.dylib", 0o755, kb_dylib.read_bytes()),
+    ]
+    cdhashes = [
+        extract_cdhash(nm_bundle / "NativeAdrenoMetal"),
+        extract_cdhash(kb_dylib),
+    ]
+
+    for fp in sorted(nm_bundle.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(nm_bundle).as_posix()
+        mode = 0o755 if rel == "NativeAdrenoMetal" else 0o644
+        entries.append((f"addons/NativeAdrenoMetal.bundle/{rel}", mode, fp.read_bytes()))
+
+    if audio_driver.is_dir():
+        for fp in sorted(audio_driver.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(audio_driver).as_posix()
+            is_bin = fp.name == "HoujiAudio"
+            entries.append((f"addons/HoujiAudio.driver/{rel}", 0o755 if is_bin else 0o644, fp.read_bytes()))
+            if is_bin:
+                cdhashes.append(extract_cdhash(fp))
+
+    body = bytearray()
+    for name, mode, raw in entries:
+        nb = name.encode("utf-8") + b"\0"
+        packed = zlib.compress(raw, 6)
+        body += struct.pack("<IIQQ", len(nb), mode, len(raw), len(packed))
+        body += nb + bytes((-len(nb)) % 8)
+        body += packed + bytes((-len(packed)) % 8)
+
+    out_addon = out_dir / "houji-ios18-nativemetal-v2.gpuaddon"
+    out_addon.write_bytes(b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + body)
+
+    modules = [decode_trustcache_file(Path(p)) for p in req.get("trust_modules", [])]
+    modules.append(build_trustcache_module(cdhashes))
+    out_tc = out_dir / "trustcache-22G100-houji.bundle"
+    out_tc.write_bytes(bundle_trustcaches(modules))
+
+    generated = {
+        "data_ramdisk": str(data_path),
+        "gpu_addon": str(out_addon),
+        "trust_cache": str(out_tc),
+    }
+    (out_dir / "generated.json").write_text(json.dumps(generated, indent=2) + "\n")
+    print(f"Runtime prepared: addon={out_addon.name} ({len(entries)} entries), tc={out_tc.name} ({len(cdhashes)} extra CDHashes)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

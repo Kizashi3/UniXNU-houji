@@ -28,3 +28,4 @@ local.toml
 out/
 build/
 .cache/
+unixnu.local.toml

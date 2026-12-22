@@ -8,6 +8,13 @@ os_profile = "ios-18.6.2-22G100"
 description = "Xiaomi 14 (houji, SM8650) — iOS 18.6.2 (22G100, D73AP Dynamic Island, arm64e)"
 kit = "houji"
 
+[userdata]
+# Dedicated Xiaomi 14 sda34 ("ios18") partition geometry (4 KiB logical blocks).
+# Leaves HyperOS userdata (sda33) and stock partitions completely untouched.
+first_lba = 32798976
+last_lba = 64048895
+lba_bytes = 4096
+
 [components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
 
@@ -28,58 +35,48 @@ archives = [
   "build-houji-iris.py",
 ]
 
+[kernel.prelink]
+# Wraps kits/XnuPrelink/emit_prelink.py and runs mandatory 22G100 post-processing:
+# 4K AMFI + CoreTrust patch, 22G100 edge-latch patch, WCN7850 __WIFI_FW and Iris33 __IRIS_FW embedding.
+tool = "scripts/prelink-and-postprocess-houji.py"
+
 [device_tree]
 source = "device:dts/houji.dts"
 include_dirs = ["soc:dts"]
 
-[payload]
-volume = "HOUJIXNU"
-size_mib = 178
-loader = "firmware"
-title = "Xiaomi 14 iOS 18.6.2 (22G100 arm64e)"
-dram_size = "0x200000000"
-timeout = 5
-panic_screen = true
-kernel_args = [
-  "-v",
-  "debug=0x14e",
-  "cpus=8",
-  "smp=1",
-  "smp-gic=1",
-  "armcpu-self-ipi=1",
-  "armcpu-edge=1",
-  "wdt=-1",
-  "amfi_get_out_of_my_way=1",
-  "cs_integrity_skip=1",
-  "cs_blob_lax=1",
-  "native-ufs-root=1",
-  "sheng-log=1",
-  "houji-rootauth-skip=1",
-  "serial=3",
+[firmware]
+# Built from Kizashi3/uefi-houji (Mu-Silicium checkout, passed via --uefi ../uefi-houji or UNIXNU_UEFI).
+config = "houji"
+dsc = "Platforms/Xiaomi/houjiPkg/houji.dsc"
+fd = "Build/houjiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+patches = ["Resources/MuPatches/Houji-MuBasecore.patch"]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Xiaomi",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
 ]
 
-[payload.adt]
-chip_id = "0x8120"
-owned_memory_size = "0x200000000"
-root_match_volume_uuid = "310CE5D1-07CB-493B-9872-12749DCF1069"
-
-[adt.chosen.u32]
-display-scale = 3
-embedded-panic-log-size = 0x400000
-
-[adt.chosen.bytes]
-# 168-byte HWF1 placeholder filled at UEFI boot by DarwinBoot HoujiWifiBindAdt()
-mac-address-wifi0 = "02484f554a49"
-houji-wifi-pcie = "485746310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-
-[package]
-unixnu = "../UniXNU"
-
-[package.defconfig]
-"ios-18.6.2-22G100" = "houji_ios18_defconfig"
-
-[adt.defaults.u32]
-vmm-present = 1
+[firmware.defines]
+ENABLE_SECUREBOOT = "1"
+DEVICE_MODEL = "houji"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "houji-ios18"
 
 [firmware.image]
 # Official Xiaomi 14 (houji) HyperOS fastboot archive streamed via concurrent HTTP Range
@@ -100,3 +97,115 @@ sqe_mirrors = [
 ]
 sqe_bytes = 85364
 sqe_sha256 = "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842"
+
+[bootimg]
+dtb = "out/houji/ios-18.6.2-22G100/houji_ios18/device-tree/houji.dtb"
+max_image_bytes = 201326592
+
+[payload]
+volume = "HOUJIXNU"
+size_mib = 178
+loader = "firmware"
+title = "Xiaomi 14 iOS 18.6.2 (22G100 arm64e)"
+dram_size = "0x200000000"
+timeout = 5
+panic_screen = true
+kernel_args = [
+  "-v",
+  "debug=0x14e",
+  "cpus=8",
+  "smp=1",
+  "smp-gic=1",
+  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  "wdt=-1",
+  "serial=3",
+  "sheng-log=1",
+  "msgbuf=4194304",
+  "houji_log_ms=5000",
+  "amfi_get_out_of_my_way=1",
+  "cs_integrity_skip=1",
+  "cs_blob_lax=1",
+  "no-lc=1",
+  "houji-rootauth-skip=1",
+  "native-ufs-root=1",
+  "houji-root-partition=ios18",
+  "aks=1",
+  "aks-sls=3",
+  "sheng-data-persist=2",
+  "owner-dataprotect=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-unit-scale=3",
+  "offline-legacy-gop=1",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "vsync=120",
+  "fb-gpu=1",
+  "dpu-scanout=2",
+  "houji-dpu-scanout=1",
+  "houji-native-touch=1",
+  "houji-touchprobe=1",
+  "houji-panel-power=1",
+  "houji-pmic-buttons=1",
+  "houji-battery-mode=2",
+  "nx769j-gpu=11",
+  "nx769j-gpu-zap=1",
+  "gpu-addon=1",
+  "gpu-preempt=1",
+  "houji-gpu-coh=7",
+  "pgz=0",
+  "-no_vnode_jetsam",
+  "houji-bootui=1",
+  "usb=1",
+  "houji-usb3-off=0",
+  "houji-sapd=1",
+  "houji-mpss-probe=3",
+  "houji-mpss-low=1",
+  "houji-rmtfs=1",
+  "houji-audio=1",
+]
+
+[payload.adt]
+unique_chip_id = "required"
+packed_data_ramdisk = true
+persistent_data = true
+chip_id = "0x8120"
+owned_memory_size = "0x200000000"
+root_match_volume_uuid = "310CE5D1-07CB-493B-9872-12749DCF1069"
+
+[payload.runtime]
+tool = "scripts/build-houji-runtime.py"
+target = "ios18"
+build = "22G100"
+data_gib = 100
+skip_setup = true
+gpu_addon = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+nativemetal_tool = "scripts/build-houji-nativemetal.py"
+air_seed_tool = "scripts/build-houji-air-seed.py"
+audio_tool = "tools/audio/build-houji-audio-hal.py"
+kb_source = "userland/HoujiKeyboardGeometry.mm"
+sapd_tool = "tools/sapd/build-macos-ios.sh"
+
+[adt.chosen.u32]
+display-scale = 3
+embedded-panic-log-size = 0x400000
+
+[adt.chosen.bytes]
+# 168-byte HWF1 placeholder filled at UEFI boot by DarwinBoot HoujiWifiBindAdt()
+mac-address-wifi0 = "02484f554a49"
+houji-wifi-pcie = "485746310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+[adt.defaults.u32]
+vmm-present = 1
+
+[package]
+unixnu = "../UniXNU"
+boot_partition_bytes = 201326592
+
+[package.defconfig]
+"ios-18.6.2-22G100" = "houji_ios18_defconfig"

@@ -155,9 +155,25 @@ fastboot boot houji-ios18-22G100-<tag>.img
 
 ---
 
-## 9. GitHub Actions 工作流
+## 9. 标准一键出包（`scripts/package.sh` + `board.toml` + `package.yml`）
 
-本仓库提供 5 条只读权限（`permissions: contents: read`）的源码构建工作流：
+本仓库已完整适配 UniXNU 标准一键出包配置（所有改动均仅位于 `Kizashi3/UniXNU-houji`，上游 `UniXNU` 与 `Kizashi3/uefi-houji` 仅以只读方式检出）：
+
+- **本地一键检验 / 打包**（复制 `unixnu.local.toml.example` 为 `unixnu.local.toml` 填写本机路径与 `UNIXNU_UNIQUE_CHIP_ID`）：
+  ```bash
+  # 仅检查依赖、配置与 107 项 XNU 补丁序列（不触发编译）
+  scripts/package.sh --no-deps --check
+
+  # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json
+  UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os ios-18.6.2-22G100 --uefi ../uefi-houji
+  ```
+- **GitHub Actions 一键工作流**：在本仓库 Actions 中手动触发 **`.github/workflows/package.yml`**（需先在仓库 Secrets 中配置 8 位十六进制 `UNIXNU_UNIQUE_CHIP_ID`），构建完成后下载临时产物并删除运行记录。
+
+## 10. GitHub Actions 工作流
+
+本仓库提供 6 条只读权限（`permissions: contents: read`）的工作流：
+
+- `package.yml`：标准一键出包工作流（`workflow_dispatch`），只读检出 `UniXNU`、`NativeMetal` 与 `Kizashi3/uefi-houji` 并运行 `scripts/package.sh`
 
 - `houji-ios18-kernel.yml`：编译 XNU 11417.140.69 内核、全部板级驱动、ADT 与键盘库
 - `houji-ios18-nativemetal.yml`：编译 4 KiB 页 `arm64e` `NativeAdrenoMetal.bundle`（NativeMetal V2）

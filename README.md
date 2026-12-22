@@ -116,6 +116,7 @@
 
 | 阶段 | 脚本路径 | 功能说明 |
 | :--- | :--- | :--- |
+| **一键打包入口** | [`scripts/package.sh`](scripts/package.sh) / [`board.toml`](board.toml) / [`unixnu.local.toml.example`](unixnu.local.toml.example) | 遵循 UniXNU 规范的标准一键发布入口（`unixnu release`），读取 `board.toml` 串联依赖、补丁、内核/驱动/UEFI、`NativeMetal` V2 运行时（[`build-houji-runtime.py`](scripts/build-houji-runtime.py)）、后置预链接（[`prelink-and-postprocess-houji.py`](scripts/prelink-and-postprocess-houji.py)）与 `boot.img` 校验；对应一键 CI 为 [`.github/workflows/package.yml`](.github/workflows/package.yml) |
 | **固件获取** | [`scripts/download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`scripts/extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | 按 `board.toml` 固定校验从官方原厂包流式提取本地构建所需 GPU 固件至 `.cache/firmware/` |
 | **内核与驱动构建** | [`scripts/build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`scripts/build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`scripts/build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`scripts/build-houji-usb.py`](scripts/build-houji-usb.py) / [`scripts/build-houji-iris.py`](scripts/build-houji-iris.py) | 编译 UFS/ADSP/基带/音频/手电筒/线性马达、DPU10/显示/触控、Adreno 750 GPU、DWC3 USB 与 Iris33 静态库（自动幂等应用对应子模块补丁） |
 | **图形栈与着色器种子** | [`scripts/build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`scripts/build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | 应用 `NativeMetal` V2 与 Mesa IR3 补丁编译 4 KiB 签名 `NativeAdrenoMetal.bundle`，并可基于本地供体根文件系统离线预编译 `air-cache.nmpack` 着色器种子 |
