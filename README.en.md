@@ -101,7 +101,6 @@ The following hardware and OS features are not yet implemented and are tracked i
 ├── userland/                   # Keyboard geometry, flashlight, and haptics clock bridge library
 ├── scripts/                    # Driver build, NativeMetal V2 build, shader seed pack, and 5-stage boot packer scripts
 ├── proprietary-files.txt       # External proprietary inputs manifest (paths & verification only; zero blobs)
-├── .github/workflows/          # Read-only GitHub Actions source build workflows
 └── docs/                       # Build guide, subsystem documentation, compliance policy, and roadmap
 ```
 
@@ -129,7 +128,7 @@ The following hardware and OS features are not yet implemented and are tracked i
 
 | Stage | Scripts | Description |
 | :--- | :--- | :--- |
-| **One-Click Packaging** | [`scripts/package.sh`](scripts/package.sh) / [`board.toml`](board.toml) / [`unixnu.local.toml.example`](unixnu.local.toml.example) | Standard UniXNU one-command release entrypoint (`unixnu release`) driven by `board.toml`, orchestrating deps, patches, kernel/UEFI (`Kizashi3/uefi-houji`), `NativeMetal` V2 runtime ([`build-houji-runtime.py`](scripts/build-houji-runtime.py)), post-prelink ([`prelink-and-postprocess-houji.py`](scripts/prelink-and-postprocess-houji.py)), and `boot.img` verification; paired with [`.github/workflows/package.yml`](.github/workflows/package.yml) |
+| **One-Click Packaging** | [`scripts/package.sh`](scripts/package.sh) / [`board.toml`](board.toml) / [`unixnu.local.toml.example`](unixnu.local.toml.example) | Standard UniXNU one-command release entrypoint (`unixnu release`) driven by `board.toml`, orchestrating deps, patches, kernel/UEFI (`Kizashi3/uefi-houji`), `NativeMetal` V2 runtime ([`build-houji-runtime.py`](scripts/build-houji-runtime.py)), post-prelink ([`prelink-and-postprocess-houji.py`](scripts/prelink-and-postprocess-houji.py)), and `boot.img` verification |
 | **Firmware Extraction** | [`scripts/download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`scripts/extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | Streams and verifies stock Xiaomi 14 GPU firmware into git-ignored `.cache/firmware/` per `board.toml` |
 | **Kernel Driver Archives** | [`scripts/build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`scripts/build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`scripts/build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`scripts/build-houji-usb.py`](scripts/build-houji-usb.py) / [`scripts/build-houji-iris.py`](scripts/build-houji-iris.py) | Builds static libraries for UFS/ADSP/Baseband/Audio/Torch/Haptics, DPU10/Display/Touch, Adreno 750 GPU, DWC3 USB, and Iris33 (idempotently applying submodule patches) |
 | **NativeMetal V2 & Shader Seed** | [`scripts/build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`scripts/build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | Applies `NativeMetal` V2 & Mesa IR3 patches to build 4 KiB-signed `NativeAdrenoMetal.bundle`, and optionally precompiles `air-cache.nmpack` from a local donor rootfs |

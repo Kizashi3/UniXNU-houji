@@ -1,6 +1,6 @@
 # 构建与打包指南（iOS 18.6.2 / `22G100`, `arm64e`）
 
-本文档说明如何基于本仓库源码与补丁，在 macOS 主机或 GitHub Actions Runner 上从零构建并打包 **Xiaomi 14（`houji`，SM8650）** 的 iOS 18.6.2 启动镜像。
+本文档说明如何基于本仓库源码与补丁，在 macOS 主机上从零构建并打包 **Xiaomi 14（`houji`，SM8650）** 的 iOS 18.6.2 启动镜像。
 
 > 开始前请务必阅读 [合规与分发规范](compliance-and-redistribution.md)，确认所有专有固件、Apple IPSW 资产与个人凭证仅存放于本地忽略目录，严禁提交至 Git 仓库或公开发布。
 
@@ -108,10 +108,10 @@ python3 device/scripts/build-houji-air-seed.py
 
 ## 6. 编译配套用户态组件
 
-- **键盘几何 / 手电筒 / 触觉时钟桥接库**：编译 `userland/HoujiKeyboardGeometry.mm` 为 `arm64e` 动态库并执行 4 KiB ad-hoc 签名（参见 `.github/workflows/houji-kb-dylib.yml`）。
+- **键盘几何 / 手电筒 / 触觉时钟桥接库**：编译 `userland/HoujiKeyboardGeometry.mm` 为 `arm64e` 动态库并执行 4 KiB ad-hoc 签名。
 - **CoreAudio 音频与线性马达 HAL 插件**：运行 `python3 tools/audio/build-houji-audio-hal.py` 生成 `HoujiAudio.driver`。
-- **账号与端侧解密工具**（可选）：运行 `bash tools/sapd/build-macos-ios.sh` 编译 `sapd-ios`、`redwood_anisetted` 与 `libhouji-mescal.dylib`（参见 `.github/workflows/houji-ios18-sapd.yml`）。
-- **100 GiB APFS Data 种子**：通过 `UniXNU/scripts/make-data-seed.py` 本地生成 `data-22G100-100g.dbr`（参见 `.github/workflows/houji-ios18-data-seed.yml`）。
+- **账号与端侧解密工具**（可选）：运行 `bash tools/sapd/build-macos-ios.sh` 编译 `sapd-ios`、`redwood_anisetted` 与 `libhouji-mescal.dylib`。
+- **100 GiB APFS Data 种子**：通过 `UniXNU/scripts/make-data-seed.py` 本地生成 `data-22G100-100g.dbr`。
 
 将上述用户态组件打包为 `NGPUADD2` 插件包（`houji-ios18-p1-nativemetal-v2.gpuaddon`）并把对应 SHA-256 CDHash 注册到外部 TrustCache Bundle（`trustcache-22G100-p1-nativemetal-v2.bundle`）。
 
@@ -155,28 +155,16 @@ fastboot boot houji-ios18-22G100-<tag>.img
 
 ---
 
-## 9. 标准一键出包（`scripts/package.sh` + `board.toml` + `package.yml`）
+## 9. 标准一键出包（`scripts/package.sh` + `board.toml`）
 
-本仓库已完整适配 UniXNU 标准一键出包配置（所有改动均仅位于 `Kizashi3/UniXNU-houji`，上游 `UniXNU` 与 `Kizashi3/uefi-houji` 仅以只读方式检出）：
+本仓库完整适配 UniXNU 标准一键出包配置（所有改动均仅位于本仓库，`UniXNU` 与 `Kizashi3/uefi-houji` 仅作只读检出）：
 
-- **本地一键检验 / 打包**（复制 `unixnu.local.toml.example` 为 `unixnu.local.toml` 填写本机路径与 `UNIXNU_UNIQUE_CHIP_ID`）：
-  ```bash
-  # 仅检查依赖、配置与 107 项 XNU 补丁序列（不触发编译）
-  scripts/package.sh --no-deps --check
+复制 `unixnu.local.toml.example` 为 `unixnu.local.toml`（已加入 `.gitignore`）并填写本机路径与 `UNIXNU_UNIQUE_CHIP_ID` 后执行：
 
-  # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json
-  UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os ios-18.6.2-22G100 --uefi ../uefi-houji
-  ```
-- **GitHub Actions 一键工作流**：在本仓库 Actions 中手动触发 **`.github/workflows/package.yml`**（需先在仓库 Secrets 中配置 8 位十六进制 `UNIXNU_UNIQUE_CHIP_ID`），构建完成后下载临时产物并删除运行记录。
+```bash
+# 仅检查依赖、配置与 107 项 XNU 补丁序列（不触发编译）
+scripts/package.sh --no-deps --check
 
-## 10. GitHub Actions 工作流
-
-本仓库提供 6 条只读权限（`permissions: contents: read`）的工作流：
-
-- `package.yml`：标准一键出包工作流（`workflow_dispatch`），只读检出 `UniXNU`、`NativeMetal` 与 `Kizashi3/uefi-houji` 并运行 `scripts/package.sh`
-
-- `houji-ios18-kernel.yml`：编译 XNU 11417.140.69 内核、全部板级驱动、ADT 与键盘库
-- `houji-ios18-nativemetal.yml`：编译 4 KiB 页 `arm64e` `NativeAdrenoMetal.bundle`（NativeMetal V2）
-- `houji-ios18-sapd.yml`：编译账号服务与自动解密组件
-- `houji-kb-dylib.yml`：独立构建键盘/手电筒/触觉桥接库
-- `houji-ios18-data-seed.yml`：按需在临时 Runner 生成 100 GiB APFS Data 种子骨架（结束后自动销毁临时镜像）
+# 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json
+UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os ios-18.6.2-22G100 --uefi ../uefi-houji
+```

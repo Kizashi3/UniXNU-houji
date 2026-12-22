@@ -32,9 +32,3 @@
 - 若本地使用 `scripts/pack-ios18-boot.py --fp-seed` 内嵌了个人 FairPlay 种子，生成的镜像属于**严格私有文件**，仅限本人在自有设备使用，绝不可对外传输或分享。
 - 对外交流或归档共享构建方法时，必须确保未启用 `--fp-seed`（可通过 `otool -l kernel-final.macho | grep __FP_SEED` 确认零匹配），且遵循“仅分享源码与补丁、由构建者在本地提取官方输入自行打包”的原则。
 
----
-
-## 四、GitHub Actions 权限与数据流约束
-
-1. 所有工作流均强制声明最小只读权限 `permissions: contents: read`，禁止自动推送分支或发布公开 Release。
-2. 外部固件与官方 IPSW 成员仅在临时 Runner 空间内流式拉取与即时编译，构建产物保留期受限且仅作源码构建验证使用。
