@@ -419,12 +419,18 @@ def main():
     adreno = OUT / 'adreno740'
     shutil.rmtree(adreno, ignore_errors=True)
     shutil.copytree(UNIXNU / 'drivers/Adreno740', adreno, ignore=shutil.ignore_patterns('.git'))
-    for patch in sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch')):
-        rev = subprocess.run(['patch', '-p1', '-R', '--dry-run', '--silent', '--force', '-d', str(adreno), '-i', str(patch)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if rev.returncode == 0:
-            continue
-        subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
+    adreno_patches = sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch'))
+    ah = hashlib.sha256()
+    for _pf in adreno_patches:
+        ah.update(_pf.name.encode('utf-8') + b'\0' + _pf.read_bytes() + b'\0')
+    _stamp = adreno / '.houji-patch-stamp'
+    if not (_stamp.is_file() and _stamp.read_text().strip() == ah.hexdigest()):
+        for patch in adreno_patches:
+            rev = subprocess.run(['patch', '-p1', '-R', '--dry-run', '--silent', '--force', '-d', str(adreno), '-i', str(patch)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if rev.returncode == 0:
+                continue
+            subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     smmu = OUT / 'armsmmu4k'
     shutil.rmtree(smmu, ignore_errors=True)
     shutil.copytree(kits / 'ArmSmmu4K', smmu, ignore=shutil.ignore_patterns('.git'))

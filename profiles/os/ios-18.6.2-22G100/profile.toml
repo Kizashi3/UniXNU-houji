@@ -28,7 +28,7 @@
 "tool" = "kits/XnuPrelink/emit_prelink.py"
 "kernel" = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
 "kernelcache_sha256" = "6a90ce97f3b8927c69235a0cf01b0d01a16f36b30dcc15fcf5a0f2d695df1c9d"
-"slide" = "-0x1000000"
+"slide" = "0"
 # AMFI kmod_start (0xfffffff0091bf4b4) is a null __realmain trampoline in 22G100;
 # the kernel patch calls _initializeAppleMobileFileIntegrity() before MAC lockdown.
 "early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff0091b469c"
@@ -139,7 +139,6 @@
 
 
 ["adt"."chosen"."u32"]
-"chip-id" = 0x8120
 "board-id" = 12
 "security-domain" = 1
 "certificate-production-status" = 0

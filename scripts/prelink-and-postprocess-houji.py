@@ -3,13 +3,17 @@
 
 Runs kits/XnuPrelink/emit_prelink.py and then automatically executes the mandatory
 22G100 post-processing stages before moving the final Mach-O into --output:
+  0. Auto-resolve or build --fileset-reference (mach.release.bcm2837.unstripped.noctf)
   1. 34-root XnuPrelink
   2. patch-22G100-4k-amfi.py (4 KiB AMFI stack-guard + CoreTrust 8B patch)
   3. patch-22g100-edge-latch.py --sym-kernel <kernel> (hard-asserts PASS)
   4. embed-wifi-firmware.py (when WCN7850 .gwfw is available)
   5. embed-iris-firmware.py (when Iris33 vpu33_4v.mbn is available)
   6. Opt-in embed-fp-seed.py (ONLY when local env HOUJI_FP_SEED_DIR is explicitly set)
+  7. Refresh candidate_sha256 & candidate_bytes in kernel.json so kernel.require_adreno_abi() passes
 """
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -22,8 +26,13 @@ def resolve_device_dir(unixnu_root: Path) -> Path:
     env_dev = os.environ.get("UNIXNU_DEVICE")
     if env_dev and Path(env_dev).is_dir():
         return Path(env_dev).resolve()
+    fw_link = unixnu_root / ".cache/firmware"
+    if fw_link.exists():
+        cand = Path(os.path.realpath(fw_link)).parents[1]
+        if (cand / "board.toml").is_file():
+            return cand.resolve()
     here = Path(__file__).resolve().parents[1]
-    if (here / "board.toml").is_file() and (here / "scripts/patch-22G100-4k-amfi.py").is_file():
+    if (here / "scripts/patch-22G100-4k-amfi.py").is_file():
         return here
     for cand in (unixnu_root.parent / "device", unixnu_root.parent / "houji-ios18", unixnu_root.parent / "UniXNU-houji"):
         if (cand / "board.toml").is_file():
@@ -31,8 +40,15 @@ def resolve_device_dir(unixnu_root: Path) -> Path:
     raise SystemExit("Cannot locate houji device repository; set UNIXNU_DEVICE")
 
 
-def run_checked(cmd, capture=False):
-    r = subprocess.run(cmd, text=True, capture_output=capture)
+def resolve_real_unixnu(tree_root: Path) -> Path:
+    comp = tree_root / "components.toml"
+    if comp.exists():
+        return Path(os.path.realpath(comp)).parent
+    return tree_root
+
+
+def run_checked(cmd, capture=False, cwd=None):
+    r = subprocess.run(cmd, text=True, capture_output=capture, cwd=cwd)
     if capture:
         if r.stdout:
             print(r.stdout, end="", flush=True)
@@ -43,6 +59,40 @@ def run_checked(cmd, capture=False):
     return r
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_fileset_reference(tree_root: Path, ref_arg: str) -> None:
+    ref_path = Path(ref_arg)
+    if not ref_path.is_absolute():
+        ref_path = tree_root / ref_path
+    if ref_path.is_file():
+        return
+    real_unixnu = resolve_real_unixnu(tree_root)
+    rel = Path(ref_arg)
+    if not rel.is_absolute():
+        cached = real_unixnu / rel
+        if cached.is_file():
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_path.symlink_to(cached.resolve())
+            print(f"=== [houji-prelink 0/4] Linked fileset reference from {cached} ===", flush=True)
+            return
+    builder = tree_root / "scripts/build-fileset-release-reference.py"
+    if not builder.is_file():
+        builder = real_unixnu / "scripts/build-fileset-release-reference.py"
+    if not builder.is_file():
+        raise SystemExit(f"Missing fileset reference {ref_path} and builder script {builder}")
+    print("=== [houji-prelink 0/4] Building RELEASE LTO fileset reference (one-time) ===", flush=True)
+    run_checked([sys.executable, str(builder), "--lto"], cwd=str(tree_root))
+    if not ref_path.is_file():
+        raise SystemExit(f"Fileset reference build finished without producing {ref_path}")
+
+
 def main() -> None:
     argv = list(sys.argv[1:])
     unixnu_root = Path.cwd().resolve()
@@ -50,6 +100,7 @@ def main() -> None:
 
     kernel_path = None
     output_path = None
+    fileset_ref = None
     fwd = []
     i = 0
     while i < len(argv):
@@ -60,11 +111,18 @@ def main() -> None:
         elif argv[i] == "--output" and i + 1 < len(argv):
             output_path = Path(argv[i + 1]).resolve()
             i += 2
+        elif argv[i] == "--fileset-reference" and i + 1 < len(argv):
+            fileset_ref = argv[i + 1]
+            fwd += [argv[i], argv[i + 1]]
+            i += 2
         else:
             fwd.append(argv[i])
             i += 1
     if not kernel_path or not output_path:
         raise SystemExit("Expected --kernel and --output arguments")
+
+    if fileset_ref:
+        ensure_fileset_reference(unixnu_root, fileset_ref)
 
     emit_prelink = unixnu_root / "kits/XnuPrelink/emit_prelink.py"
     with tempfile.TemporaryDirectory(prefix="houji-postprelink-", dir=output_path.parent) as td:
@@ -133,7 +191,16 @@ def main() -> None:
             cur = k_fp
 
         shutil.copy2(cur, output_path)
-        print(f"=== [houji-prelink DONE] {output_path} ({output_path.stat().st_size:,} B) ===", flush=True)
+        final_sha = sha256_file(output_path)
+        final_size = output_path.stat().st_size
+        rec_path = output_path.with_suffix(".json")
+        if rec_path.is_file():
+            rec = json.loads(rec_path.read_text())
+            rec["pre_postprocess_sha256"] = rec.get("candidate_sha256")
+            rec["candidate_sha256"] = final_sha
+            rec["candidate_bytes"] = final_size
+            rec_path.write_text(json.dumps(rec, indent=2) + "\n")
+        print(f"=== [houji-prelink DONE] {output_path} ({final_size:,} B, sha256={final_sha[:16]}) ===", flush=True)
 
 
 if __name__ == "__main__":

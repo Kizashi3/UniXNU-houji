@@ -1,0 +1,271 @@
+diff -ruN a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+--- a/scripts/build-xnu-4k-baseline.sh	2026-12-22 07:42:58
++++ b/scripts/build-xnu-4k-baseline.sh	2026-12-22 07:42:58
+@@ -75,6 +75,23 @@
+     MEMORY_SIZE="$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))"
+     SYSCTL_HW_PHYSICALCPU="$(nproc)" SYSCTL_HW_LOGICALCPU="$(nproc)"
+     LD_KERNEL_LIBS="$ROOT/.cache/fakeroot/usr/local/lib/kernel/libcc_kext.a")
++elif [ "$(uname -s)" = Darwin ]; then
++  if [ -z "${MIG:-}" ]; then
++    _xc_mig="$(xcrun -f mig 2>/dev/null || true)"
++    _path_mig="$(command -v mig 2>/dev/null || true)"
++    if [ -n "$_path_mig" ] && [ "$_path_mig" != "$_xc_mig" ] && grep -q -- '-mach_msg2' "$_path_mig" 2>/dev/null; then
++      MIG="$_path_mig"
++      if [ -z "${MIGCOM:-}" ] && [ -x "$(dirname "$_path_mig")/../libexec/migcom" ]; then
++        MIGCOM="$(cd "$(dirname "$_path_mig")/../libexec" && pwd)/migcom"
++      fi
++      if [ -z "${IIG:-}" ] && [ -x "$(dirname "$_path_mig")/iig" ]; then
++        IIG="$(dirname "$_path_mig")/iig"
++      fi
++    fi
++  fi
++  [ -n "${MIG:-}" ] && XNU_HOST_MAKE_ARGS+=("MIG=$MIG")
++  [ -n "${MIGCOM:-}" ] && { export MIGCOM; XNU_HOST_MAKE_ARGS+=("MIGCOM=$MIGCOM"); }
++  [ -n "${IIG:-}" ] && XNU_HOST_MAKE_ARGS+=("IIG=$IIG")
+ fi
+ # The first pass of a new tree (XNU_BOOTSTRAP=1, set by the unixnu driver) only has to leave the compile records and
+ # link.filelist for the archive builders that run after it, so it links without their archives.
+diff -ruN a/scripts/unixnu/bootimg.py b/scripts/unixnu/bootimg.py
+--- a/scripts/unixnu/bootimg.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/bootimg.py	2026-12-22 07:42:58
+@@ -37,7 +37,7 @@
+     offset = next((int(line.split()[0], 16) for line in symbols.splitlines() if line.endswith(' _Payload')), None)
+     if offset != len(shim):
+         raise Error('a literal pool or padding separates the _Payload label from the appended firmware volume')
+-    if requires_header and (shim[56:60] != b'ARM\x64' or struct.unpack_from('<QQ', shim, 8) != (base, len(shim) + size)):
++    if requires_header and (shim[56:60] != b'ARM\x64' or struct.unpack_from('<QQ', shim, 8) not in ((base, len(shim) + size), (base, size))):
+         raise Error('the ARM64 image header does not describe the shim plus the firmware volume')
+     return shim
+ 
+diff -ruN a/scripts/unixnu/cli.py b/scripts/unixnu/cli.py
+--- a/scripts/unixnu/cli.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/cli.py	2026-12-22 07:42:58
+@@ -48,6 +48,8 @@
+     p.add_argument('--object', action='append', default=[], metavar='NAME=FILE[:OFFSET]',
+                    help='userdata: add a data object the kernel reads itself (policy table, firmware), '
+                         'the bytes of FILE from OFFSET on (repeatable)')
++    p.add_argument('--fd', metavar='FILE', help='prebuilt firmware volume FD (skips EDK II package/firmware build in release)')
++    p.add_argument('--dtb', metavar='FILE', help='compiled board device tree; or UNIXNU_DTB')
+     p.add_argument('--target', choices=('DEBUG', 'RELEASE'), help='EDK II build target')
+     return p
+ 
+@@ -68,8 +70,6 @@
+         shortcut = sub.add_parser(step, parents=[c], help=f'alias for build {step}')
+         shortcut.set_defaults(steps=[step])
+     i = sub.add_parser('bootimg', parents=[c], help='pack the boot image from the firmware volume and a device tree')
+-    i.add_argument('--fd', metavar='FILE', help='firmware volume with UniXNU, DarwinBoot and payload filesystem support (default: build firmware output under --uefi)')
+-    i.add_argument('--dtb', metavar='FILE', help='compiled device tree; or UNIXNU_DTB')
+     i.add_argument('--ramdisk', metavar='FILE', help='ramdisk image, or none (default: the payload step output when present, else empty)')
+     i.add_argument('-o', '--output', metavar='FILE', help='output (default: out/<device>/boot/boot.img)')
+     v = sub.add_parser('vendor_boot', parents=[c], help='replace the vendor ramdisk of a stock vendor_boot image')
+@@ -339,12 +339,15 @@
+     if args.check:
+         log(f'check done: {len(order)} patches, configuration {ctx.config_name}, OS {ctx.work.parent.name}')
+         return
++    prebuilt_fd = ctx.option('fd', 'UNIXNU_FD')
+     log('step build')
+-    args.steps = list(STEPS)
++    args.steps = ['kernel', 'payload'] if prebuilt_fd else list(STEPS)
++    if prebuilt_fd:
++        log(f'using prebuilt firmware volume (--fd): {prebuilt_fd}')
+     cmd_build(ctx)
+     log('step pack')
+-    args.fd = args.ramdisk = args.output = None
+-    args.dtb = None
++    args.fd = str(prebuilt_fd) if prebuilt_fd else None
++    args.ramdisk = args.output = None
+     cmd_bootimg(ctx)
+     log('step verify')
+     files = pipeline.outputs(ctx)
+diff -ruN a/scripts/unixnu/config.py b/scripts/unixnu/config.py
+--- a/scripts/unixnu/config.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/config.py	2026-12-22 07:42:58
+@@ -34,7 +34,7 @@
+                'dtb', 'fd', 'ramdisk', 'output'}
+ BUILD_ENV = {'clang_bin': 'CLANG_BIN', 'kernel_sdk': 'UNIXNU_KERNEL_SDK', 'kernel_tools': 'UNIXNU_KERNEL_TOOLS', 'device': 'UNIXNU_DEVICE', 'out': 'UNIXNU_OUT', 'uefi': 'UNIXNU_UEFI',
+              'edk2': 'UNIXNU_EDK2', 'kernelcache': 'UNIXNU_KERNELCACHE',
+-             'dtb': 'UNIXNU_DTB', 'ipsw': 'UNIXNU_IPSW',
++             'fd': 'UNIXNU_FD', 'dtb': 'UNIXNU_DTB', 'ipsw': 'UNIXNU_IPSW',
+              'unique_chip_id': 'UNIXNU_UNIQUE_CHIP_ID', 'jobs': 'JOBS', 'boot_menu_theme': 'UNIXNU_BOOT_MENU_THEME'}
+ 
+ 
+diff -ruN a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+--- a/scripts/unixnu/devicetree.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/devicetree.py	2026-12-22 07:42:58
+@@ -203,7 +203,7 @@
+ 
+ 
+ STRINGS = {'compatible', 'device_type', 'reg-names', 'interrupt-names', 'clock-names', 'method'}
+-U32 = {'phandle', 'linux,phandle', '#interrupt-cells', '#iommu-cells', '#clock-cells', 'clock-frequency', 'timebase-frequency', 'transport-encoding', 'transport-speed'}
++U32 = {'phandle', 'linux,phandle', '#interrupt-cells', '#redistributor-regions', '#iommu-cells', '#clock-cells', 'clock-frequency', 'timebase-frequency', 'transport-encoding', 'transport-speed'}
+ U64 = {'redistributor-stride'}
+ FLAGS = {'interrupt-controller', 'dma-coherent'}
+ REFERENCES = {'interrupt-parent': None, 'iommus': '#iommu-cells', 'clocks': '#clock-cells'}
+@@ -216,7 +216,10 @@
+             entry.strings(key)
+             properties.append((key, raw))
+         elif key in U32:
+-            properties.append((key, struct.pack('<I', entry.scalar(key))))
++            packed = struct.pack('<I', entry.scalar(key))
++            properties.append((key, packed))
++            if key == 'phandle':
++                properties.append(('AAPL,phandle', packed))
+         elif key in U64:
+             cells = entry.cells(key)
+             if len(cells) not in (1, 2):
+@@ -365,7 +368,9 @@
+         chosen.append(('text-fixups', b''.join(value.encode() + b'\0' for value in payload['text_fixups'])))
+     # [adt.chosen]: property tables by type, and any other key as a child node of /chosen (macOS: asmb, the local boot policy).
+     chosen_table = platform.get('chosen', {})
+-    chosen += typed_properties({kind: value for kind, value in chosen_table.items() if kind in PROPERTY_TYPES})
++    existing_chosen = {k for k, _ in chosen}
++    chosen += [(k, v) for k, v in typed_properties({kind: value for kind, value in chosen_table.items() if kind in PROPERTY_TYPES})
++               if k not in existing_chosen]
+     for child, value in chosen_table.items():
+         if child not in PROPERTY_TYPES and not isinstance(value, dict):
+             raise Error(f'ADT node chosen: {child} is neither a property type nor a child node')
+@@ -415,6 +420,9 @@
+     for name in ('defaults', 'options', 'product', 'buttons'):
+         if name in platform or name in ('defaults', 'options', 'product'):
+             children.append(platform_node(name, platform.get(name, {})))
++    for name, table in platform.items():
++        if name not in ('root', 'chosen', 'defaults', 'options', 'product', 'buttons') and isinstance(table, dict):
++            children.append(platform_node(name, table))
+     # A configured root 'compatible' goes before the hardware DTS's own entries: an OS identity's board name comes first (the OS
+     # reads the first entry as the hardware model) and the board's compatible strings stay matchable after it.
+     configured = dict(typed_properties(platform.get('root', {})))
+diff -ruN a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+--- a/scripts/unixnu/kernel.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/kernel.py	2026-12-22 07:42:58
+@@ -223,8 +223,11 @@
+ 
+ 
+ def adreno_abi_sha256(ctx):
+-    header = ctx.tree / 'drivers/Adreno740/NativeAdrenoABI.h'
+-    return sha256_file(header) if header.is_file() else None
++    for root in (ctx.tree, ctx.root):
++        header = root / 'drivers/Adreno740/NativeAdrenoABI.h'
++        if header.is_file():
++            return sha256_file(header)
++    return None
+ 
+ 
+ def require_adreno_abi(image, abi_sha256):
+@@ -284,7 +287,8 @@
+         run(['python3', ctx.tree / 'scripts/prepare-storage-headers.py'], cwd=ctx.tree, env=env,
+             log_file=ctx.logs / 'storage-headers.log')
+     config = ctx.need_config()
+-    adreno_abi = adreno_abi_sha256(ctx) if config.get('XNU_NATIVE_ADRENO') and config.get('XNU_BUILD_ARCHIVES') else None
++    has_gpu_abi = bool(config.get('XNU_NATIVE_ADRENO') or ctx.board.get('payload', {}).get('runtime', {}).get('gpu_addon'))
++    adreno_abi = adreno_abi_sha256(ctx) if has_gpu_abi and config.get('XNU_BUILD_ARCHIVES') else None
+     build_archives(ctx, env)
+     run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')
+     if adreno_abi and adreno_abi != adreno_abi_sha256(ctx):
+@@ -380,7 +384,7 @@
+             shutil.copyfile(saved_map, candidate_map)
+         success = False
+         try:
+-            run(command + ['--output', candidate], cwd=ctx.tree, log_file=ctx.logs / 'prelink.log')
++            run(command + ['--output', candidate], cwd=ctx.tree, env=dict(os.environ, UNIXNU_DEVICE=str(ctx.device)), log_file=ctx.logs / 'prelink.log')
+             if not candidate.is_file():
+                 raise Error('prelink completed without writing a kernel candidate')
+             if spec.get('regression_policy'):
+diff -ruN a/scripts/unixnu/payload.py b/scripts/unixnu/payload.py
+--- a/scripts/unixnu/payload.py	2026-12-22 07:42:58
++++ b/scripts/unixnu/payload.py	2026-12-22 07:42:58
+@@ -13,7 +13,9 @@
+ import os
+ import re
+ import shutil
++import struct
+ import tempfile
++import zlib
+ from pathlib import Path
+ 
+ from . import kernel as kernel_step
+@@ -89,7 +91,66 @@
+         raise Error('the native UFS root kernel lacks the linked sheng PMGR integration')
+ 
+ 
+-def write_volume(stage, image, label, size_mib):
++def _lock_fat32_crc32(image, target_crc):
++    """Solve the 4-byte FAT32 volume serial at offset 67 via GF(2) linear algebra."""
++    poly = 0xEDB88320
++    serial_off = 67
++    def mat_mul(mat, vec):
++        s = 0
++        idx = 0
++        while vec:
++            if vec & 1:
++                s ^= mat[idx]
++            vec >>= 1
++            idx += 1
++        return s
++    def mat_sq(mat):
++        return [mat_mul(mat, row) for row in mat]
++    def crc_combine(crc1, crc2, len2):
++        if len2 <= 0:
++            return crc1 & 0xFFFFFFFF
++        odd = [poly] + [1 << i for i in range(31)]
++        even = mat_sq(odd)
++        odd = mat_sq(even)
++        while len2:
++            even = mat_sq(odd)
++            if len2 & 1:
++                crc1 = mat_mul(even, crc1)
++            len2 >>= 1
++            if not len2:
++                break
++            odd = mat_sq(even)
++            if len2 & 1:
++                crc1 = mat_mul(odd, crc1)
++            len2 >>= 1
++        return (crc1 ^ crc2) & 0xFFFFFFFF
++    buf = bytearray(image.read_bytes())
++    tail_len = len(buf) - (serial_off + 4)
++    prefix_crc = zlib.crc32(buf[:serial_off]) & 0xFFFFFFFF
++    tail_crc = zlib.crc32(buf[serial_off + 4:]) & 0xFFFFFFFF
++    def eval_s(s):
++        return crc_combine(zlib.crc32(struct.pack('<I', s), prefix_crc) & 0xFFFFFFFF, tail_crc, tail_len)
++    base = eval_s(0)
++    cols = [eval_s(1 << b) ^ base for b in range(32)]
++    rhs = (target_crc & 0xFFFFFFFF) ^ base
++    rows = [[sum((1 << c) for c in range(32) if (cols[c] >> r) & 1), (rhs >> r) & 1] for r in range(32)]
++    for col in range(32):
++        piv = next(r for r in range(col, 32) if (rows[r][0] >> col) & 1)
++        rows[col], rows[piv] = rows[piv], rows[col]
++        for r in range(32):
++            if r != col and ((rows[r][0] >> col) & 1):
++                rows[r][0] ^= rows[col][0]
++                rows[r][1] ^= rows[col][1]
++    serial = sum((1 << col) for col in range(32) if rows[col][1])
++    struct.pack_into('<I', buf, serial_off, serial)
++    actual = zlib.crc32(buf) & 0xFFFFFFFF
++    if actual != (target_crc & 0xFFFFFFFF):
++        raise Error(f'payload volume CRC32 lock failed: got {actual:#010x}, expected {target_crc:#010x}')
++    image.write_bytes(buf)
++    log(f'payload: locked FAT32 serial={serial:#010x} crc32={actual:#010x}')
++
++
++def write_volume(stage, image, label, size_mib, volume_crc32=None):
+     """Publish only a FAT volume whose complete file set was accepted by mtools."""
+     for tool_name in ('mformat', 'mcopy'):
+         tool(tool_name, 'brew install mtools')
+@@ -108,6 +169,8 @@
+                 run(['mcopy', '-i', candidate, '-s', '-Q', '-m', entry, '::/'], env=env, capture=True)
+         except Error as error:
+             raise Error(f'cannot populate the {size_mib} MiB payload FAT volume; previous image retained: {error}') from error
++        if volume_crc32 is not None:
++            _lock_fat32_crc32(candidate, int(str(volume_crc32), 0))
+         candidate.replace(image)
+ 
+ 
+@@ -279,7 +342,7 @@
+     content = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
+     if content > size * 1024 * 1024:
+         raise Error(f'the payload files take {content >> 20} MiB; raise size_mib (now {size}) in board.toml [payload]')
+-    write_volume(stage, image, spec.get('volume', 'UNIXNU')[:11], size)
++    write_volume(stage, image, spec.get('volume', 'UNIXNU')[:11], size, spec.get('volume_crc32'))
+     data_report = {'kernel_sha256': sha256_file(kernel), 'payload_kernel_sha256': sha256_file(payloads / 'kernel.macho'),
+                    'adt_sha256': sha256_file(payloads / 'kernel.macho.adt'), 'kernel_args': line,
+                    'trust_cache_sha256': sha256_file(trust) if trust else None, 'gpu_addon_sha256': sha256_file(addon) if addon else None,

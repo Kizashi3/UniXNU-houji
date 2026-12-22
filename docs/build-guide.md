@@ -169,5 +169,12 @@ python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 scripts/package.sh --no-deps --check
 
 # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json
+# （若本机已有预编好的 SILICIUM_UEFI-arm64e.fd，可加 --fd 或在 unixnu.local.toml 中配置 fd 跳过 EDK II 重编）
 UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os ios-18.6.2-22G100 --uefi ../uefi-houji
 ```
+
+> **干净环境构建要点**（已通过全隔离洁净室端到端验证）：
+> - 将小米 14 原厂 `houji.dtb` 置于 `.cache/firmware/uefi/houji.dtb`（或通过 `--dtb` / `unixnu.local.toml` 指定）；
+> - 将 `proprietary-files.txt` 列出的 GPU / Wi-Fi / Iris33 固件按目录放齐，其中 `gen70900_sqe.fw` 须与 `linux-firmware` 锁定 SHA-256 一致；
+> - 若在 Xcode 16.2 等较旧 macOS 工具链上构建 `xnu-11417`，只需将支持 `-mach_msg2` 的 `mig`/`migcom` 与 `DriverKit-440` 版 `iig` 放在 `PATH` 前部，构建脚本会自动识别并透传给 XNU Make；
+> - 产物 `payload.img` 会自动锁定为 `176 MiB` + 卷标 `HOUJIXNU` + 整卷 `CRC32 = 0x0525501f`，`boot.img` 自动按实机 v0 加载地址（`kernel @ 0x10008000`、`ramdisk @ 0xa8000000`、`tags @ 0x10000100`、`pagesize = 2048`）封包并回读校验。

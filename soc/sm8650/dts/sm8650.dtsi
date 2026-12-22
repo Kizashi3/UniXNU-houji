@@ -66,6 +66,7 @@
             device_type = "interrupt-controller";
             interrupt-controller;
             #interrupt-cells = <3>;
+            #redistributor-regions = <1>;
             phandle = <1>;
             reg = <0x0 0x17100000 0x0 0x10000>,
                   <0x0 0x17180000 0x0 0x200000>;

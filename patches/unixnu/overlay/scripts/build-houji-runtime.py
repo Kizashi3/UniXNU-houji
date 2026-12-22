@@ -5,7 +5,7 @@ Invoked by UniXNU/scripts/unixnu/runtime.py with --request <request.json>.
 Builds or stages:
   - 100 GiB APFS Data seed (data.dbr, preserved across rebuilds unless --init-data)
   - 4 KiB-signed arm64e NativeAdrenoMetal.bundle (NativeMetal V2) + optional air-cache.nmpack
-  - HoujiAudio.driver (CoreAudio Speaker + Actuator HAL)
+  - HoujiAudio.driver (CoreAudio Speaker + Actuator HAL -> audio/HoujiAudio.driver/)
   - HoujiKeyboardGeometry.dylib (keyboard geometry + flashlight + haptics clock bridge)
   - NGPUADD2 gpuaddon archive + external TrustCache bundle combining Apple 22G100 TrustCaches
     and SHA-256 CDHashes of all newly built arm64e binaries.
@@ -33,10 +33,27 @@ def extract_cdhash(path: Path) -> str:
     return m.group(1)
 
 
+def try_extract_cdhash(path: Path) -> str | None:
+    try:
+        head = path.read_bytes()[:4]
+    except OSError:
+        return None
+    if head not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        return None
+    res = subprocess.run(
+        ["codesign", "--display", "--verbose=4", str(path)],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return None
+    m = re.search(r"^CDHash=([0-9a-f]{40})$", res.stderr, re.M)
+    return m.group(1) if m else None
+
+
 def build_trustcache_module(cdhashes: list[str]) -> bytes:
     uniq = sorted({bytes.fromhex(h) for h in cdhashes})
     uid = hashlib.sha256(b"".join(uniq)).digest()[:16]
-    header = struct.pack("<I16sI", 1, uid, len(uniq))
+    header = struct.pack("<I16sI", 2, uid, len(uniq))
     entries = b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
     return header + entries
 
@@ -66,6 +83,27 @@ def decode_trustcache_file(path: Path) -> bytes:
     raise SystemExit(f"Unable to parse TrustCache payload from {path}")
 
 
+def resolve_unixnu_root(tree: Path) -> Path:
+    comp = tree / "components.toml"
+    if comp.exists():
+        return Path(os.path.realpath(comp)).parent
+    return tree
+
+
+def resolve_nativemetal_source(tree: Path, unixnu_root: Path, device: Path) -> Path:
+    cands = [
+        os.environ.get("NATIVE_METAL_DIR", ""),
+        str(tree / "drivers/NativeMetal"),
+        str(unixnu_root / "drivers/NativeMetal"),
+        str(device.parent / "NativeMetal"),
+        str(device.parent / "UniXNU/drivers/NativeMetal"),
+    ]
+    for c in cands:
+        if c and (Path(c) / "Cargo.toml").is_file():
+            return Path(c).resolve()
+    raise SystemExit(f"NativeMetal checkout not found (checked {cands}); set NATIVE_METAL_DIR")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--request", type=Path, required=True)
@@ -74,6 +112,7 @@ def main() -> None:
     req = json.loads(args.request.read_text())
     tree = Path(req["tree"]).resolve()
     device = Path(req["device"]).resolve()
+    unixnu_root = resolve_unixnu_root(tree)
     out_dir = Path(req["output"]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -107,24 +146,28 @@ def main() -> None:
         (out_dir / "generated.json").write_text(json.dumps(generated, indent=2) + "\n")
         return
 
-    nm_src = Path(os.environ.get("NATIVE_METAL_DIR", str(tree / "drivers/NativeMetal"))).resolve()
+    nm_src = resolve_nativemetal_source(tree, unixnu_root, device)
     nm_bundle = out_dir / "NativeAdrenoMetal.bundle"
-    if not nm_src.is_dir():
-        raise SystemExit(f"NativeMetal checkout not found at {nm_src}; set NATIVE_METAL_DIR")
-    subprocess.run([
+    nm_cmd = [
         sys.executable, str(device / req.get("nativemetal_tool", "scripts/build-houji-nativemetal.py")),
-        "--unixnu", str(tree),
+        "--unixnu", str(unixnu_root),
         "--source", str(nm_src),
         "--pagesize", "4096",
         "--out", str(nm_bundle),
-    ], check=True)
+    ]
+    if os.environ.get("CARGO_NET_OFFLINE", "").lower() in ("1", "true", "yes"):
+        nm_cmd.append("--offline")
+    air_seed = os.environ.get("HOUJI_AIR_SEED_PACK", "")
+    if air_seed and Path(air_seed).is_file():
+        nm_cmd += ["--seed-pack", str(Path(air_seed).resolve())]
+    subprocess.run(nm_cmd, check=True)
 
     kb_dylib = out_dir / "HoujiKeyboardGeometry.dylib"
     ios_sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
     subprocess.run([
         "xcrun", "--sdk", "iphoneos", "clang++",
         "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
-        "-dynamiclib", "-O2", "-fobjc-arc", "-Wall",
+        "-std=c++17", "-dynamiclib", "-O2", "-fobjc-arc", "-Wall",
         "-install_name", "/System/Library/Extensions/HoujiKeyboardGeometry.dylib",
         str(device / req.get("kb_source", "userland/HoujiKeyboardGeometry.mm")),
         "-lobjc", "-framework", "Foundation", "-framework", "CoreGraphics",
@@ -145,6 +188,7 @@ def main() -> None:
     audio_driver = audio_out / "HoujiAudio.driver"
 
     entries: list[tuple[str, int, bytes]] = [
+        ("addons/NativeAdrenoMetal.clients", 0o644, b"1\n"),
         ("addons/NativeAdrenoMetal.publish", 0o644, b"1\n"),
         ("addons/HoujiKeyboardGeometry.dylib", 0o755, kb_dylib.read_bytes()),
     ]
@@ -166,9 +210,25 @@ def main() -> None:
                 continue
             rel = fp.relative_to(audio_driver).as_posix()
             is_bin = fp.name == "HoujiAudio"
-            entries.append((f"addons/HoujiAudio.driver/{rel}", 0o755 if is_bin else 0o644, fp.read_bytes()))
+            entries.append((f"audio/HoujiAudio.driver/{rel}", 0o755 if is_bin else 0o644, fp.read_bytes()))
             if is_bin:
                 cdhashes.append(extract_cdhash(fp))
+
+    extra_dir = os.environ.get("HOUJI_EXTRA_ADDON_DIR", "")
+    if extra_dir and Path(extra_dir).is_dir():
+        extra_root = Path(extra_dir).resolve()
+        existing_names = {name for name, _, _ in entries}
+        for fp in sorted(extra_root.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(extra_root).as_posix()
+            if rel in existing_names:
+                continue
+            mode = 0o755 if os.access(fp, os.X_OK) else 0o644
+            entries.append((rel, mode, fp.read_bytes()))
+            h = try_extract_cdhash(fp)
+            if h:
+                cdhashes.append(h)
 
     body = bytearray()
     for name, mode, raw in entries:

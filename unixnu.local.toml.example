@@ -5,6 +5,12 @@
 # Path to local Kizashi3/uefi-houji (Mu-Silicium) checkout
 uefi = "../uefi-houji"
 
+# Optional: prebuilt arm64e DarwinBoot/Silicium UEFI volume (skips EDK II CLANGPDB build)
+# fd = ".cache/firmware/uefi/SILICIUM_UEFI-arm64e.fd"
+
+# Optional: stock Xiaomi 14 (houji) board DTB (defaults to .cache/firmware/uefi/houji.dtb)
+# dtb = ".cache/firmware/uefi/houji.dtb"
+
 # Optional: reuse an already-decompressed iOS 18.6.2 (22G100) iPhone15,2 kernelcache
 # kernelcache = "../work/donor-22G100/kernelcache.release.iphone15.macho"
 
