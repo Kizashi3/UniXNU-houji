@@ -1,0 +1,3107 @@
+diff -ruN a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp	2026-12-22 01:35:04
++++ b/cpp/air-to-nir/src/air_cache.cpp	2026-12-22 01:35:18
+@@ -243,6 +243,10 @@
+ 
+ bool mkdir_p(const std::string &path) {
+     if (path.empty()) return false;
++    {
++        struct stat st0{};
++        if (::stat(path.c_str(), &st0) == 0 && S_ISDIR(st0.st_mode)) return true;
++    }
+     std::string cur;
+     size_t start = 0;
+     if (path[0] == '/') {
+@@ -255,6 +259,11 @@
+         if (slash > start) {
+             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+             cur.append(path, start, slash - start);
++            struct stat exist_st{};
++            if (::stat(cur.c_str(), &exist_st) == 0 && S_ISDIR(exist_st.st_mode)) {
++                start = slash + 1;
++                continue;
++            }
+             if (::mkdir(cur.c_str(), 0755) == 0) {
+                 struct stat dst{};
+                 if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
+diff -ruN a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp	2026-12-22 01:35:04
++++ b/cpp/air-to-nir/src/air_metadata.cpp	2026-12-22 01:35:18
+@@ -623,16 +623,27 @@
+         }
+     }
+ 
+-    // Parse !air.sampler_states: !{!"air.sampler_state", ptr @__air_sampler_state}
++    // Parse !air.sampler_states: !{!"air.sampler_state", ptr @__air_sampler_state} (or wrapped bitcast / 1-op node)
+     if (auto it = mod.named_metadata.find("air.sampler_states"); it != mod.named_metadata.end()) {
+         uint32_t next_idx = 0;
+         for (uint32_t nid : it->second) {
+             const AirMetadata *m = get_md(mod, nid);
+-            if (!m || m->kind != MdKind::Node || m->operands.size() < 2) continue;
+-            const AirMetadata *gv_md = get_md(mod, m->operands[1]);
+-            if (gv_md && gv_md->kind == MdKind::Value && mod.lookup_global(gv_md->val_id)) {
+-                if (!mod.inline_sampler_global_idx.count(gv_md->val_id)) {
+-                    mod.inline_sampler_global_idx[gv_md->val_id] = next_idx++;
++            if (!m || m->kind != MdKind::Node || m->operands.empty()) continue;
++            const uint32_t op_idx = (m->operands.size() >= 2) ? 1u : 0u;
++            const AirMetadata *gv_md = get_md(mod, m->operands[op_idx]);
++            if (!gv_md || gv_md->kind != MdKind::Value) continue;
++            uint32_t target_vid = gv_md->val_id;
++            for (int depth = 0; depth < 4 && !mod.lookup_global(target_vid); ++depth) {
++                const AirConstant *c = mod.lookup_constant(nullptr, target_vid);
++                if (c && c->kind == ValueKind::ConstExprCast && !c->elems.empty()) {
++                    target_vid = c->elems[0];
++                } else {
++                    break;
++                }
++            }
++            if (mod.lookup_global(target_vid)) {
++                if (!mod.inline_sampler_global_idx.count(target_vid)) {
++                    mod.inline_sampler_global_idx[target_vid] = next_idx++;
+                 }
+             }
+         }
+diff -ruN a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp	2026-12-22 01:35:04
++++ b/cpp/air-to-nir/src/air_to_nir.cpp	2026-12-22 01:35:18
+@@ -4412,6 +4412,20 @@
+             return av;
+         }
+         if (c.kind == ValueKind::ConstExprCast && !c.elems.empty()) {
++            // Older/precompiled AIR may encode constexpr sampler as `inttoptr (i64 raw0 to %struct._sampler_t addrspace(2)*)`!
++            if (c.opcode == 10u && is_sampler_ptr_type(c.type_id)) {
++                uint64_t raw0 = 0x007bff0000080a49ull;
++                if (const AirConstant *ic = cur_mod_->lookup_constant(nullptr, c.elems[0]);
++                    ic && ic->kind == ValueKind::ConstInt) {
++                    raw0 = ic->int_val;
++                }
++                AirVal sv{};
++                sv.type_id = c.type_id;
++                sv.is_ptr = true;
++                sv.ptr = register_inline_sampler_raw(raw0, 0ull, "__air_inttoptr_sampler",
++                                                     cur_mod_->types[c.type_id].elem_type);
++                return sv;
++            }
+             // Apple AIR folds GEP off a null constant/device pointer in dead/FC-guarded branches
+             // (e.g. VideoToolbox VTMTSComputeFunction) into `inttoptr (i64 offset to ptr addrspace(2))`.
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+@@ -4422,6 +4436,11 @@
+             }
+             AirVal src = get_val(fn, empty_map_, c.elems[0]);
+             if (src.is_ptr) {
++                if (src.ptr.kind == PtrKind::ConstGlobalData && is_sampler_ptr_type(c.type_id)) {
++                    src.type_id = c.type_id;
++                    src.ptr = promote_cglob_to_inline_sampler(src.ptr, cur_mod_->types[c.type_id].elem_type);
++                    return src;
++                }
+                 src.type_id = c.type_id;
+                 if (c.type_id < cur_mod_->types.size() && cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                     src.ptr.pointee_tid = cur_mod_->types[c.type_id].elem_type;
+@@ -4445,6 +4464,106 @@
+         return make_zero_val(c.type_id);
+     }
+ 
++    bool is_sampler_ptr_type(uint32_t tid) const {
++        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
++        const AirType &pt = cur_mod_->types[tid];
++        if (pt.kind != TypeKind::Pointer || pt.is_opaque_ptr) return false;
++        if (pt.elem_type >= cur_mod_->types.size()) return false;
++        const AirType &et = cur_mod_->types[pt.elem_type];
++        return (et.kind == TypeKind::Opaque || et.kind == TypeKind::Struct) && et.name.find("sampler") != std::string::npos;
++    }
++
++    PointerRef register_inline_sampler_raw(uint64_t raw0, uint64_t raw1, const std::string &gname, uint32_t pointee_tid) {
++        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            for (uint32_t i = 0; i < meta_.inline_samplers.size(); ++i) {
++                if (meta_.inline_samplers[i].desc_slot == slot) { stage_idx = i; break; }
++            }
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            if (compact_slots_enabled_) {
++                const uint32_t cs = alloc_compact_cat5_slot(2);
++                if (cs != UINT32_MAX) slot = cs;
++            }
++            mark_compact_slot_used(slot);
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
++            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
++            si.raw_state[0] = raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", gname.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = gname;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee_tid;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
++    PointerRef promote_cglob_to_inline_sampler(const PointerRef &cg, uint32_t pointee_tid) {
++        uint64_t raw0 = 0x007bff0000080a49ull, raw1 = 0ull;
++        if (cg.local_var) {
++            auto it = const_global_shadow_.find(cg.local_var);
++            if (it != const_global_shadow_.end() && !it->second.empty()) {
++                uint64_t bo = 0ull;
++                if (cg.byte_offset) eval_const_u64(cg.byte_offset, bo);
++                const size_t wi = static_cast<size_t>(bo / 4ull);
++                const auto &w = it->second;
++                if (wi + 1u < w.size()) {
++                    raw0 = static_cast<uint64_t>(w[wi]) | (static_cast<uint64_t>(w[wi + 1u]) << 32);
++                    if (wi + 3u < w.size()) {
++                        raw1 = static_cast<uint64_t>(w[wi + 2u]) | (static_cast<uint64_t>(w[wi + 3u]) << 32);
++                    }
++                }
++            }
++        }
++        return register_inline_sampler_raw(raw0, raw1, "__air_cglob_sampler", pointee_tid);
++    }
++
++    PointerRef resolve_sampler_ptr(const PointerRef &in) {
++        if (in.kind == PtrKind::Sampler || in.kind == PtrKind::InlineSampler || in.kind == PtrKind::GlobalAddr) {
++            return in;
++        }
++        if (in.kind == PtrKind::ConstGlobalData) {
++            return promote_cglob_to_inline_sampler(in, in.pointee_tid);
++        }
++        // Never allow an Invalid / LocalAlloca / non-sampler PointerRef (desc_slot == 0) to alias buffer slot 0 (fb0)!
++        return register_inline_sampler_raw(0x007bff0000080a49ull, 0ull, "__air_fallback_sampler", in.pointee_tid);
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -4466,9 +4585,8 @@
+         const bool is_inline_smp = (sit != cur_mod_->inline_sampler_global_idx.end()) ||
+                                    starts_with(gv.name, "__air_sampler_state");
+         if (is_inline_smp) {
+-            // Decode Apple AIR [2 x i64] constexpr sampler bitfield first, then deduplicate and
+-            // allocate dense stage-wide bindless slots [176..191] across main + linked/stitched modules
+-            // so separate AIR modules never collide on slot 176 or wrap modulo 16!
++            // Decode Apple AIR [2 x i64] / i64 constexpr sampler bitfield first, then deduplicate and
++            // allocate dense stage-wide bindless slots [176..191] (or compact <16) across main + linked/stitched modules.
+             uint64_t raw0 = 0x007bff0000080049ull, raw1 = 0;
+             if (gv.init_val_id > 0) {
+                 const AirConstant *ic = cur_mod_->lookup_constant(nullptr, gv.init_val_id - 1u);
+@@ -4479,61 +4597,10 @@
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                if (compact_slots_enabled_) {
+-                    const uint32_t cs = alloc_compact_cat5_slot(2);
+-                    if (cs != UINT32_MAX) slot = cs;
+-                }
+-                mark_compact_slot_used(slot);
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++            PointerRef pr = register_inline_sampler_raw(raw0, raw1, gv.name, gv.value_type_id);
++            if (pr.kind == PtrKind::InlineSampler) {
++                const_global_ptrs_[gkey] = pr;
+             }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
+-            const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+         if (gv.addr_space == 3) {
+@@ -7204,7 +7271,7 @@
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
+             }
+             const PointerRef &stex_ptr = tex_ptr;
+-            const PointerRef &smp_ptr = args[1].ptr;
++            const PointerRef smp_ptr = resolve_sampler_ptr(args[1].ptr);
+             const bool is_gather = starts_with(name, "air.gather_");
+             const bool is_grad = contains(name, "_grad");
+             const bool is_compare = starts_with(name, "air.sample_compare_") || contains(name, "compare_");
+@@ -7522,7 +7589,8 @@
+             // Handle copying opaque resource handles (array<texture2d/sampler/buffer, N>, Texture, Sampler)
+             // into LocalAlloca without erroneously attempting scalar i32 loads from PtrKind::Texture!
+             if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+-                (src_p.kind == PtrKind::Texture || src_p.kind == PtrKind::Sampler || src_p.is_resource_array_ptr)) {
++                (src_p.kind == PtrKind::Texture || src_p.kind == PtrKind::Sampler ||
++                 src_p.kind == PtrKind::InlineSampler || src_p.is_resource_array_ptr)) {
+                 for (uint32_t off = 0; off + 8u <= nbytes; off += 8u) {
+                     AirVal ev{};
+                     ev.is_ptr = true;
+diff -ruN a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp	2026-12-22 01:35:04
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp	2026-12-22 01:35:18
+@@ -77,13 +77,13 @@
+     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v40-inlsmp2-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v40-inlsmp2-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v40-inlsmp2-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v40-inlsmp2-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -614,7 +614,7 @@
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v122-inlsmp2-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (force_fine_deriv) tag += "-finederiv";
+diff -ruN a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+--- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h	2026-12-22 01:35:04
++++ b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h	2026-12-22 03:03:04
+@@ -59,6 +59,16 @@
+ #define NM_A750_VSC_MIN_BO_BYTES        UINT32_C(0x2802000)
+ #define NM_A750_VSC_SLOT_STRIDE         UINT32_C(0x2900000) /* 41 MiB per VSC slot for double-buffered A750 CB */
+ #define NM_A750_VSC_CB_MIN_BO_BYTES     (2u * NM_A750_VSC_SLOT_STRIDE)
++/* Compact A750 VSC slot layout for memory-constrained iOS (6 MiB/slot, 12.125 MiB double-buffered CB). */
++#define NM_A750_VSC_COMPACT_PRIM_STRM_PITCH NM_A740_VSC_PRIM_STRM_PITCH
++#define NM_A750_VSC_COMPACT_DRAW_STRM_PITCH NM_A740_VSC_DRAW_STRM_PITCH
++#define NM_A750_VSC_COMPACT_PRIM_OFFSET     NM_A740_VSC_PRIM_OFFSET
++#define NM_A750_VSC_COMPACT_DRAW_OFFSET     NM_A740_VSC_DRAW_OFFSET
++#define NM_A750_VSC_COMPACT_SIZE_OFFSET     NM_A740_VSC_SIZE_OFFSET
++#define NM_A750_VSC_COMPACT_STATE_OFFSET    NM_A740_VSC_STATE_OFFSET
++#define NM_A750_VSC_COMPACT_MIN_BO_BYTES    NM_A740_VSC_MIN_BO_BYTES
++#define NM_A750_VSC_COMPACT_SLOT_STRIDE     UINT32_C(0x610000) /* 6.0625 MiB per slot */
++#define NM_A750_VSC_COMPACT_CB_MIN_BO_BYTES (2u * NM_A750_VSC_COMPACT_SLOT_STRIDE)
+ 
+ typedef struct NmA740VscPlan {
+     uint32_t pipe_w;
+diff -ruN a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h	2026-12-22 01:35:04
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h	2026-12-22 03:03:04
+@@ -198,6 +198,7 @@
+ 
+ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
++uint64_t nm_pm4_a740_get_hw_vsc_passes(void);
+ void nm_pm4_a740_reset_pass_emit_stats(void);
+ /* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */
+ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
+diff -ruN a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp	2026-12-22 01:35:04
++++ b/cpp/pm4-a740/src/emitter.cpp	2026-12-22 03:36:29
+@@ -535,7 +535,7 @@
+         return false;
+     }
+     const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
+-    if (gmem_plan && samples > 1u) {
++    if (gmem_plan && samples != 1u && samples != 2u && samples != 4u) {
+         g_pm4_last_tag = "fb_gmem_msaa";
+         return false;
+     }
+@@ -563,10 +563,10 @@
+             tp.stride_bytes = gmem_pitch;
+             tp.array_pitch_bytes = 0u;
+             tp.mip_levels = 1u;
+-            tp.sample_count = 1u;
++            tp.sample_count = samples;
+             tp.pixel_format = att.pixel_format;
+             tp.layout = NM_LAYOUT_LINEAR;
+-            tp.tex_type = NM_A740_TEX_2D;
++            tp.tex_type = (samples > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
+         } else {
+             tp.gpu_va = att.va;
+             tp.width = att.width ? att.width : rp.render_width;
+@@ -1339,7 +1339,7 @@
+     const uint32_t lrz_active_slots =
+         std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
+     const uint32_t vsc_min_bo_bytes =
+-        (limits.chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
++        (limits.chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_VSC_COMPACT_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
+         const auto rspan = relocs_by_cmd[idx];
+         for (const auto &rel : rspan) {
+@@ -5744,9 +5744,27 @@
+                                 vsc_pipes_ok &&
+                                 !has_general_midpass_barrier &&
+                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
++                            // Keep compact full-screen cleared or multi-barrier FB-fetch passes (e.g.
++                            // MercuryPosterExtension 3-draw Fluidity SDF) in 3 MiB on-chip GMEM SRAM
++                            // instead of flushing the entire RT to LPDDR5X DRAM on every FB-fetch barrier!
++                            // Sparse 1-barrier loaded compositing passes (backboardd) stay in SYSMEM.
++                            const bool a750_msaa_fb_keep_gmem =
++                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                                ((rp.sample_count ? rp.sample_count : 1u) > 1u) &&
++                                !has_general_midpass_barrier;
++                            const bool a750_compact_fb_keep_gmem =
++                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                                ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
++                                !has_general_midpass_barrier &&
++                                (pass_draw_count >= 1u && pass_draw_count <= 8u) &&
++                                (fb_fetch_barrier_count >= 1u) &&
++                                ((!fb_has_loaded_color && gmem_active_tiles <= 32u) ||
++                                 (fb_has_loaded_color && fb_fetch_barrier_count >= 2u && gmem_active_tiles <= 16u));
+                             const bool a750_large_loaded_fb_demote =
+                                 !a750_linear_heavy_fb_keep_gmem &&
+                                 !a750_vsc_fb_keep_gmem &&
++                                !a750_msaa_fb_keep_gmem &&
++                                !a750_compact_fb_keep_gmem &&
+                                 (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
+                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                 !rp.has_depth_stencil &&
+@@ -5755,6 +5773,8 @@
+                             if (!pre_vsc_fb_guard_disabled() &&
+                                 !a750_linear_heavy_fb_keep_gmem &&
+                                 !a750_vsc_fb_keep_gmem &&
++                                !a750_msaa_fb_keep_gmem &&
++                                !a750_compact_fb_keep_gmem &&
+                                 (fb_persistent_1x_ok ||
+                                  a750_large_loaded_fb_demote ||
+                                  (gmem_active_tiles > 4u &&
+@@ -6788,9 +6808,13 @@
+                                 st = writer.append_ib2_block(binning_body_batch.words.data(), bin_ib2_count,
+                                                              &bin_ib2_offset);
+                                 if (st != NM_EMIT_OK) return st;
++                                const uint64_t a750_slot_stride =
++                                    (limits.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES)
++                                        ? NM_A750_VSC_SLOT_STRIDE
++                                        : NM_A750_VSC_COMPACT_SLOT_STRIDE;
+                                 const uint64_t vsc_va = cb_pass
+                                     ? (limits.vsc_bo_va +
+-                                       static_cast<uint64_t>((cb_vsc_slot_idx++) & 1u) * NM_A750_VSC_SLOT_STRIDE)
++                                       static_cast<uint64_t>((cb_vsc_slot_idx++) & 1u) * a750_slot_stride)
+                                     : limits.vsc_bo_va;
+                                 if (cb_pass) {
+                                     // Switch from BOTH (preamble + LRZ base setup) to BV for concurrent binning:
+@@ -11366,6 +11390,10 @@
+ 
+ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
+     return nm::pm4::g_pm4_msaa_gmem_emitted.load(std::memory_order_relaxed);
++}
++
++uint64_t nm_pm4_a740_get_hw_vsc_passes(void) {
++    return nm::pm4::g_hw_vsc_passes.load(std::memory_order_relaxed);
+ }
+ 
+ void nm_pm4_a740_reset_pass_emit_stats(void) {
+diff -ruN a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-22 01:35:04
++++ b/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-22 03:03:04
+@@ -2243,7 +2243,7 @@
+                          uint32_t chip_id) {
+     out_vsc = {};
+     const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+-    const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
++    const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_COMPACT_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+     if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
+         vsc_bo_bytes < min_bo_bytes) {
+         return false;
+@@ -2253,13 +2253,20 @@
+     uint32_t prim_offset = 0u;
+     uint32_t draw_offset = 0u;
+     uint32_t size_offset = 0u;
+-    if (is_a750) {
+-        // Adreno 750 fixed 40 MiB/slot layout (1 MiB prim / 256 KiB draw, no dynamic pitch scaling).
++    if (is_a750 && vsc_bo_bytes >= NM_A750_VSC_MIN_BO_BYTES) {
++        // Adreno 750 full 40 MiB/slot layout (1 MiB prim / 256 KiB draw).
+         prim_pitch = NM_A750_VSC_PRIM_STRM_PITCH;
+         draw_pitch = NM_A750_VSC_DRAW_STRM_PITCH;
+         prim_offset = NM_A750_VSC_PRIM_OFFSET;
+         draw_offset = NM_A750_VSC_DRAW_OFFSET;
+         size_offset = NM_A750_VSC_SIZE_OFFSET;
++    } else if (is_a750) {
++        // Adreno 750 compact iOS 6 MiB/slot layout (128 KiB prim / 64 KiB draw per pipe).
++        prim_pitch = NM_A750_VSC_COMPACT_PRIM_STRM_PITCH;
++        draw_pitch = NM_A750_VSC_COMPACT_DRAW_STRM_PITCH;
++        prim_offset = NM_A750_VSC_COMPACT_PRIM_OFFSET;
++        draw_offset = NM_A750_VSC_COMPACT_DRAW_OFFSET;
++        size_offset = NM_A750_VSC_COMPACT_SIZE_OFFSET;
+     } else {
+         // Adreno 740: scale per-pipe VSC stream pitches proportionally when NATIVE_METAL_VSC_BO_MB > 8 MiB
+         // (default 8 MiB or NM_A740_VSC_MIN_BO_BYTES gives scale=1 -> bit-exact 128 KiB / 64 KiB layout).
+diff -ruN a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp	2026-12-22 01:35:04
++++ b/cpp/pm4-a740/src/ib_writer.cpp	2026-12-22 03:03:04
+@@ -2613,7 +2613,9 @@
+     const bool enable_cb =
+         a750 && a750_concurrent_bin_enabled() &&
+         limits_.vsc_bo_va != 0ULL &&
+-        limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
++        (limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES ||
++         (limits_.vsc_bo_bytes >= NM_A750_VSC_COMPACT_CB_MIN_BO_BYTES &&
++          limits_.vsc_bo_bytes < NM_A750_VSC_MIN_BO_BYTES));
+     if (enable_cb) {
+         const uint32_t set_off[2] = {
+             CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),
+diff -ruN a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-22 01:35:04
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-22 04:16:05
+@@ -9,6 +9,13 @@
+ #endif
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#if !TARGET_OS_OSX
++#include "nmv2_ios18_sdk_compat.h"
++#endif
++#if !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
++static inline void nuwa_ios18_prepare_backboardd_display(void) {}
++static inline void nuwa_ios18_start_backboardd_scanout(unsigned, id<MTLDevice>) {}
++#endif
+ #if __has_include(<IOSurface/IOSurface.h>)
+ #import <IOSurface/IOSurface.h>
+ #else
+@@ -155,6 +162,7 @@
+ 
+ #include "NativeMetalV2FFI.h"
+ #include "NativeMetalXR10.h"
++#include "NativeMetalYCbCr.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+@@ -542,6 +550,55 @@
+     if (!utf8 || utf8[0] == '\0') return NO;
+     const size_t len = strlen(utf8);
+     if (len >= 960u) return NO;
++#if !TARGET_OS_OSX
++    {
++        typedef int (*sb_check_fn)(pid_t, const char *, int, ...);
++        static sb_check_fn sSbCheck = nullptr;
++        static int sIsSandboxed = -1;
++        static dispatch_once_t sSbOnce;
++        dispatch_once(&sSbOnce, ^{
++            sSbCheck = (sb_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
++            sIsSandboxed = (sSbCheck && sSbCheck(getpid(), nullptr, 0) == 1) ? 1 : 0;
++        });
++        if (sSbCheck && sIsSandboxed == 1) {
++            // Canonicalize /var -> /private/var and /tmp -> /private/tmp: Seatbelt
++            // SANDBOX_FILTER_PATH compares literal physical paths without symlink resolution.
++            char canonDir[1024] = {0};
++            const char *srcDir = utf8;
++            if (strncmp(utf8, "/var/", 5) == 0 || strcmp(utf8, "/var") == 0) {
++                if (snprintf(canonDir, sizeof(canonDir), "/private%s", utf8) >= (int)sizeof(canonDir)) {
++                    return NO;
++                }
++                srcDir = canonDir;
++            } else if (strncmp(utf8, "/tmp/", 5) == 0 || strcmp(utf8, "/tmp") == 0) {
++                if (snprintf(canonDir, sizeof(canonDir), "/private%s", utf8) >= (int)sizeof(canonDir)) {
++                    return NO;
++                }
++                srcDir = canonDir;
++            }
++            char cleanDir[1024] = {0};
++            size_t clen = strlcpy(cleanDir, srcDir, sizeof(cleanDir));
++            if (clen >= sizeof(cleanDir)) return NO;
++            while (clen > 1 && cleanDir[clen - 1] == '/') {
++                cleanDir[--clen] = '\0';
++            }
++            // Darwin sandbox_check(SANDBOX_FILTER_PATH) returns 1 for non-existent paths even
++            // when writing inside the parent is allowed! Walk up to the deepest existing ancestor.
++            char probeAnc[1024] = {0};
++            strlcpy(probeAnc, cleanDir, sizeof(probeAnc));
++            struct stat ancSt{};
++            while (stat(probeAnc, &ancSt) != 0) {
++                char *slash = strrchr(probeAnc, '/');
++                if (!slash || slash == probeAnc) break;
++                *slash = '\0';
++            }
++            // SANDBOX_FILTER_PATH (1) | SANDBOX_CHECK_NO_REPORT (0x40000000)
++            if (sSbCheck(getpid(), "file-write-create", 1 | 0x40000000, probeAnc) != 0) {
++                return NO;
++            }
++        }
++    }
++#endif
+ 
+     BOOL isDir = NO;
+     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+@@ -615,6 +672,24 @@
+         return NO;
+     };
+ 
++#if !TARGET_OS_OSX
++    // SBRendererService has no writable cache path under iOS 18 Sandbox; skip disk probing to avoid
++    // Sandbox deny log spam (it still uses the read-only air-cache.nmpack seed pack and in-memory cache).
++    {
++        const char *prog = getprogname();
++        if (prog != nullptr && strcmp(prog, "SBRendererService") == 0) return nil;
++    }
++    // On iOS 18, only try ~/Library/Caches before _CS_DARWIN_USER_CACHE_DIR when inside an app
++    // container (/private/var/mobile/Containers/); system daemons/Photos use _CS_DARWIN_USER_CACHE_DIR.
++    {
++        NSString *iosCaches =
++            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
++        if (iosCaches.length > 0 && ([iosCaches hasPrefix:@"/private/var/mobile/Containers/"] || [iosCaches hasPrefix:@"/var/mobile/Containers/"])) {
++            NSString *dir = [iosCaches stringByAppendingPathComponent:subName];
++            if (tryDir(dir, nullptr, NO)) return dir;
++        }
++    }
++#endif
+     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
+     if (darwinCache.length > 0) {
+         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
+@@ -747,7 +822,8 @@
+             const char *progName = getprogname();
+             if (progName && strcmp(progName, "backboardd") == 0) {
+                 const struct passwd *pw = getpwuid(geteuid());
+-                const char *home = (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : "/var/mobile";
++                const char *rawHome = (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : "/private/var/mobile";
++                const char *home = (strcmp(rawHome, "/var/mobile") == 0) ? "/private/var/mobile" : rawHome;
+                 NSString *iosDir = [NSString stringWithFormat:@"%s/Library/Caches/com.apple.backboardd/air-v3", home];
+                 BOOL isD = NO;
+                 BOOL okIos = NO;
+@@ -1152,8 +1228,17 @@
+                                                          uint32_t chipId,
+                                                          uint32_t *outFg,
+                                                          uint32_t *outBg) {
++#if !TARGET_OS_OSX
++    (void)chipId;
++    // Keep all iOS queues on Ring 0 (p=0 compositor, p=1 client) under gpu-preempt=1:
++    // eliminates A750 CP preemption switch timeouts (no kernel GPU restart hook on houji)
++    // and guarantees strict Ring 0 FIFO ordering for scheduled_present=YES.
++    if (outFg) *outFg = isCompositor ? 0u : 1u;
++    if (outBg) *outBg = isCompositor ? 0u : 1u;
++#else
+     if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
+     if (outBg) *outBg = isCompositor ? 0u : 3u;
++#endif
+ }
+ static inline void nm_v2_default_gpu_priorities(bool isCompositor,
+                                                 uint32_t *outFg,
+@@ -1243,7 +1328,12 @@
+     if (e != nullptr && e[0] != '\0') {
+         return (strcmp(e, "0") == 0) ? YES : NO;
+     }
++#if !TARGET_OS_OSX
++    (void)chipId;
++    return NO;
++#else
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
++#endif
+ }
+ #if NM_V2_HAS_AIR_REFLECTION_TYPES
+ static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
+@@ -1340,6 +1430,11 @@
+     out[2] = nm_v2_map_tex_swizzle(ch.blue, NM_A740_SWIZ_BLUE);
+     out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
+ }
++static inline void nm_v2_apply_bgr10xr_opaque_alpha(uint64_t mtlFmt, uint8_t out[4]) {
++    if ((mtlFmt == 554ULL || mtlFmt == 555ULL) && out[3] == NM_A740_SWIZ_ALPHA) {
++        out[3] = NM_A740_SWIZ_ONE;
++    }
++}
+ 
+ static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
+     if (!desc) return 1;
+@@ -1727,6 +1822,13 @@
+ // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
+ // when caller explicitly declares read/view-only usage (never Unknown=0, RenderTarget,
+ // ShaderWrite, ShaderAtomic, or unfamiliar SPI bits).
++static inline BOOL nm_v2_iosurface_is_ycbcr_fourcc(IOSurfaceRef surf) {
++    if (!surf) return NO;
++    const uint32_t fcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
++    return (fcc == 0x34323076u /* '420v' */ || fcc == 0x34323066u /* '420f' */ ||
++            fcc == 0x78343230u /* 'x420' */ || fcc == 0x78663230u /* 'xf20' */);
++}
++
+ static inline BOOL nm_v2_is_strict_ro_texture_usage(MTLTextureUsage usage) {
+     const MTLTextureUsage kAllowedRo = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+     return (usage != MTLTextureUsageUnknown) && ((usage & ~kAllowedRo) == 0);
+@@ -2322,15 +2424,20 @@
+             val = (int)kmode;
+         }
+     }
++#if TARGET_OS_OSX
+     if (val == 0) {
+         size_t len = sizeof(val);
+         if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+             len = sizeof(val);
+-            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+-                val = 0;
++            if (sysctlbyname("kern.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
++                len = sizeof(val);
++                if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
++                    val = 0;
++                }
+             }
+         }
+     }
++#endif
+     const int clamped = (val >= 0 && val <= 2) ? val : 0;
+     sCachedMode.store(clamped, std::memory_order_relaxed);
+     sLastCheckNs.store(nowNs ? nowNs : 1ULL, std::memory_order_release);
+@@ -2853,6 +2960,9 @@
+ }
+ 
+ static std::atomic<bool> gNmWsFinishHooked{false};
++static std::atomic<int> gNmDiagCaTripleOk{0};
++static std::atomic<int> gNmDiagCaBeginOk{0};
++static std::atomic<int> gNmDiagCaFreeOk{0};
+ static std::atomic<bool> gNmWsInExternalUpdate{false};
+ static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+@@ -2871,8 +2981,13 @@
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+ 
+-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
++    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY (default ON on iOS unless ca-triple-buffer=0)
++#if TARGET_OS_OSX
++    const bool wantTripleArg = nm_v2_bootarg_set("ca-triple-buffer=1");
++#else
++    const bool wantTripleArg = !nm_v2_bootarg_set("ca-triple-buffer=0");
++#endif
++    if (wantTripleArg) {
+         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+         unsigned index = ~0u;
+@@ -2891,6 +3006,7 @@
+             const bool wantTriple = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
+             setOption(index, wantTriple);
+             gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);
++            gNmDiagCaTripleOk.store(1, std::memory_order_relaxed);
+         }
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)",
+                ok ? "set" : "not found", index);
+@@ -2938,8 +3054,13 @@
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
+     }
+ 
+-    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
+-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
++    gNmDiagCaBeginOk.store(haveBegin ? 1 : 0, std::memory_order_relaxed);
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: CAWindowServerDisplay hooks begin=%d finish=%d",
++           haveBegin ? 1 : 0, gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1 : 0);
++
++    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook (opt-in; HW VBlank drives exact 120Hz phase)
++    const bool wantFreeWakeArg = nm_v2_bootarg_set("ca-free-wakeup=1");
++    if (wantFreeWakeArg) {
+         char args[2048] = {};
+         size_t sz = sizeof(args) - 1;
+         unsigned hz = 120u;
+@@ -2982,10 +3103,10 @@
+             if (now < due) return due < grid ? due : grid;
+             return now > ahead ? now : ahead;
+         }));
++        gNmDiagCaFreeOk.store(1, std::memory_order_relaxed);
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     }
+ }
+-#if TARGET_OS_OSX
+ static inline uint64_t nm_v2_physical_memory_bytes(void) {
+     static uint64_t sPhys = 0ULL;
+     static dispatch_once_t sOnce;
+@@ -2994,22 +3115,17 @@
+     });
+     return sPhys;
+ }
+-#endif
+-// Use post-carveout usable RAM thresholds (12 GiB -> 16 GB class such as OPD2404 at 13.82 GiB;
++// Use post-carveout usable RAM thresholds (12 GiB -> 16 GB class such as OPD2404/houji at ~14 GiB;
+ // 20 GiB -> 24+ GB class such as PJA110/xigua at 21.97 GiB and desktop macOS UMA systems).
+ static inline BOOL nm_v2_is_large_uma_macos(void) {
+ #if TARGET_OS_OSX
+     return nm_v2_physical_memory_bytes() >= (12ULL * 1024ULL * 1024ULL * 1024ULL);
+ #else
+-    return NO;
++    return nm_v2_physical_memory_bytes() >= (6ULL * 1024ULL * 1024ULL * 1024ULL);
+ #endif
+ }
+ static inline BOOL nm_v2_is_xlarge_uma_macos(void) {
+-#if TARGET_OS_OSX
+     return nm_v2_physical_memory_bytes() >= (20ULL * 1024ULL * 1024ULL * 1024ULL);
+-#else
+-    return NO;
+-#endif
+ }
+ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
+     static BOOL sEn = NO;
+@@ -3022,11 +3138,19 @@
+     return sEn && !nm_v2_is_window_server_proc();
+ }
+ static inline uint64_t nm_v2_owned_pool_max_single_bytes(void) {
++#if TARGET_OS_OSX
+     return nm_v2_large_bo_pool_enabled() ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
++#else
++    return nm_v2_large_bo_pool_enabled() ? (64ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
++#endif
+ }
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     if (!nm_v2_large_bo_pool_enabled()) return 64ULL * 1024ULL * 1024ULL;
++#if TARGET_OS_OSX
+     return nm_v2_is_xlarge_uma_macos() ? (512ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
++#else
++    return nm_v2_is_xlarge_uma_macos() ? (256ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
++#endif
+ }
+ static inline size_t nm_v2_owned_pool_max_count(void) {
+     return nm_v2_large_bo_pool_enabled() ? 512u : kNMV2OwnedPoolMaxCount;
+@@ -3144,7 +3268,10 @@
+     if (nm_v2_is_xlarge_uma_macos()) {
+         return nm_v2_is_window_server_proc() ? (15000ULL * 1000ULL * 1000ULL) : (2000ULL * 1000ULL * 1000ULL);
+     }
+-    return 500ULL * 1000ULL * 1000ULL;
++    if (nm_v2_is_window_server_proc()) {
++        return 8000ULL * 1000ULL * 1000ULL;
++    }
++    return 1500ULL * 1000ULL * 1000ULL;
+ }
+ #define kNMV2OwnedTexPoolMaxCount nm_v2_owned_tex_pool_max_count()
+ #define kNMV2VolatileIdleTtlNs    nm_v2_volatile_idle_ttl_ns()
+@@ -3845,6 +3972,9 @@
+     uint64_t _diagIoSurfaceRejBudget;
+     std::unordered_map<uint32_t, NMV2RwSeenIdentity> _rwSeenIoSurfaces;
+     uint64_t _diagSubmitCount;
++    std::atomic<uint64_t> _lastClientGpuSubmitNs;
++    std::atomic<uint64_t> _clientSlowUntilNs;
++    std::atomic<uint64_t> _lastPosterPaceNs;
+     std::atomic<uint64_t> _cpuDirtyEpoch;
+     // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
+     NSLock *_directCommitLock; // #510 P5-5: closes window between quarantine check & nm_v2_batch_commit (order: _directCommitLock -> _shadowCond)
+@@ -6648,6 +6778,36 @@
+                 found = YES;
+                 needsRedescribe = YES;
+             }
++        } else if (!found && kind == NM_RES_BUFFER) {
++            // Best-fit staging/buffer BO reuse within [allocBytes, min(2*allocBytes, allocBytes + 256 KiB)]
++            // (eliminates kernel BoAlloc/BoMap churn for varying map tile & UBO upload sizes).
++            const uint64_t maxSlack = 256ULL * 1024ULL;
++            const uint64_t maxBucketBytes =
++                (allocBytes <= (UINT64_MAX - maxSlack))
++                    ? std::min<uint64_t>(allocBytes <= (UINT64_MAX / 2ULL) ? (allocBytes * 2ULL) : UINT64_MAX,
++                                         allocBytes + maxSlack)
++                    : UINT64_MAX;
++            auto bestIt = pool.end();
++            uint64_t bestBytes = UINT64_MAX;
++            for (auto it = pool.begin(); it != pool.end(); ++it) {
++                const NMV2PooledOwnedBo &e = *it;
++                if (e.epoch != _ownedBoPoolEpoch || e.kind != kind || e.layout != layout ||
++                    (requireCpuPtr && !e.res.cpu_ptr) ||
++                    e.allocBytes < allocBytes || e.allocBytes > maxBucketBytes) {
++                    continue;
++                }
++                if (bestIt == pool.end() || e.allocBytes < bestBytes) {
++                    bestIt = it;
++                    bestBytes = e.allocBytes;
++                }
++            }
++            if (bestIt != pool.end()) {
++                poppedInfo = bestIt->res;
++                poppedEpoch = bestIt->epoch;
++                poolBytes = (poolBytes >= bestIt->allocBytes) ? (poolBytes - bestIt->allocBytes) : 0ULL;
++                pool.erase(bestIt);
++                found = YES;
++            }
+         }
+     }
+     if (found && needsRedescribe) {
+@@ -7331,6 +7491,7 @@
+             const uint32_t curSeed = isNonCoherent ? IOSurfaceGetSeed(iosurface) : 0u;
+             const BOOL needCpuSync = isNonCoherent && idleHit->_res.token_id != 0 &&
+                 (curSeed != idleHit->_lastSyncedSeed || curSeed == 0u ||
++                 nm_v2_iosurface_is_ycbcr_fourcc(iosurface) ||
+                  idleHit->_cpuMappedDirectly.load(std::memory_order_acquire));
+             idleHit->_idleSinceNs = 0ULL;
+             _diagIoSurfaceIdleHits += 1ULL;
+@@ -9024,8 +9185,19 @@
+                 rBud = self->_diagIoSurfaceRejBudget;
+                 [self->_ioSurfaceRootCond unlock];
+             }
++            if (n == 256u || n == 2048u) {
++                os_log(nm_v2_os_log(),
++                       "nmv2-stage1-diag triple=%d begin=%d finish=%d free=%d large_uma=%d ubwc_mode=%d phys_mb=%llu",
++                       gNmDiagCaTripleOk.load(std::memory_order_relaxed),
++                       gNmDiagCaBeginOk.load(std::memory_order_relaxed),
++                       gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1 : 0,
++                       gNmDiagCaFreeOk.load(std::memory_order_relaxed),
++                       nm_v2_is_large_uma_macos() ? 1 : 0,
++                       nm_v2_dpu_ubwc_scanout_mode(self->_dev),
++                       (unsigned long long)(nm_v2_physical_memory_bytes() >> 20));
++            }
+             os_log(nm_v2_os_log(),
+-                   "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
++                   "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu vsc=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
+                    n,
+@@ -9033,6 +9205,7 @@
+                    (unsigned long long)ps.sysmem_emitted,
+                    (unsigned long long)ps.a740_high_tile_demoted,
+                    (unsigned long long)nm_pm4_a740_get_msaa_gmem_emitted(),
++                   (unsigned long long)nm_pm4_a740_get_hw_vsc_passes(),
+                    (unsigned long long)fb.gmem_kept,
+                    (unsigned long long)fb.sysmem_demoted,
+                    (unsigned long long)poolH,
+@@ -9087,7 +9260,9 @@
+         }
+         NmV2ImportSeed entry{};
+         entry.token_id = r->_res.token_id;
+-        entry.seed = IOSurfaceGetSeed(r->_iosurface);
++        // Video decoders (VtHost / software decode) may update YCbCr IOSurface bytes without
++        // bumping IOSurfaceGetSeed(); pass seed=0 so kernel impwSeedSkip always cleans cache.
++        entry.seed = nm_v2_iosurface_is_ycbcr_fourcc(r->_iosurface) ? 0u : IOSurfaceGetSeed(r->_iosurface);
+         entry.reserved = 0u;
+         if (heapSeeds.empty() && stackCount < 128u) {
+             stackSeeds[stackCount++] = entry;
+@@ -9426,7 +9601,8 @@
+             }
+             BOOL needsUpload = NO;
+             [_shadowCond lock];
+-            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
++            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) ||
++                          (curSeed == 0u) || nm_v2_iosurface_is_ycbcr_fourcc(r->_iosurface) || hasDirectAlias;
+             [_shadowCond unlock];
+             BOOL copyOk = YES;
+             if (needsUpload) {
+@@ -9882,6 +10058,7 @@
+         _rtCompletionExecutor.reset();
+     }
+     if (_dev) {
++        nm_v2_ycbcr::evict_device((uintptr_t)_dev);
+         if (_tier2TexHeap.token_id != 0) {
+             nm_v2_resource_destroy(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                    _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -10890,6 +11067,8 @@
+     BOOL _isPvrtcEmulated;
+     BOOL _xr10FP16; // Set only by the private allocator or a verified scanout import.
+     MTLPixelFormat _pvrtcRequestedFormat;
++    std::shared_ptr<nm_v2_ycbcr::YCbCrBacking> _ycbcrBacking;
++    MTLPixelFormat _ycbcrLogicalFormat;
+     BOOL _wsUbwcCandidate;
+     BOOL _nonNativeScanout;
+     std::atomic<bool> _submittedDrawable;
+@@ -12787,6 +12966,7 @@
+     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
++    NSMutableArray<NMV2ResidencySet *> *_residencySets;
+     NSMutableArray<NMV2CmdSegment *> *_segments;
+     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
+     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
+@@ -12945,6 +13125,7 @@
+ - (void)_executeCommitOnSubmitQueue;
+ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers;
+ - (void)_runCommitTimeUboCopies;
++- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
+ - (void)_completeWithWaitCode:(int32_t)wrc
+                  fenceRetired:(BOOL)fenceRetired
+                   deviceState:(NMV2DeviceState *)capturedState
+@@ -14982,6 +15163,7 @@
+         tex->_bufShadowSrcSliceStride = sliceStride;
+         tex->_bufShadowDstSliceStride = shadowSliceStride;
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+         nm_v2_sync_buffer_shadow_tex(tex);
+         nm_v2_buffer_register_child_view(self, tex->_res.token_id);
+         return tex;
+@@ -15018,6 +15200,7 @@
+     tex->_gpuReadOnly = _isGpuRo;
+     tex->_isImmutableGpuRo = _isGpuRo;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+     nm_v2_buffer_register_child_view(self, tex->_res.token_id);
+     return tex;
+ }
+@@ -15260,6 +15443,22 @@
+ @end
+ 
+ @implementation NMV2Texture
++static inline void nm_v2_ycbcr_refresh_tex(NMV2Texture *t) {
++    if (!t || !t->_ycbcrBacking) return;
++    NMV2Texture *root = t->_parentTexture ? (NMV2Texture *)t->_parentTexture : t;
++    uint8_t *directDst = (root->_layout == NM_LAYOUT_LINEAR) ? (uint8_t *)root->_res.cpu_ptr : nullptr;
++    const size_t directPitch = directDst ? (size_t)root->_bytesPerRow : 0u;
++    const size_t directSize = directDst ? (size_t)root->_res.size_bytes : 0u;
++    const bool didConv = nm_v2_ycbcr::refresh_if_needed(
++        t->_ycbcrBacking.get(), root, directDst, directPitch, directSize);
++    if (didConv && directDst) {
++        NmV2Device *dev = nm_v2_dev_ptr(root->_device, root->_backendBox);
++        if (dev && root->_res.token_id != 0) {
++            nm_v2_resource_mark_cpu_written(dev, root->_res.token_id, root->_res.token_generation,
++                                            root->_res.token_kind, root->_res.token_flags);
++        }
++    }
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
+ - (instancetype)init {
+     self = [super init];
+@@ -15291,7 +15490,7 @@
+         nm_v2_unmap_tex_swizzle(_swizzle[3], MTLTextureSwizzleAlpha));
+ }
+ - (MTLTextureType)textureType { return _desc.textureType; }
+-- (MTLPixelFormat)pixelFormat { return _isPvrtcEmulated ? _pvrtcRequestedFormat : _desc.pixelFormat; }
++- (MTLPixelFormat)pixelFormat { return _ycbcrLogicalFormat ? _ycbcrLogicalFormat : (_isPvrtcEmulated ? _pvrtcRequestedFormat : _desc.pixelFormat); }
+ - (NSUInteger)width { return _desc.width; }
+ - (NSUInteger)height { return _desc.height; }
+ - (NSUInteger)depth { return _desc.depth; }
+@@ -15339,7 +15538,7 @@
+     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
+     return nullptr;
+ }
+-- (IOSurfaceRef)iosurface { return _iosurface; }
++- (IOSurfaceRef)iosurface { return _iosurface ? _iosurface : (_ycbcrBacking ? _ycbcrBacking->surface : nullptr); }
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? ((_iosurfaceShadowRoot->_rotMode != 0u) ? _bytesPerRow : _iosurfaceShadowRoot->_origBpr) : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
+@@ -16765,6 +16964,7 @@
+     if (_hasD32S8MipPlanes && _d32s8RootTex != nil) {
+         uint8_t childSwiz[4]{};
+         nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
++    nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)pixelFormat, childSwiz);
+         uint8_t compSwiz[4]{};
+         for (int c = 0; c < 4; ++c) {
+             compSwiz[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
+@@ -16793,15 +16993,24 @@
+          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
+          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+          (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4));
++    if (_ycbcrBacking) {
++        nm_v2_ycbcr_refresh_tex(self);
++    }
++    const uint32_t ycbcrViewBackingMtl = (_ycbcrBacking != nullptr)
++        ? ((pixelFormat == _ycbcrLogicalFormat) ? (uint32_t)_desc.pixelFormat : nm_v2_ycbcr::backing_pixel_format((uint32_t)pixelFormat))
++        : 0u;
++    const BOOL isYcbcrView = (_ycbcrBacking != nullptr && ycbcrViewBackingMtl != 0u);
+     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
+     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
+         pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+-    const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
+-        ? (uint16_t)NM_FMT_STENCIL8
+-        : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+-                          : (isPvrtcView
+-                             ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
+-                             : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
++    const uint16_t viewFmt = xr10View ? parentFmt : isYcbcrView
++        ? nm_v2_map_mtl_pixel_format((uint64_t)ycbcrViewBackingMtl)
++        : (isX32Stencil8View
++           ? (uint16_t)NM_FMT_STENCIL8
++           : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
++                             : (isPvrtcView
++                                ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
++                                : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat))));
+     if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
+         NM_V2_XR10_EVENT(_device, 4, pixelFormat, _desc.width, _desc.height, _bytesPerRow, parentFmt);
+         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
+@@ -17047,7 +17256,7 @@
+         ? ((_desc.depth >> levelRange.location) ? (_desc.depth >> levelRange.location) : 1)
+         : (_desc.depth ? _desc.depth : 1);
+     MTLTextureDescriptor *vdesc = [_desc copy];
+-    vdesc.pixelFormat = pixelFormat;
++    vdesc.pixelFormat = isYcbcrView ? (MTLPixelFormat)ycbcrViewBackingMtl : pixelFormat;
+     vdesc.textureType = textureType;
+     vdesc.width = viewW;
+     vdesc.height = viewH;
+@@ -17071,6 +17280,10 @@
+     }
+     view->_parentTexture = self;
+     view->_pinnedParentTexture = YES;
++    if (isYcbcrView) {
++        view->_ycbcrBacking = _ycbcrBacking;
++        view->_ycbcrLogicalFormat = pixelFormat;
++    }
+     pinTransferred = YES;
+     view->_iosurface = _iosurface;
+     if (view->_iosurface) CFRetain(view->_iosurface);
+@@ -17130,6 +17343,7 @@
+ 
+     uint8_t childSwiz[4]{};
+     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
++    nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)pixelFormat, childSwiz);
+     for (int c = 0; c < 4; ++c) {
+         view->_swizzle[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
+     }
+@@ -18489,6 +18703,7 @@
+     tex->_layout = layout;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+     nm_v2_log_tex_layout("heap", desc, fmt, layout, totalBytes);
+     if (!isDepthStencil && (layout == NM_LAYOUT_UBWC_4 || layout == NM_LAYOUT_TILED_6_3)) {
+         static const BOOL sLogHeapUbwc = []() {
+@@ -18994,7 +19209,7 @@
+     bo->_res = info;
+     if (poolEligible && poolEpoch != 0ULL) {
+         bo->_ownedPoolEpoch = poolEpoch;
+-        bo->_ownedPoolAllocBytes = targetBytes;
++        bo->_ownedPoolAllocBytes = (info.size_bytes > targetBytes) ? info.size_bytes : targetBytes;
+     }
+     const size_t boCap = (size_t)bo->_res.size_bytes;
+     const size_t clampedAlloc = (allocBytes < boCap) ? allocBytes : boCap;
+@@ -24417,13 +24632,20 @@
+ - (BOOL)setGPUPriority:(NSUInteger)priority {
+     return [self setGPUPriority:priority offset:0];
+ }
++static inline uint32_t nm_v2_clamp_ios_ring0_prio(NSUInteger p) {
++#if !TARGET_OS_OSX
++    return (p == 0u) ? 0u : 1u;
++#else
++    return (uint32_t)p;
++#endif
++}
+ - (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset {
+     (void)offset;
+     if (priority == 3 || priority > 5) return NO;
+     _gpuPriority = priority;
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
++        nm_v2_device_set_priority(st->_dev, nm_v2_clamp_ios_ring0_prio(_gpuPriority), nm_v2_clamp_ios_ring0_prio(_bgPriority));
+     }
+     return YES;
+ }
+@@ -24437,7 +24659,7 @@
+     _bgPriority = priority;
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
++        nm_v2_device_set_priority(st->_dev, nm_v2_clamp_ios_ring0_prio(_gpuPriority), nm_v2_clamp_ios_ring0_prio(_bgPriority));
+     }
+     return YES;
+ }
+@@ -24448,7 +24670,7 @@
+     _bgPriority = bgPriority;
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
++        nm_v2_device_set_priority(st->_dev, nm_v2_clamp_ios_ring0_prio(_gpuPriority), nm_v2_clamp_ios_ring0_prio(_bgPriority));
+     }
+     return YES;
+ }
+@@ -24462,9 +24684,7 @@
+     NMV2_LOCK(self) {
+         if (_residencySets.count > 0) queueSets = [_residencySets copy];
+     }
+-    for (NMV2ResidencySet *rs in queueSets) {
+-        [cb useResidencySet:rs];
+-    }
++    [cb _applyResidencySetsBeforeCommit:queueSets];
+     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
+     // (and outside `_queueCond` to maintain strict lock hierarchy!).
+     [cb _registerCommittedShadowWritesIfNeeded];
+@@ -24733,6 +24953,15 @@
+                         candDraws == 0u && candDispatches > 0u) {
+                         break;
+                     }
++#if !TARGET_OS_OSX
++                    // Stage 3d: On iOS single-ring (Ring 0 shared with backboardd under
++                    // gpu-preempt=1), never coalesce multiple non-compositor render-pass CBs
++                    // into one giant atomic submit (e.g. MercuryPosterExtension merging 6
++                    // full-screen passes into a 70 ms Ring 0 stall ahead of backboardd).
++                    if (!nm_v2_is_window_server_proc() && combinedDraws > 0u && candDraws > 0u) {
++                        break;
++                    }
++#endif
+                     if (!candidates) {
+                         candidates = [[NSMutableArray alloc] initWithCapacity:8];
+                     }
+@@ -24940,9 +25169,10 @@
+         if ([a isKindOfClass:[NMV2Buffer class]]) {
+             NMV2Buffer *b = (NMV2Buffer *)a;
+             if (b->_res.token_id != 0) {
+-                nm_v2_latch_buffer_gpu_written(b);
++                const uint32_t isWr = b->_isGpuRo ? 0u : 1u;
++                if (isWr) nm_v2_latch_buffer_gpu_written(b);
+                 nm_v2_batch_use_resource(batch, b->_res.token_id, b->_res.token_generation,
+-                                         b->_res.token_kind, b->_res.token_flags, 1u);
++                                         b->_res.token_kind, b->_res.token_flags, isWr);
+             }
+         } else if ([a isKindOfClass:[NMV2Texture class]]) {
+             NMV2Texture *t = (NMV2Texture *)a;
+@@ -25078,19 +25308,49 @@
+     (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
+ }
+ - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
++- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets {
++    NSMutableArray<NMV2ResidencySet *> *sets = nil;
++    NMV2_LOCK(self) {
++        if (_residencySets.count > 0) {
++            sets = _residencySets;
++            _residencySets = nil;
++        }
++    }
++    if (queueSets.count > 0) {
++        if (!sets) {
++            sets = [queueSets mutableCopy];
++        } else {
++            for (NMV2ResidencySet *rs in queueSets) {
++                if (rs && [sets indexOfObjectIdenticalTo:rs] == NSNotFound) {
++                    [sets addObject:rs];
++                }
++            }
++        }
++    }
++    if (sets.count == 0) return;
++    for (NMV2ResidencySet *rs in sets) {
++        if (!rs || ![rs isKindOfClass:[NMV2ResidencySet class]]) continue;
++        NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
++        if (allocs.count == 0) continue;
++        if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
++        for (NMV2CmdSegment *seg in _segments) {
++            if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
++        }
++        NMV2_LOCK(self) {
++            if (!_residencySnapshots) _residencySnapshots = [[NSMutableArray alloc] init];
++            [_residencySnapshots addObject:allocs];
++            [_retainedObjects addObject:allocs];
++        }
++    }
++}
+ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
+     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
+-    NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
+-    if (allocs.count == 0) return;
+-    if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
+-    for (NMV2CmdSegment *seg in _segments) {
+-        if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
+-    }
+     NMV2_LOCK(self) {
+-        if (!_residencySnapshots) _residencySnapshots = [[NSMutableArray alloc] init];
+-        [_residencySnapshots addObject:allocs];
+-        [_retainedObjects addObject:allocs];
++        if (!_residencySets) _residencySets = [[NSMutableArray alloc] init];
++        if ([_residencySets indexOfObjectIdenticalTo:rs] == NSNotFound) {
++            [_residencySets addObject:rs];
++        }
+     }
+ }
+ - (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+@@ -26954,6 +27214,78 @@
+                                                sharedArenaDirtyBos.size());
+     }
+ 
++#if !TARGET_OS_OSX
++    // Stage 3e: sticky slow-client Ring 0 backpressure + PosterExtension breathing window
++    // (zero locks/reservations held -> 100% deadlock-free).
++    // - Fast 120 Hz apps (e.g. Maps @ ~3.5 ms/frame): <= 2 in-flight (full triple-buffered
++    //   pipelining, zero wait overhead).
++    // - Heavy non-compositor clients (>= 5 ms/submit): sticky 500 ms window holding maxInFlight=1
++    //   so two 11 ms passes never stack back-to-back on Ring 0 ahead of backboardd.
++    // - Heavy *PosterExtension live previews (e.g. MercuryPosterExtension 11 ms Fluidity passes):
++    //   cooperative 30 Hz (33.3 ms) cadence yields ~22 ms unobstructed Ring 0 headroom to
++    //   backboardd between live-wallpaper frames (zero impact on Maps, games, or normal apps).
++    static const bool sDisableIosRing0Pace = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_IOS_RING0_PACE");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    static const bool sIsPosterExtProc = []() {
++        const char *pn = getprogname();
++        return (pn != nullptr && strstr(pn, "PosterExtension") != nullptr);
++    }();
++    static const bool sDisablePosterPace = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_POSTER_PACE");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (!sDisableIosRing0Pace && !hasExistingError && !nm_v2_is_window_server_proc() &&
++        st && st->_dev && (_diagDrawCount > 0u || _diagDispatchCount > 0u)) {
++        const uint64_t nowNs = nm_v2_uptime_ns();
++        const uint64_t slowUntil = st->_clientSlowUntilNs.load(std::memory_order_relaxed);
++        bool isSlowClient = (slowUntil != 0ULL && nowNs < slowUntil);
++        uint64_t subF = 0ULL, compF = 0ULL;
++        if (nm_v2_device_fence_state(st->_dev, &subF, &compF) == NM_V2_OK && subF > compF) {
++            const uint64_t inFlight = subF - compF;
++            const uint64_t lastSubNs = st->_lastClientGpuSubmitNs.load(std::memory_order_relaxed);
++            const bool oldestSlow =
++                (lastSubNs != 0ULL && nowNs > lastSubNs && (nowNs - lastSubNs) >= 5000000ULL);
++            if (isSlowClient || oldestSlow) {
++                const uint64_t tWait0 = nowNs;
++                (void)nm_v2_wait_fence(st->_dev, subF, 250000000ULL);
++                const uint64_t tAfter = nm_v2_uptime_ns();
++                const uint64_t gpuSpan = (lastSubNs != 0ULL && tAfter > lastSubNs) ? (tAfter - lastSubNs) : (tAfter - tWait0);
++                if (gpuSpan >= 5000000ULL) {
++                    st->_clientSlowUntilNs.store(tAfter + 500000000ULL, std::memory_order_relaxed);
++                    isSlowClient = true;
++                }
++            } else if (inFlight >= 2ULL) {
++                const uint64_t tWait0 = nowNs;
++                (void)nm_v2_wait_fence(st->_dev, subF - 1ULL, 250000000ULL);
++                const uint64_t tAfter = nm_v2_uptime_ns();
++                if ((tAfter - tWait0) >= 5000000ULL) {
++                    (void)nm_v2_wait_fence(st->_dev, subF, 250000000ULL);
++                    const uint64_t tDone = nm_v2_uptime_ns();
++                    st->_clientSlowUntilNs.store(tDone + 500000000ULL, std::memory_order_relaxed);
++                    isSlowClient = true;
++                }
++            }
++        }
++        if (sIsPosterExtProc && !sDisablePosterPace && isSlowClient && _diagDrawCount > 0u) {
++            constexpr uint64_t kPosterFramePeriodNs = 33333333ULL; // 30 Hz live preview cadence
++            constexpr uint64_t kPosterMaxSleepNs = 22000000ULL;
++            const uint64_t curNs = nm_v2_uptime_ns();
++            const uint64_t prevPaceNs = st->_lastPosterPaceNs.load(std::memory_order_relaxed);
++            if (prevPaceNs != 0ULL && curNs > prevPaceNs && (curNs - prevPaceNs) < kPosterFramePeriodNs) {
++                uint64_t remNs = kPosterFramePeriodNs - (curNs - prevPaceNs);
++                if (remNs > kPosterMaxSleepNs) remNs = kPosterMaxSleepNs;
++                struct timespec ts {};
++                ts.tv_sec = 0;
++                ts.tv_nsec = (long)remNs;
++                nanosleep(&ts, nullptr);
++            }
++            st->_lastPosterPaceNs.store(nm_v2_uptime_ns(), std::memory_order_relaxed);
++        }
++    }
++#endif
++
+     // Phase 3 Layer 7: Wait on leading cross-queue / CPU-signaled MTLEvent / MTLSharedEvent conditions
+     // BEFORE submitting to the single-ring A740 hardware queue -> 100% deadlock-free across queues!
+     // Never holds any shadow reservation across event waits (#510 P0 #4).
+@@ -27068,11 +27400,15 @@
+                     // strictly when `segFence` retires on GPU!
+                     const BOOL nextSegIsCpuBlit =
+                         (segIdx + 1u < segs.count && segs[segIdx + 1u]->_kind == kNMV2SegCpuBlit);
++                    const BOOL nextHasDeferredUbo =
++                        (segIdx + 1u < segs.count)
++                            ? (segs[segIdx + 1u]->_deferredUboCopies.count > 0)
++                            : (tailDeferredUboCopies.count > 0);
+                     const BOOL canAsyncSegSignals =
+-                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit &&
++                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit && !nextHasDeferredUbo &&
+                         (st->_completionQueue != nil);
+                     const BOOL needSyncSegWait =
+-                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit ||
++                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit || nextHasDeferredUbo ||
+                         (seg->_signals.count > 0 && !canAsyncSegSignals);
+                     BOOL segRetired = YES;
+                     int32_t segWaitRc = NM_V2_OK;
+@@ -27377,6 +27713,11 @@
+             hasExistingError = YES;
+         }
+         const double tSched = nm_v2_uptime_sec();
++#if !TARGET_OS_OSX
++        if (commitRc == NM_V2_OK && submittedFence != 0ULL && !nm_v2_is_window_server_proc() && st) {
++            st->_lastClientGpuSubmitNs.store(nm_v2_uptime_ns(), std::memory_order_relaxed);
++        }
++#endif
+         uint64_t subNo = 0;
+         NMV2_LOCK(st) {
+             subNo = ++st->_diagSubmitCount;
+@@ -32492,7 +32833,7 @@
+ 
+         uint64_t stageOff = 0ULL;
+         NMV2TransientBO *stage = nil;
+-        if (stageTightBytes <= 16ULL * 1024ULL) {
++        if (stageTightBytes <= 64ULL * 1024ULL) {
+             stage = [_cmdBuf _allocDataArenaSlice:nullptr
+                                           byteLen:0
+                                        allocBytes:(size_t)stageTightBytes
+@@ -33901,6 +34242,9 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrBacking != nullptr, 0)) {
++        nm_v2_ycbcr_refresh_tex(t);
++    }
+     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
+         NMV2Texture *baseTex = t;
+         while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+@@ -36365,6 +36709,9 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrBacking != nullptr, 0)) {
++        nm_v2_ycbcr_refresh_tex(t);
++    }
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -36549,6 +36896,9 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(t->_ycbcrBacking != nullptr, 0)) {
++        nm_v2_ycbcr_refresh_tex(t);
++    }
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -39651,6 +40001,15 @@
+     // NATIVE_METAL_ENABLE_IOS_FEATURE_SETS=1).
+     if (nm_v2_ios_feature_sets_enabled(nm_v2_state_chip_id(nm_v2_state(self))) &&
+         (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14))) {
++#if !TARGET_OS_OSX
++        if (featureSet == 2 || featureSet == 5 || featureSet == 8 || featureSet == 12) {
++            Dl_info caller{};
++            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
++                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
++                return NO;
++            }
++        }
++#endif
+         return YES;
+     }
+     return NO;
+@@ -39827,8 +40186,18 @@
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
++#if !TARGET_OS_OSX
++- (BOOL)supportsExtendedXR10Formats {
++    const char *pn = getprogname();
++    return (pn && (strstr(pn, "Poster") != nullptr || strcmp(pn, "Weather") == 0) &&
++            strcmp(pn, "PosterBoard") != 0) ? YES : NO;
++}
++- (BOOL)isRGB10A2GammaSupported { return NO; }
++- (BOOL)supportsExtendedYUVFormats { return NO; }
++#else
+ - (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
+ - (BOOL)supportsExtendedYUVFormats { return YES; }
++#endif
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+ - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+@@ -40127,23 +40496,18 @@
+ #endif
+         }
+ #if !TARGET_OS_OSX
+-        // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
+-        // extensions require Apple1..3 (excluding RenderBox.framework from Apple3).
++        // iOS/iPadOS: CoreImage requires Apple2; RenderBox.framework must not see Apple3+ on Adreno.
+         case MTLGPUFamilyApple1:
+         case MTLGPUFamilyApple2:
+             return YES;
+-        case MTLGPUFamilyApple3:
+-            {
+-                void *bt[2] = {nullptr, nullptr};
+-                if (backtrace(bt, 2) >= 2 && bt[1]) {
+-                    Dl_info caller{};
+-                    if (dladdr(bt[1], &caller) && caller.dli_fname &&
+-                        strstr(caller.dli_fname, "/RenderBox.framework/")) {
+-                        return NO;
+-                    }
+-                }
+-                return YES;
++        case MTLGPUFamilyApple3: {
++            Dl_info caller{};
++            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
++                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
++                return NO;
+             }
++            return YES;
++        }
+ #else
+         case MTLGPUFamilyApple3: {
+             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
+@@ -40348,7 +40712,7 @@
+         buf->_length = length;
+         buf->_options = options;
+         buf->_ownedPoolEpoch = poolEpoch;
+-        buf->_ownedPoolBucketBytes = bucketBytes;
++        buf->_ownedPoolBucketBytes = (info.size_bytes > bucketBytes) ? info.size_bytes : bucketBytes;
+         [st _registerBufferVa:info.gpu_va length:length res:info owner:buf];
+         return buf;
+     }
+@@ -40799,6 +41163,7 @@
+         tex->_layout = chosen3dLayout;
+         tex->_hwSampleCount = (uint32_t)sampleCount;
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+         nm_v2_log_tex_layout("st_3dmip", desc, fmt, chosen3dLayout, mipLayout.total_bo_bytes);
+         return tex;
+     }
+@@ -40853,13 +41218,32 @@
+          ((desc.height & (desc.height - 1)) == 0));
+     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
+     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
++#if !TARGET_OS_OSX
++    // Stage 3d: Promote wide high-bpp (>= 8 B/px, e.g. RGBA16Float/RGBA16Unorm) single-mip
++    // Shared ShaderRead-only LUT/ramp textures (e.g. MercuryPosterExtension 4096x80
++    // RampsOne..Four-D93-D94.tif, 2048x64 Ramp*.tif, 4096x64 filmic_lut.tif, 256x2048 maps.tif)
++    // to UBWC 4.0 / TILE6_3 on A750. Keeping them LINEAR gives exact 16/32 KiB power-of-two
++    // row strides that cause catastrophic TPL1 L1 cache-set aliasing across 16-row fetches
++    // in fluidity::fragmentShader. Dynamic 4-bpp UI/glyph/map textures stay fast LINEAR.
++    const BOOL isIosWideHighBppSrLut =
++        (desc.textureType == MTLTextureType2D && sampleCount == 1 && mips == 1 && layers == 1 &&
++         srBpp >= 8u &&
++         ((desc.width >= 1024 && desc.height >= 64) || (desc.width >= 256 && desc.height >= 1024)) &&
++         desc.usage == MTLTextureUsageShaderRead &&
++         srRawBytes >= 524288ULL);
+     const BOOL isSharedSrTiled =
+         (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+          isCpuAccessibleTex &&
++         !isDepthStencil && !isSharedRtUbwc && isIosWideHighBppSrLut && !isBgra8Fmt);
++#else
++    const BOOL isSharedSrTiled =
++        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
++         isCpuAccessibleTex &&
+          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
+          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
+          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
+          srRawBytes >= 131072ULL);
++#endif
+     const BOOL isSmallCsOnlyColor =
+         !isDepthStencil &&
+         ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&
+@@ -41014,6 +41398,7 @@
+                     ? info.size_bytes : ubwc.total_bo_bytes;
+             }
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+             nm_v2_log_tex_layout("st_ubwc", desc, fmt, NM_LAYOUT_UBWC_4, ubwc.total_bo_bytes);
+             return tex;
+         }
+@@ -41075,6 +41460,7 @@
+             tex->_layout = NM_LAYOUT_TILED_6_3;
+             tex->_hwSampleCount = 1u;
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+             nm_v2_log_tex_layout("st_depth_mip", desc, fmt, NM_LAYOUT_TILED_6_3, totalBytes);
+             return tex;
+         }
+@@ -41170,6 +41556,7 @@
+                 ? info.size_bytes : tiled.total_bo_bytes;
+         }
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+         nm_v2_log_tex_layout("st_depth", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);
+         return tex;
+     }
+@@ -41238,6 +41625,7 @@
+                     tex->_layout = NM_LAYOUT_UBWC_4;
+                     tex->_hwSampleCount = (uint32_t)sampleCount;
+                     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+                     return tex;
+                 }
+                 nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+@@ -41297,6 +41685,7 @@
+         tex->_layout = chosenLayout;
+         tex->_hwSampleCount = (uint32_t)sampleCount;
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+         nm_v2_log_tex_layout("st_mip", desc, fmt, chosenLayout, mipLayout.total_bo_bytes);
+         return tex;
+     }
+@@ -41342,6 +41731,7 @@
+                 tex->_layout = NM_LAYOUT_TILED_6_3;
+                 tex->_hwSampleCount = 1u;
+                 nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+                 nm_v2_log_tex_layout("st_t63", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);
+                 return tex;
+             }
+@@ -41429,6 +41819,7 @@
+                         ? info.size_bytes : tiled.total_bo_bytes;
+                 }
+                 nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+                 nm_v2_log_tex_layout("st_t63", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);
+                 return tex;
+             }
+@@ -41533,6 +41924,7 @@
+                 tex->_nmPixelFormat = fmt;
+                 tex->_layout = NM_LAYOUT_LINEAR;
+                 nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+                 nm_v2_log_tex_layout("st_slab", desc, fmt, NM_LAYOUT_LINEAR, tex->_res.size_bytes);
+                 return tex;
+             }
+@@ -41633,6 +42025,7 @@
+             ? info.size_bytes : totalBytes;
+     }
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+     nm_v2_log_tex_layout("st_lin", desc, fmt, NM_LAYOUT_LINEAR, totalBytes);
+     return tex;
+ }
+@@ -41726,6 +42119,71 @@
+     }
+ 
+     const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
++#if !TARGET_OS_OSX
++    {
++        const uint32_t reqMtlFmt = (uint32_t)desc.pixelFormat;
++        const NSUInteger yReqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
++        const NSUInteger yReqArr = desc.arrayLength ? desc.arrayLength : 1;
++        const NSUInteger yReqDepth = desc.depth ? desc.depth : 1;
++        const BOOL yWriteUsage = ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
++        if (!yWriteUsage && desc.textureType == MTLTextureType2D &&
++            yReqMips <= 1 && yReqArr <= 1 && yReqDepth <= 1 &&
++            nm_v2_ycbcr::is_supported_format(reqMtlFmt, planeCount, plane)) {
++            std::shared_ptr<nm_v2_ycbcr::YCbCrBacking> hitB;
++            NMV2Texture *cached = (NMV2Texture *)nm_v2_ycbcr::lookup_cached((uintptr_t)st->_dev, iosurface, desc, &hitB);
++            if (cached) {
++                nm_v2_ycbcr_refresh_tex(cached);
++                return cached;
++            }
++
++            nm_v2_ycbcr::FormatInfo yfi{};
++            if (nm_v2_ycbcr::lookup_format(reqMtlFmt, &yfi)) {
++                const BOOL isXr10_2p = (reqMtlFmt == 550u || reqMtlFmt == 551u);
++                if (!isXr10_2p && IOSurfaceGetSeed(iosurface) == 0u) {
++                    (void)nm_v2_device_wait_idle(st->_dev, 500000000ULL);
++                }
++                MTLTextureDescriptor *yDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)yfi.backing_fmt
++                                                                                                 width:desc.width
++                                                                                                height:desc.height
++                                                                                             mipmapped:NO];
++                yDesc.storageMode = MTLStorageModeShared;
++                yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++                yDesc.swizzle = desc.swizzle;
++                NMV2Texture *yTex = (NMV2Texture *)[self newTextureWithDescriptor:yDesc];
++                if (yTex) {
++                    auto b = std::make_shared<nm_v2_ycbcr::YCbCrBacking>();
++                    b->surface = (IOSurfaceRef)CFRetain(iosurface);
++                    b->fi = yfi;
++                    b->mtl_fmt = reqMtlFmt;
++                    b->width = (uint32_t)desc.width;
++                    b->height = (uint32_t)desc.height;
++                    b->backing_bytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)yfi.backing_bpp;
++                    b->can_civac = isXr10_2p ? false : nm_v2_ycbcr::is_range_writable(
++                        IOSurfaceGetBaseAddress(iosurface), IOSurfaceGetAllocSize(iosurface));
++                    const uint32_t seed0 = IOSurfaceGetSeed(iosurface);
++                    uint64_t fp0 = 0ull;
++                    uint8_t *directDst = (yTex->_layout == NM_LAYOUT_LINEAR) ? (uint8_t *)yTex->_res.cpu_ptr : nullptr;
++                    const size_t directPitch = directDst ? (size_t)yTex->_bytesPerRow : 0u;
++                    const size_t directSize = directDst ? (size_t)yTex->_res.size_bytes : 0u;
++                    if (nm_v2_ycbcr::convert_into_texture(b->surface, b->fi, b->width, b->height, yTex, b->can_civac, &fp0,
++                                                          directDst, directPitch, directSize)) {
++                        if (directDst && yTex->_res.token_id != 0) {
++                            nm_v2_resource_mark_cpu_written(st->_dev, yTex->_res.token_id, yTex->_res.token_generation,
++                                                            yTex->_res.token_kind, yTex->_res.token_flags);
++                        }
++                        b->last_fp = fp0;
++                        b->last_seed.store(seed0, std::memory_order_release);
++                        b->has_seed.store(true, std::memory_order_release);
++                        yTex->_ycbcrBacking = b;
++                        yTex->_ycbcrLogicalFormat = desc.pixelFormat;
++                        nm_v2_ycbcr::insert_cached((uintptr_t)st->_dev, iosurface, desc, yTex, b);
++                        return yTex;
++                    }
++                }
++            }
++        }
++    }
++#endif
+     uint16_t ycbcrFmt = NM_FMT_NONE;
+     if (planeCount == 2 && plane == 0) {
+         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
+@@ -41861,6 +42319,11 @@
+     const bool xr10Panel = nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+         nm_v2_xr10::scanout(NM_V2_XR10_PANEL_LAYOUT, surfFourCC, planeCount, plane,
+                             desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
++    if (!bindBiPlanarYCbCr && !xr10Panel &&
++        (rawMtlFmt == 550ULL || rawMtlFmt == 551ULL || (planeCount >= 2u && surfFourCC == 0x62336138u))) {
++        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "b3a8_2p_no_direct_bind", desc, 0, (int32_t)planeCount);
++        return nil; // Never bind 2-plane RGB10A8_2P_XR10 ('b3a8') as a single-plane format
++    }
+     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
+         nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
+     const uint32_t surfId = IOSurfaceGetID(iosurface);
+@@ -42436,6 +42899,7 @@
+                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
+             }
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+             return tex;
+         }
+     }
+@@ -42761,6 +43225,7 @@
+     tex->_xr10FP16 = xr10Panel;
+     tex->_gpuReadOnly = activeGpuRo;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+     return tex;
+ }
+ 
+@@ -42898,6 +43363,7 @@
+             tex->_nmPixelFormat = fmt;
+             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+             return tex;
+         }
+     }
+@@ -42944,6 +43410,7 @@
+     tex->_nmPixelFormat = fmt;
+     tex->_gpuReadOnly = NO;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            nm_v2_apply_bgr10xr_opaque_alpha((uint64_t)desc.pixelFormat, tex->_swizzle);
+     return tex;
+ }
+ 
+@@ -43512,6 +43979,9 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
++        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);
+@@ -48166,6 +48636,9 @@
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++#if !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
++    nuwa_ios18_prepare_backboardd_display();
++#endif
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;
+@@ -48182,6 +48655,9 @@
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++#if !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
++    nuwa_ios18_start_backboardd_scanout((unsigned)port, (id<MTLDevice>)deviceObj);
++#endif
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end
+diff -ruN a/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h b/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h	1969-12-31 16:00:00
++++ b/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h	2026-12-22 01:35:18
+@@ -0,0 +1,953 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// NativeMetalYCbCr.h 鈥?iOS Apple private 2-plane/1-plane YCbCr & RGB*_2P (500..574) bridge.
++// Ported from verified SnapMetal snapmetal_ycbcr.mm (9/3/3/1 + 3/1 chroma, BT.601/709/2020,
++// full/video range, Codes 540/541/542, 10/12-bit sRGB/PQ -> RGBA16Float, seed+fp LRU cache).
++#pragma once
++
++#import <CoreFoundation/CoreFoundation.h>
++#import <Foundation/Foundation.h>
++#import <IOSurface/IOSurfaceRef.h>
++#import <Metal/Metal.h>
++#include <TargetConditionals.h>
++#include <mach/mach.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace nm_v2_ycbcr {
++
++enum class Subsampling : uint8_t {
++    S420 = 0,
++    S422 = 1,
++    S444 = 2,
++    Packed422 = 3,    // 2vuy: Cb Y0 Cr Y1
++    Packed422Rev = 4, // yuvs: Y0 Cb Y1 Cr
++};
++
++enum class OutputKind : uint8_t {
++    Converted = 0,   // YCbCr -> RGB [0, 1] (RGBA8Unorm or RGBA16Float)
++    SrgbHw = 1,      // YCbCr -> gamma RGB8 in RGBA8Unorm_sRGB (TPL1 HW sRGB->linear)
++    SrgbLinear = 2,  // YCbCr -> srgb_to_linear() in RGBA16Float (10-bit sRGB)
++    Codes = 3,       // RGB*_2P pass-through: R=Cr, G=Y, B=Cb, A=1.0
++    PqLinear = 4,    // YCbCr -> pq_to_linear() in RGBA16Float
++    Xr10Linear = 5,  // 2-plane 'b3a8' (550): Plane0 BGR10_XR + Plane1 A8 -> RGBA16Float
++    Xr10Srgb = 6,    // 2-plane 'b3a8' (551): Plane0 BGR10_XR_sRGB + Plane1 A8 -> RGBA16Float
++};
++
++struct FormatInfo {
++    uint8_t bits;
++    bool packed10;
++    bool two_plane;
++    Subsampling sub;
++    OutputKind out;
++    uint32_t backing_fmt; // 70 (RGBA8Unorm), 71 (RGBA8Unorm_sRGB), 115 (RGBA16Float)
++    uint32_t backing_bpp; // 4 or 8
++};
++
++static inline bool lookup_format(uint32_t mtl_fmt, FormatInfo* out) noexcept {
++    FormatInfo fi{};
++    switch (mtl_fmt) {
++    case 500u: fi = {8, false, true, Subsampling::S420, OutputKind::Converted, 70u, 4u}; break;
++    case 502u: fi = {8, false, true, Subsampling::S422, OutputKind::Converted, 70u, 4u}; break;
++    case 503u: fi = {8, false, true, Subsampling::S444, OutputKind::Converted, 70u, 4u}; break;
++    case 520u: fi = {8, false, true, Subsampling::S420, OutputKind::SrgbHw, 71u, 4u}; break;
++    case 522u: fi = {8, false, true, Subsampling::S422, OutputKind::SrgbHw, 71u, 4u}; break;
++    case 523u: fi = {8, false, true, Subsampling::S444, OutputKind::SrgbHw, 71u, 4u}; break;
++    case 540u: fi = {8, false, true, Subsampling::S420, OutputKind::Codes, 70u, 4u}; break;
++    case 541u: fi = {8, false, true, Subsampling::S422, OutputKind::Codes, 70u, 4u}; break;
++    case 542u: fi = {8, false, true, Subsampling::S444, OutputKind::Codes, 70u, 4u}; break;
++    case 501u: fi = {8, false, false, Subsampling::Packed422, OutputKind::Converted, 70u, 4u}; break;
++    case 521u: fi = {8, false, false, Subsampling::Packed422, OutputKind::SrgbHw, 71u, 4u}; break;
++    case 562u: fi = {8, false, false, Subsampling::Packed422Rev, OutputKind::Converted, 70u, 4u}; break;
++    case 505u: fi = {10, false, true, Subsampling::S420, OutputKind::Converted, 115u, 8u}; break;
++    case 506u: fi = {10, false, true, Subsampling::S422, OutputKind::Converted, 115u, 8u}; break;
++    case 507u: fi = {10, false, true, Subsampling::S444, OutputKind::Converted, 115u, 8u}; break;
++    case 508u: fi = {10, true, true, Subsampling::S420, OutputKind::Converted, 115u, 8u}; break;
++    case 509u: fi = {10, true, true, Subsampling::S422, OutputKind::Converted, 115u, 8u}; break;
++    case 510u: fi = {10, true, true, Subsampling::S444, OutputKind::Converted, 115u, 8u}; break;
++    case 525u: fi = {10, false, true, Subsampling::S420, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 526u: fi = {10, false, true, Subsampling::S422, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 527u: fi = {10, false, true, Subsampling::S444, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 528u: fi = {10, true, true, Subsampling::S420, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 529u: fi = {10, true, true, Subsampling::S422, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 530u: fi = {10, true, true, Subsampling::S444, OutputKind::SrgbLinear, 115u, 8u}; break;
++    case 543u: fi = {10, false, true, Subsampling::S420, OutputKind::Codes, 115u, 8u}; break;
++    case 544u: fi = {10, false, true, Subsampling::S422, OutputKind::Codes, 115u, 8u}; break;
++    case 545u: fi = {10, false, true, Subsampling::S444, OutputKind::Codes, 115u, 8u}; break;
++    case 546u: fi = {10, true, true, Subsampling::S420, OutputKind::Codes, 115u, 8u}; break;
++    case 547u: fi = {10, true, true, Subsampling::S422, OutputKind::Codes, 115u, 8u}; break;
++    case 548u: fi = {10, true, true, Subsampling::S444, OutputKind::Codes, 115u, 8u}; break;
++    case 564u: fi = {10, false, true, Subsampling::S420, OutputKind::PqLinear, 115u, 8u}; break;
++    case 565u: fi = {10, false, true, Subsampling::S422, OutputKind::PqLinear, 115u, 8u}; break;
++    case 566u: fi = {10, false, true, Subsampling::S444, OutputKind::PqLinear, 115u, 8u}; break;
++    case 567u: fi = {10, true, true, Subsampling::S420, OutputKind::PqLinear, 115u, 8u}; break;
++    case 568u: fi = {10, true, true, Subsampling::S422, OutputKind::PqLinear, 115u, 8u}; break;
++    case 569u: fi = {10, true, true, Subsampling::S444, OutputKind::PqLinear, 115u, 8u}; break;
++    case 570u: fi = {12, false, true, Subsampling::S420, OutputKind::Converted, 115u, 8u}; break;
++    case 571u: fi = {12, false, true, Subsampling::S422, OutputKind::Converted, 115u, 8u}; break;
++    case 572u: fi = {12, false, true, Subsampling::S444, OutputKind::Converted, 115u, 8u}; break;
++    case 550u: fi = {10, false, true, Subsampling::S444, OutputKind::Xr10Linear, 70u, 4u}; break;
++    case 551u: fi = {10, false, true, Subsampling::S444, OutputKind::Xr10Srgb, 71u, 4u}; break;
++    case 573u: fi = {12, false, true, Subsampling::S420, OutputKind::PqLinear, 115u, 8u}; break;
++    case 574u: fi = {12, false, true, Subsampling::S422, OutputKind::PqLinear, 115u, 8u}; break;
++    default:
++        return false;
++    }
++    if (out) *out = fi;
++    return true;
++}
++
++static inline bool is_any_ycbcr_format(uint32_t mtl_fmt) noexcept {
++    return lookup_format(mtl_fmt, nullptr);
++}
++
++static inline uint32_t backing_pixel_format(uint32_t mtl_fmt) noexcept {
++    FormatInfo fi{};
++    return lookup_format(mtl_fmt, &fi) ? fi.backing_fmt : 0u;
++}
++
++static inline bool is_supported_format(uint32_t mtl_fmt, size_t plane_count, NSUInteger plane) noexcept {
++    if (plane != 0) return false;
++    FormatInfo fi{};
++    if (!lookup_format(mtl_fmt, &fi)) return false;
++    return fi.two_plane ? (plane_count >= 2u) : (plane_count <= 1u);
++}
++
++static inline bool is_full_range_4cc(uint32_t ostype) noexcept {
++    switch (ostype) {
++    case 0x34323066u: case 0x34323266u: case 0x34343466u:
++    case 0x78663230u: case 0x78663232u: case 0x78663434u:
++    case 0x70663230u: case 0x70663232u: case 0x70663434u:
++    case 0x26663230u: case 0x26663232u: case 0x26663434u:
++        return true;
++    default:
++        return false;
++    }
++}
++
++enum class YCbCrMatrix : uint8_t { Bt601 = 0, Bt709 = 1, Bt2020 = 2 };
++
++static inline YCbCrMatrix query_matrix(IOSurfaceRef surface) noexcept {
++    CFTypeRef val = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
++    if (!val) return YCbCrMatrix::Bt601;
++    YCbCrMatrix m = YCbCrMatrix::Bt601;
++    if (CFGetTypeID(val) == CFStringGetTypeID()) {
++        CFStringRef s = static_cast<CFStringRef>(val);
++        if (CFStringCompare(s, CFSTR("ITU_R_709_2"), 0) == kCFCompareEqualTo) m = YCbCrMatrix::Bt709;
++        else if (CFStringCompare(s, CFSTR("ITU_R_2020"), 0) == kCFCompareEqualTo) m = YCbCrMatrix::Bt2020;
++    }
++    CFRelease(val);
++    return m;
++}
++
++struct Coeffs { int kb_r, kr_r, kb_g, kr_g, kb_b, kr_b; };
++
++static inline Coeffs get_coeffs(bool full_range, YCbCrMatrix matrix) noexcept {
++    if (!full_range) {
++        switch (matrix) {
++        case YCbCrMatrix::Bt709:  return {-1, 14743, -1753, -4383, 17373, 1};
++        case YCbCrMatrix::Bt2020: return { 0, 13806, -1540, -5349, 17614, -1};
++        default:                  return {-9, 13123, -3218, -6686, 16591, 9};
++        }
++    }
++    switch (matrix) {
++    case YCbCrMatrix::Bt709:  return {-1, 12900, -1534, -3835, 15201, 1};
++    case YCbCrMatrix::Bt2020: return { 0, 12080, -1348, -4680, 15412, -1};
++    default:                  return {-8, 11483, -2816, -5850, 14518, 8};
++    }
++}
++
++static inline uint32_t read_code_row(const uint8_t* row, uint32_t idx, uint8_t bits, bool packed10) noexcept {
++    if (bits == 8u) return row[idx];
++    if (!packed10) {
++        uint16_t v = 0;
++        std::memcpy(&v, row + (static_cast<size_t>(idx) << 1u), sizeof(v));
++        return static_cast<uint32_t>(v >> (16u - bits));
++    }
++    const uint32_t word_idx = idx / 3u;
++    const uint32_t lane = idx % 3u;
++    uint32_t w = 0;
++    std::memcpy(&w, row + static_cast<size_t>(word_idx) * 4u, sizeof(w));
++    return (w >> (lane * 10u)) & 0x3FFu;
++}
++
++static inline uint32_t row_used_bytes(uint32_t codes, uint8_t bits, bool packed10) noexcept {
++    if (bits == 8u) return codes;
++    if (!packed10) return codes * 2u;
++    return ((codes + 2u) / 3u) * 4u;
++}
++
++static inline const float* get_srgb_lut_8193() noexcept {
++    static float lut[8193];
++    static std::once_flag once;
++    std::call_once(once, []() {
++        for (int i = 0; i <= 8192; ++i) {
++            const float c = static_cast<float>(i) * (1.0f / 8192.0f);
++            lut[i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
++        }
++    });
++    return lut;
++}
++
++static inline const float* get_pq_lut_8193() noexcept {
++    static float lut[8193];
++    static std::once_flag once;
++    std::call_once(once, []() {
++        constexpr float m1 = 0.1593017578125f;
++        constexpr float m2 = 78.84375f;
++        constexpr float c1 = 0.8359375f;
++        constexpr float c2 = 18.8515625f;
++        constexpr float c3 = 18.6875f;
++        lut[0] = 0.0f;
++        for (int i = 1; i <= 8192; ++i) {
++            const float e = static_cast<float>(i) * (1.0f / 8192.0f);
++            const float p = std::pow(e, 1.0f / m2);
++            const float num = p - c1;
++            if (num <= 0.0f) lut[i] = 0.0f;
++            else lut[i] = std::pow(num / std::max(c2 - c3 * p, 1e-6f), 1.0f / m1);
++        }
++    });
++    return lut;
++}
++
++static inline uint16_t float_to_f16(float f) noexcept {
++    __fp16 h = static_cast<__fp16>(f);
++    uint16_t bits = 0;
++    std::memcpy(&bits, &h, sizeof(bits));
++    return bits;
++}
++
++static inline const uint8_t* get_xr10_u8_lut_1024() noexcept {
++    static uint8_t lut[1024];
++    static std::once_flag once;
++    std::call_once(once, []() {
++        for (int i = 0; i < 1024; ++i) {
++            const float c = (static_cast<float>(i) - 384.0f) * (255.0f / 510.0f);
++            if (c <= 0.0f) lut[i] = 0u;
++            else if (c >= 255.0f) lut[i] = 255u;
++            else lut[i] = static_cast<uint8_t>(c + 0.5f);
++        }
++    });
++    return lut;
++}
++
++static inline uint8_t clamp_u8_from_t(int t) noexcept {
++    int v11 = (t + 2048) >> 12;
++    if (v11 <= 0) return 0u;
++    if (v11 >= 2048) return 255u;
++    return static_cast<uint8_t>((v11 * 255 + 1024) >> 11);
++}
++
++static inline bool is_range_writable(const void* addr, size_t bytes) noexcept {
++    if (!addr || bytes == 0u) return false;
++    vm_address_t cur = reinterpret_cast<vm_address_t>(addr);
++    const vm_address_t end = cur + bytes;
++    while (cur < end) {
++        vm_address_t reg_addr = cur;
++        vm_size_t reg_size = 0;
++        vm_region_basic_info_data_64_t info{};
++        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t obj_name = MACH_PORT_NULL;
++        kern_return_t kr = vm_region_64(
++            mach_task_self(), &reg_addr, &reg_size, VM_REGION_BASIC_INFO_64,
++            reinterpret_cast<vm_region_info_t>(&info), &count, &obj_name);
++        if (obj_name != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj_name);
++        if (kr != KERN_SUCCESS || reg_size == 0 || reg_addr > cur) return false;
++        if ((info.protection & VM_PROT_WRITE) == 0) return false;
++        const vm_address_t next = reg_addr + reg_size;
++        if (next <= cur) return false;
++        cur = next;
++    }
++    return true;
++}
++
++static inline void dcache_civac_range(const void* addr, size_t bytes) noexcept {
++#if defined(__aarch64__)
++    if (!addr || bytes == 0u) return;
++    uintptr_t p = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + bytes;
++    for (; p < end; p += 64u) {
++        asm volatile("dc civac, %0" :: "r"(p) : "memory");
++    }
++    asm volatile("dsb sy" ::: "memory");
++#else
++    (void)addr; (void)bytes;
++#endif
++}
++
++static inline uint64_t sample_surface_fingerprint(const uint8_t* base, size_t alloc_sz) noexcept {
++    if (!base || alloc_sz < 8u) return 0ull;
++    uint64_t h = 14695981039346656037ull;
++    const size_t avail = alloc_sz - 8u;
++    for (size_t i = 0; i < 16u; ++i) {
++        const size_t off = (avail * i) / 15u;
++        uint64_t w = 0;
++        std::memcpy(&w, base + off, sizeof(w));
++        h ^= w;
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++static inline bool convert_into_texture(IOSurfaceRef surface,
++                                        const FormatInfo& fi,
++                                        uint32_t width,
++                                        uint32_t height,
++                                        id<MTLTexture> tex,
++                                        bool can_civac,
++                                        uint64_t* out_fp,
++                                        uint8_t* direct_dst = nullptr,
++                                        size_t direct_pitch = 0u,
++                                        size_t direct_size = 0u) noexcept {
++    if (!surface || !tex || width == 0u || height == 0u) return false;
++    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != 0) return false;
++
++    bool ok = false;
++    do {
++        const uint8_t* surf_base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
++        const size_t alloc_sz = IOSurfaceGetAllocSize(surface);
++        if (!surf_base || alloc_sz == 0u) break;
++
++        const bool is_xr10_2p_early = (fi.out == OutputKind::Xr10Linear || fi.out == OutputKind::Xr10Srgb);
++        if (can_civac && !is_xr10_2p_early) dcache_civac_range(surf_base, alloc_sz);
++        if (out_fp) *out_fp = sample_surface_fingerprint(surf_base, alloc_sz);
++
++        const uint32_t fourcc = static_cast<uint32_t>(IOSurfaceGetPixelFormat(surface));
++        const bool full_range = is_full_range_4cc(fourcc);
++        const YCbCrMatrix matrix = query_matrix(surface);
++        const Coeffs c = get_coeffs(full_range, matrix);
++
++        const uint8_t* p0 = nullptr;
++        size_t p0_row = 0;
++        const uint8_t* p1 = nullptr;
++        size_t p1_row = 0;
++        uint32_t cw = 0, ch = 0;
++
++        const bool is_xr10_2p = (fi.out == OutputKind::Xr10Linear || fi.out == OutputKind::Xr10Srgb);
++        if (fi.two_plane) {
++            const size_t planes = IOSurfaceGetPlaneCount(surface);
++            if (planes < 2u) break;
++            p0 = static_cast<const uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
++            p0_row = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
++            p1 = static_cast<const uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
++            p1_row = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
++            cw = static_cast<uint32_t>(IOSurfaceGetWidthOfPlane(surface, 1));
++            ch = static_cast<uint32_t>(IOSurfaceGetHeightOfPlane(surface, 1));
++            if (is_xr10_2p) {
++                if (cw == 0u) cw = width;
++                if (ch == 0u) ch = height;
++                if (!p0 || p0_row == 0u) {
++                    p0 = surf_base;
++                    p0_row = (static_cast<size_t>(width) * 4u + 63u) & ~static_cast<size_t>(63u);
++                }
++                if (!p1 || p1_row == 0u) {
++                    const size_t p0_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(p0) - reinterpret_cast<uintptr_t>(surf_base));
++                    const size_t p0_end_all = p0_off + static_cast<size_t>(height) * p0_row;
++                    const size_t calc_row = (static_cast<size_t>(width) + 63u) & ~static_cast<size_t>(63u);
++                    const size_t p1_bytes = calc_row * static_cast<size_t>(height);
++                    const size_t off64 = (p0_end_all + 63u) & ~static_cast<size_t>(63u);
++                    const size_t off4k = (p0_end_all + 4095u) & ~static_cast<size_t>(4095u);
++                    if (off64 + p1_bytes == alloc_sz) {
++                        p1 = surf_base + off64;
++                        p1_row = calc_row;
++                    } else if (off4k + p1_bytes <= alloc_sz) {
++                        p1 = surf_base + off4k;
++                        p1_row = calc_row;
++                    } else if (off64 + p1_bytes <= alloc_sz) {
++                        p1 = surf_base + off64;
++                        p1_row = calc_row;
++                    }
++                }
++                if (!p0 || !p1 || p0_row == 0u || p1_row == 0u) break;
++                const uintptr_t base_u = reinterpret_cast<uintptr_t>(surf_base);
++                const uintptr_t p0_u = reinterpret_cast<uintptr_t>(p0);
++                const uintptr_t p1_u = reinterpret_cast<uintptr_t>(p1);
++                if (p0_u < base_u || p1_u < base_u) break;
++                const size_t p0_used = static_cast<size_t>(width) * 4u;
++                const size_t p1_used = static_cast<size_t>(std::min(width, cw));
++                if (p0_row < p0_used || p1_row < p1_used) break;
++                const size_t p0_end = (p0_u - base_u) + static_cast<size_t>(height - 1u) * p0_row + p0_used;
++                const size_t p1_end = (p1_u - base_u) + static_cast<size_t>(std::min(height, ch) - 1u) * p1_row + p1_used;
++                if (p0_end > alloc_sz || p1_end > alloc_sz) break;
++            } else {
++                if (cw == 0u) cw = (fi.sub == Subsampling::S444) ? width : std::max(1u, (width + 1u) >> 1u);
++                if (ch == 0u) ch = (fi.sub == Subsampling::S420) ? std::max(1u, (height + 1u) >> 1u) : height;
++                if (!p0 || !p1 || p0_row == 0u || p1_row == 0u) break;
++                const uintptr_t base_u = reinterpret_cast<uintptr_t>(surf_base);
++                const uintptr_t p0_u = reinterpret_cast<uintptr_t>(p0);
++                const uintptr_t p1_u = reinterpret_cast<uintptr_t>(p1);
++                if (p0_u < base_u || p1_u < base_u) break;
++                const size_t p0_used = row_used_bytes(width, fi.bits, fi.packed10);
++                const size_t p1_used = row_used_bytes(cw * 2u, fi.bits, fi.packed10);
++                if (p0_row < p0_used || p1_row < p1_used) break;
++                const size_t p0_end = (p0_u - base_u) + static_cast<size_t>(height - 1u) * p0_row + p0_used;
++                const size_t p1_end = (p1_u - base_u) + static_cast<size_t>(ch - 1u) * p1_row + p1_used;
++                if (p0_end > alloc_sz || p1_end > alloc_sz) break;
++            }
++        } else {
++            p0 = surf_base;
++            p0_row = IOSurfaceGetBytesPerRow(surface);
++            const size_t need_row = static_cast<size_t>((width + 1u) & ~1u) * 2u;
++            if (!p0 || p0_row < need_row) break;
++            if (static_cast<size_t>(height - 1u) * p0_row + need_row > alloc_sz) break;
++        }
++
++        const size_t packed_row_bytes = static_cast<size_t>(width) * fi.backing_bpp;
++        const bool use_direct =
++            (direct_dst != nullptr && direct_pitch >= packed_row_bytes &&
++             direct_size >= static_cast<size_t>(height - 1u) * direct_pitch + packed_row_bytes);
++        const size_t dst_row_bytes = use_direct ? direct_pitch : packed_row_bytes;
++        std::vector<uint8_t> staging;
++        uint8_t* dst_base = direct_dst;
++        if (!use_direct) {
++            staging.resize(packed_row_bytes * static_cast<size_t>(height));
++            dst_base = staging.data();
++        }
++
++        if (is_xr10_2p) {
++            // Fast 4-bpp LUT unpack: 2-plane RGB10A8_2P_XR10 ('b3a8', 550->RGBA8Unorm / 551->RGBA8Unorm_sRGB)
++            // Plane 0: 32-bit BGR10_XR (B=[0..9], G=[10..19], R=[20..29], bias 384 / 510)
++            // Plane 1: 8-bit UNORM alpha (preserves translucent rounded corners & masks!)
++            const uint8_t* c_lut = get_xr10_u8_lut_1024();
++            const uint32_t ch_m1 = ch - 1u;
++            const uint32_t safe_w = std::min(width, cw);
++            const uint32_t cw_m1 = cw - 1u;
++            // Copy each row via libSystem ARM64 64-byte SIMD burst memcpy into L1-resident scratch
++            // buffers (avoids 1B/4B scalar transactions on Write-Combine IOSurfaces & GPU BOs!).
++            auto unpack_rows = [&](uint32_t y0, uint32_t y1) {
++                std::vector<uint32_t> row_c(width);
++                std::vector<uint8_t> row_a(safe_w);
++                std::vector<uint32_t> row_o(width);
++                uint32_t* rc = row_c.data();
++                uint8_t* ra = row_a.data();
++                uint32_t* ro = row_o.data();
++                const size_t c_bytes = static_cast<size_t>(width) * 4u;
++                for (uint32_t y = y0; y < y1; ++y) {
++                    std::memcpy(rc, p0 + static_cast<size_t>(y) * p0_row, c_bytes);
++                    std::memcpy(ra, p1 + static_cast<size_t>(std::min(y, ch_m1)) * p1_row, safe_w);
++                    for (uint32_t x = 0; x < safe_w; ++x) {
++                        const uint32_t w = rc[x];
++                        ro[x] = static_cast<uint32_t>(c_lut[(w >> 20u) & 0x3ffu]) |
++                                (static_cast<uint32_t>(c_lut[(w >> 10u) & 0x3ffu]) << 8u) |
++                                (static_cast<uint32_t>(c_lut[w & 0x3ffu]) << 16u) |
++                                (static_cast<uint32_t>(ra[x]) << 24u);
++                    }
++                    const uint32_t tail_a = (safe_w > 0u) ? (static_cast<uint32_t>(ra[safe_w - 1u]) << 24u) : 0xff000000u;
++                    for (uint32_t x = safe_w; x < width; ++x) {
++                        const uint32_t w = rc[x];
++                        ro[x] = static_cast<uint32_t>(c_lut[(w >> 20u) & 0x3ffu]) |
++                                (static_cast<uint32_t>(c_lut[(w >> 10u) & 0x3ffu]) << 8u) |
++                                (static_cast<uint32_t>(c_lut[w & 0x3ffu]) << 16u) |
++                                tail_a;
++                    }
++                    std::memcpy(dst_base + static_cast<size_t>(y) * dst_row_bytes, ro, c_bytes);
++                }
++            };
++            if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) >= 65536ull && height >= 64u) {
++                constexpr size_t kBands = 6u;
++                dispatch_apply(kBands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
++                    const uint32_t y0 = static_cast<uint32_t>((static_cast<uint64_t>(height) * b) / kBands);
++                    const uint32_t y1 = static_cast<uint32_t>((static_cast<uint64_t>(height) * (b + 1u)) / kBands);
++                    unpack_rows(y0, y1);
++                });
++            } else {
++                unpack_rows(0u, height);
++            }
++        } else if (fi.bits == 8u && fi.two_plane && fi.sub == Subsampling::S444 &&
++            fi.out == OutputKind::Codes) {
++            // Fast path: MTLPixelFormatRGB8_444_2P (542, '_RB4' Home Screen widgets)
++            // Output: R=Cr, G=Y, B=Cb, A=255
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
++                const uint8_t* crow = p1 + static_cast<size_t>(std::min(y, ch - 1u)) * p1_row;
++                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
++                const uint32_t safe_w = std::min(width, cw);
++                for (uint32_t x = 0; x < safe_w; ++x) {
++                    const uint8_t cb = crow[x * 2u];
++                    const uint8_t cr = crow[x * 2u + 1u];
++                    drow[x * 4u + 0u] = cr;
++                    drow[x * 4u + 1u] = yrow[x];
++                    drow[x * 4u + 2u] = cb;
++                    drow[x * 4u + 3u] = 255u;
++                }
++                for (uint32_t x = safe_w; x < width; ++x) {
++                    const uint32_t cx = cw - 1u;
++                    drow[x * 4u + 0u] = crow[cx * 2u + 1u];
++                    drow[x * 4u + 1u] = yrow[x];
++                    drow[x * 4u + 2u] = crow[cx * 2u];
++                    drow[x * 4u + 3u] = 255u;
++                }
++            }
++        } else if (fi.bits == 8u && fi.two_plane && fi.sub == Subsampling::S420 &&
++                   fi.out == OutputKind::Codes) {
++            // Fast path: MTLPixelFormatRGB8_420_2P (540, Photos '420f' thumbnails/previews)
++            // Exact Apple 9/3/3/1 chroma filter -> R=Cr, G=Y, B=Cb, A=255
++            const uint32_t cw_m1 = cw - 1u;
++            const uint32_t ch_m1 = ch - 1u;
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
++                const uint32_t cy0 = std::min(y >> 1u, ch_m1);
++                const uint32_t cy1 = (y & 1u) ? std::min(cy0 + 1u, ch_m1) : (cy0 > 0u ? cy0 - 1u : 0u);
++                const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
++                const uint8_t* cr1 = p1 + static_cast<size_t>(cy1) * p1_row;
++                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
++                for (uint32_t x = 0; x < width; ++x) {
++                    const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                    const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                    const uint32_t i0 = cx0 << 1u;
++                    const uint32_t i1 = cx1 << 1u;
++                    const uint32_t cb = (9u * cr0[i0] + 3u * cr0[i1] + 3u * cr1[i0] + cr1[i1] + 8u) >> 4u;
++                    const uint32_t cr = (9u * cr0[i0 + 1u] + 3u * cr0[i1 + 1u] + 3u * cr1[i0 + 1u] + cr1[i1 + 1u] + 8u) >> 4u;
++                    drow[x * 4u + 0u] = static_cast<uint8_t>(cr);
++                    drow[x * 4u + 1u] = yrow[x];
++                    drow[x * 4u + 2u] = static_cast<uint8_t>(cb);
++                    drow[x * 4u + 3u] = 255u;
++                }
++            }
++        } else if (fi.bits == 8u && fi.two_plane &&
++                   (fi.out == OutputKind::Converted || fi.out == OutputKind::SrgbHw)) {
++            // Fast path: 8-bit 2-plane YCbCr -> RGBA8Unorm / RGBA8Unorm_sRGB (500/502/503/520/522/523)
++            const uint32_t cw_m1 = cw - 1u;
++            const uint32_t ch_m1 = ch - 1u;
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
++                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
++                if (fi.sub == Subsampling::S420) {
++                    const uint32_t cy0 = std::min(y >> 1u, ch_m1);
++                    const uint32_t cy1 = (y & 1u) ? std::min(cy0 + 1u, ch_m1) : (cy0 > 0u ? cy0 - 1u : 0u);
++                    const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
++                    const uint8_t* cr1 = p1 + static_cast<size_t>(cy1) * p1_row;
++                    for (uint32_t x = 0; x < width; ++x) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                        const uint32_t i0 = cx0 << 1u;
++                        const uint32_t i1 = cx1 << 1u;
++                        const uint32_t y_code = yrow[x];
++                        const uint32_t cb = (9u * cr0[i0] + 3u * cr0[i1] + 3u * cr1[i0] + cr1[i1] + 8u) >> 4u;
++                        const uint32_t cr = (9u * cr0[i0 + 1u] + 3u * cr0[i1 + 1u] + 3u * cr1[i0 + 1u] + cr1[i1 + 1u] + 8u) >> 4u;
++                        const int luma = full_range
++                            ? (256 * static_cast<int>((y_code * 32768u + 127u) / 255u))
++                            : (9576 * (static_cast<int>(y_code << 2u) - 64));
++                        const int cb_s = static_cast<int>(cb << 2u) - 512;
++                        const int cr_s = static_cast<int>(cr << 2u) - 512;
++                        drow[x * 4u + 0u] = clamp_u8_from_t(luma + c.kb_r * cb_s + c.kr_r * cr_s);
++                        drow[x * 4u + 1u] = clamp_u8_from_t(luma + c.kb_g * cb_s + c.kr_g * cr_s);
++                        drow[x * 4u + 2u] = clamp_u8_from_t(luma + c.kb_b * cb_s + c.kr_b * cr_s);
++                        drow[x * 4u + 3u] = 255u;
++                    }
++                } else if (fi.sub == Subsampling::S422) {
++                    const uint32_t cy0 = std::min(y, ch_m1);
++                    const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
++                    for (uint32_t x = 0; x < width; ++x) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                        const uint32_t y_code = yrow[x];
++                        const uint32_t cb = (3u * cr0[cx0 << 1u] + cr0[cx1 << 1u] + 2u) >> 2u;
++                        const uint32_t cr = (3u * cr0[(cx0 << 1u) + 1u] + cr0[(cx1 << 1u) + 1u] + 2u) >> 2u;
++                        const int luma = full_range
++                            ? (256 * static_cast<int>((y_code * 32768u + 127u) / 255u))
++                            : (9576 * (static_cast<int>(y_code << 2u) - 64));
++                        const int cb_s = static_cast<int>(cb << 2u) - 512;
++                        const int cr_s = static_cast<int>(cr << 2u) - 512;
++                        drow[x * 4u + 0u] = clamp_u8_from_t(luma + c.kb_r * cb_s + c.kr_r * cr_s);
++                        drow[x * 4u + 1u] = clamp_u8_from_t(luma + c.kb_g * cb_s + c.kr_g * cr_s);
++                        drow[x * 4u + 2u] = clamp_u8_from_t(luma + c.kb_b * cb_s + c.kr_b * cr_s);
++                        drow[x * 4u + 3u] = 255u;
++                    }
++                } else {
++                    // S444
++                    const uint32_t cy0 = std::min(y, ch_m1);
++                    const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
++                    for (uint32_t x = 0; x < width; ++x) {
++                        const uint32_t cx0 = std::min(x, cw_m1);
++                        const uint32_t y_code = yrow[x];
++                        const uint32_t cb = cr0[cx0 << 1u];
++                        const uint32_t cr = cr0[(cx0 << 1u) + 1u];
++                        const int luma = full_range
++                            ? (256 * static_cast<int>((y_code * 32768u + 127u) / 255u))
++                            : (9576 * (static_cast<int>(y_code << 2u) - 64));
++                        const int cb_s = static_cast<int>(cb << 2u) - 512;
++                        const int cr_s = static_cast<int>(cr << 2u) - 512;
++                        drow[x * 4u + 0u] = clamp_u8_from_t(luma + c.kb_r * cb_s + c.kr_r * cr_s);
++                        drow[x * 4u + 1u] = clamp_u8_from_t(luma + c.kb_g * cb_s + c.kr_g * cr_s);
++                        drow[x * 4u + 2u] = clamp_u8_from_t(luma + c.kb_b * cb_s + c.kr_b * cr_s);
++                        drow[x * 4u + 3u] = 255u;
++                    }
++                }
++            }
++        } else if (!fi.two_plane) {
++            // 1-plane packed 4:2:2 (2vuy = Cb Y0 Cr Y1, yuvs = Y0 Cb Y1 Cr)
++            const bool rev = (fi.sub == Subsampling::Packed422Rev);
++            const uint32_t pairs = std::max(1u, (width + 1u) >> 1u);
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* srow = p0 + static_cast<size_t>(y) * p0_row;
++                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
++                for (uint32_t x = 0; x < width; ++x) {
++                    const uint32_t p = std::min(x >> 1u, pairs - 1u);
++                    const uint32_t y_code = rev ? srow[p * 4u + ((x & 1u) ? 2u : 0u)]
++                                                : srow[p * 4u + ((x & 1u) ? 3u : 1u)];
++                    const uint32_t cb = rev ? srow[p * 4u + 1u] : srow[p * 4u + 0u];
++                    const uint32_t cr = rev ? srow[p * 4u + 3u] : srow[p * 4u + 2u];
++                    const int luma = full_range
++                        ? (256 * static_cast<int>((y_code * 32768u + 127u) / 255u))
++                        : (9576 * (static_cast<int>(y_code << 2u) - 64));
++                    const int cb_s = static_cast<int>(cb << 2u) - 512;
++                    const int cr_s = static_cast<int>(cr << 2u) - 512;
++                    drow[x * 4u + 0u] = clamp_u8_from_t(luma + c.kb_r * cb_s + c.kr_r * cr_s);
++                    drow[x * 4u + 1u] = clamp_u8_from_t(luma + c.kb_g * cb_s + c.kr_g * cr_s);
++                    drow[x * 4u + 2u] = clamp_u8_from_t(luma + c.kb_b * cb_s + c.kr_b * cr_s);
++                    drow[x * 4u + 3u] = 255u;
++                }
++            }
++        } else if (fi.bits == 8u && fi.out == OutputKind::Codes && fi.sub == Subsampling::S422) {
++            // 8-bit 2-plane RGB8_422_2P (541) -> RGBA8Unorm
++            const uint32_t cw_m1 = cw - 1u;
++            const uint32_t ch_m1 = ch - 1u;
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
++                const uint8_t* cr0 = p1 + static_cast<size_t>(std::min(y, ch_m1)) * p1_row;
++                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
++                for (uint32_t x = 0; x < width; ++x) {
++                    const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                    const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                    const uint32_t cb = (3u * cr0[cx0 << 1u] + cr0[cx1 << 1u] + 2u) >> 2u;
++                    const uint32_t cr = (3u * cr0[(cx0 << 1u) + 1u] + cr0[(cx1 << 1u) + 1u] + 2u) >> 2u;
++                    drow[x * 4u + 0u] = static_cast<uint8_t>(cr);
++                    drow[x * 4u + 1u] = yrow[x];
++                    drow[x * 4u + 2u] = static_cast<uint8_t>(cb);
++                    drow[x * 4u + 3u] = 255u;
++                }
++            }
++        } else {
++            // General 10-bit / 12-bit 2-plane path -> RGBA16Float (115)
++            const uint32_t cw_m1 = cw - 1u;
++            const uint32_t ch_m1 = ch - 1u;
++            const uint32_t max_code = (1u << fi.bits) - 1u;
++            const float inv_max = 1.0f / static_cast<float>(max_code);
++            const float* srgb_lut = (fi.out == OutputKind::SrgbLinear) ? get_srgb_lut_8193() : nullptr;
++            const float* pq_lut = (fi.out == OutputKind::PqLinear) ? get_pq_lut_8193() : nullptr;
++            const uint16_t f16_one = float_to_f16(1.0f);
++
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
++                uint16_t* drow = reinterpret_cast<uint16_t*>(dst_base + static_cast<size_t>(y) * dst_row_bytes);
++
++                const uint32_t cy0 = (fi.sub == Subsampling::S420) ? std::min(y >> 1u, ch_m1) : std::min(y, ch_m1);
++                const uint32_t cy1 = (fi.sub == Subsampling::S420)
++                    ? ((y & 1u) ? std::min(cy0 + 1u, ch_m1) : (cy0 > 0u ? cy0 - 1u : 0u))
++                    : cy0;
++                const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
++                const uint8_t* cr1 = p1 + static_cast<size_t>(cy1) * p1_row;
++
++                for (uint32_t x = 0; x < width; ++x) {
++                    const uint32_t y_code = read_code_row(yrow, x, fi.bits, fi.packed10);
++                    uint32_t cb = 0u, cr = 0u;
++                    if (fi.sub == Subsampling::S420) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                        const uint32_t cb00 = read_code_row(cr0, cx0 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr00 = read_code_row(cr0, (cx0 << 1u) + 1u, fi.bits, fi.packed10);
++                        const uint32_t cb10 = read_code_row(cr0, cx1 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr10 = read_code_row(cr0, (cx1 << 1u) + 1u, fi.bits, fi.packed10);
++                        const uint32_t cb01 = read_code_row(cr1, cx0 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr01 = read_code_row(cr1, (cx0 << 1u) + 1u, fi.bits, fi.packed10);
++                        const uint32_t cb11 = read_code_row(cr1, cx1 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr11 = read_code_row(cr1, (cx1 << 1u) + 1u, fi.bits, fi.packed10);
++                        cb = (9u * cb00 + 3u * cb10 + 3u * cb01 + cb11 + 8u) >> 4u;
++                        cr = (9u * cr00 + 3u * cr10 + 3u * cr01 + cr11 + 8u) >> 4u;
++                    } else if (fi.sub == Subsampling::S422) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
++                        const uint32_t cb0 = read_code_row(cr0, cx0 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr0v = read_code_row(cr0, (cx0 << 1u) + 1u, fi.bits, fi.packed10);
++                        const uint32_t cb1 = read_code_row(cr0, cx1 << 1u, fi.bits, fi.packed10);
++                        const uint32_t cr1v = read_code_row(cr0, (cx1 << 1u) + 1u, fi.bits, fi.packed10);
++                        cb = (3u * cb0 + cb1 + 2u) >> 2u;
++                        cr = (3u * cr0v + cr1v + 2u) >> 2u;
++                    } else {
++                        const uint32_t cx0 = std::min(x, cw_m1);
++                        cb = read_code_row(cr0, cx0 << 1u, fi.bits, fi.packed10);
++                        cr = read_code_row(cr0, (cx0 << 1u) + 1u, fi.bits, fi.packed10);
++                    }
++
++                    float rf = 0.0f, gf = 0.0f, bf = 0.0f;
++                    if (fi.out == OutputKind::Codes) {
++                        rf = static_cast<float>(cr) * inv_max;
++                        gf = static_cast<float>(y_code) * inv_max;
++                        bf = static_cast<float>(cb) * inv_max;
++                    } else {
++                        // Normalize 10-bit or 12-bit into 10-bit domain for exact Apple coefficients
++                        const uint32_t y10 = (fi.bits > 10u) ? (y_code >> (fi.bits - 10u)) : y_code;
++                        const uint32_t cb10 = (fi.bits > 10u) ? (cb >> (fi.bits - 10u)) : cb;
++                        const uint32_t cr10 = (fi.bits > 10u) ? (cr >> (fi.bits - 10u)) : cr;
++                        const int luma = full_range
++                            ? (256 * static_cast<int>((y10 * 32768u + 511u) / 1023u))
++                            : (9576 * (static_cast<int>(y10) - 64));
++                        const int cb_s = static_cast<int>(cb10) - 512;
++                        const int cr_s = static_cast<int>(cr10) - 512;
++                        const int tr = luma + c.kb_r * cb_s + c.kr_r * cr_s;
++                        const int tg = luma + c.kb_g * cb_s + c.kr_g * cr_s;
++                        const int tb = luma + c.kb_b * cb_s + c.kr_b * cr_s;
++                        if (fi.out == OutputKind::Converted) {
++                            rf = static_cast<float>(std::clamp((tr + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f);
++                            gf = static_cast<float>(std::clamp((tg + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f);
++                            bf = static_cast<float>(std::clamp((tb + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f);
++                        } else if (srgb_lut) {
++                            rf = srgb_lut[std::clamp((tr + 512) >> 10, 0, 8192)];
++                            gf = srgb_lut[std::clamp((tg + 512) >> 10, 0, 8192)];
++                            bf = srgb_lut[std::clamp((tb + 512) >> 10, 0, 8192)];
++                        } else if (pq_lut) {
++                            rf = pq_lut[std::clamp((tr + 512) >> 10, 0, 8192)];
++                            gf = pq_lut[std::clamp((tg + 512) >> 10, 0, 8192)];
++                            bf = pq_lut[std::clamp((tb + 512) >> 10, 0, 8192)];
++                        }
++                    }
++                    drow[x * 4u + 0u] = float_to_f16(rf);
++                    drow[x * 4u + 1u] = float_to_f16(gf);
++                    drow[x * 4u + 2u] = float_to_f16(bf);
++                    drow[x * 4u + 3u] = f16_one;
++                }
++            }
++        }
++
++        if (!use_direct) {
++            [tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
++                   mipmapLevel:0
++                     withBytes:dst_base
++                   bytesPerRow:dst_row_bytes];
++        }
++        ok = true;
++    } while (false);
++
++    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
++    return ok;
++}
++
++struct YCbCrBacking {
++    IOSurfaceRef surface = nullptr; // retained
++    FormatInfo fi{};
++    uint32_t mtl_fmt = 0u;
++    uint32_t width = 0u;
++    uint32_t height = 0u;
++    uint64_t backing_bytes = 0ull;
++    std::mutex mu;
++    std::atomic<uint32_t> last_seed{0u};
++    std::atomic<bool> has_seed{false};
++    uint64_t last_fp = 0ull;
++    bool can_civac = false;
++
++    ~YCbCrBacking() {
++        if (surface) {
++            CFRelease(surface);
++            surface = nullptr;
++        }
++    }
++};
++
++static inline bool refresh_if_needed(YCbCrBacking* b, id<MTLTexture> tex,
++                                     uint8_t* direct_dst = nullptr,
++                                     size_t direct_pitch = 0u,
++                                     size_t direct_size = 0u) noexcept {
++    if (!b || !b->surface || !tex) return false;
++    const uint32_t seed = IOSurfaceGetSeed(b->surface);
++    if (seed != 0u && b->has_seed.load(std::memory_order_acquire) &&
++        seed == b->last_seed.load(std::memory_order_relaxed)) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(b->mu);
++    const uint32_t seed2 = IOSurfaceGetSeed(b->surface);
++    if (seed2 != 0u && b->has_seed.load(std::memory_order_acquire) &&
++        seed2 == b->last_seed.load(std::memory_order_relaxed)) {
++        return false;
++    }
++    const bool is_xr10 = (b->fi.out == OutputKind::Xr10Linear || b->fi.out == OutputKind::Xr10Srgb);
++    if (seed2 == 0u && b->has_seed.load(std::memory_order_acquire)) {
++        if (IOSurfaceLock(b->surface, kIOSurfaceLockReadOnly, nullptr) == 0) {
++            const uint8_t* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(b->surface));
++            const size_t sz = IOSurfaceGetAllocSize(b->surface);
++            if (b->can_civac && !is_xr10) dcache_civac_range(base, sz);
++            const uint64_t fp = sample_surface_fingerprint(base, sz);
++            IOSurfaceUnlock(b->surface, kIOSurfaceLockReadOnly, nullptr);
++            if (fp != 0ull && fp == b->last_fp) return false;
++        }
++    }
++    uint64_t new_fp = 0ull;
++    if (convert_into_texture(b->surface, b->fi, b->width, b->height, tex, b->can_civac, &new_fp,
++                             direct_dst, direct_pitch, direct_size)) {
++        b->last_fp = new_fp;
++        b->last_seed.store(seed2, std::memory_order_release);
++        b->has_seed.store(true, std::memory_order_release);
++        return true;
++    }
++    return false;
++}
++
++struct CacheKey {
++    uintptr_t dev_key;
++    uint32_t surf_id;
++    uint32_t mtl_fmt;
++    uint32_t width;
++    uint32_t height;
++    uint32_t swizzle_packed;
++    bool operator==(const CacheKey& o) const noexcept {
++        return dev_key == o.dev_key && surf_id == o.surf_id && mtl_fmt == o.mtl_fmt &&
++               width == o.width && height == o.height && swizzle_packed == o.swizzle_packed;
++    }
++};
++
++struct CacheKeyHash {
++    size_t operator()(const CacheKey& k) const noexcept {
++        uint64_t h = static_cast<uint64_t>(k.dev_key) ^ (static_cast<uint64_t>(k.surf_id) << 32u);
++        h ^= (static_cast<uint64_t>(k.mtl_fmt) << 16u) ^ k.width;
++        h ^= (static_cast<uint64_t>(k.height) << 8u) ^ k.swizzle_packed;
++        h *= 0x9e3779b97f4a7c15ull;
++        return static_cast<size_t>(h ^ (h >> 32u));
++    }
++};
++
++static inline uint32_t pack_swizzle(MTLTextureSwizzleChannels sw) noexcept {
++    return (static_cast<uint32_t>(sw.red) & 0xffu) |
++           ((static_cast<uint32_t>(sw.green) & 0xffu) << 8u) |
++           ((static_cast<uint32_t>(sw.blue) & 0xffu) << 16u) |
++           ((static_cast<uint32_t>(sw.alpha) & 0xffu) << 24u);
++}
++
++struct WeakTexEntry {
++    __weak id<MTLTexture> tex;
++    std::weak_ptr<YCbCrBacking> backing;
++    size_t alloc_size;
++    OSType fourcc;
++};
++
++struct StrongLruNode {
++    CacheKey key;
++    __strong id<MTLTexture> tex;
++    uint64_t bytes;
++};
++
++constexpr size_t kMaxStrongLruEntries = 48u;
++constexpr uint64_t kMaxStrongLruBytes = 96ull * 1024ull * 1024ull;
++
++struct Cache {
++    std::mutex mu;
++    std::unordered_map<CacheKey, WeakTexEntry, CacheKeyHash> weak_map;
++    std::list<StrongLruNode> strong_lru;
++    std::unordered_map<CacheKey, std::list<StrongLruNode>::iterator, CacheKeyHash> strong_idx;
++    uint64_t strong_bytes = 0ull;
++
++    void touch_locked(const CacheKey& key, id<MTLTexture> tex, uint64_t bytes) {
++        auto it = strong_idx.find(key);
++        if (it != strong_idx.end()) {
++            strong_lru.splice(strong_lru.begin(), strong_lru, it->second);
++            return;
++        }
++        strong_lru.push_front(StrongLruNode{key, tex, bytes});
++        strong_idx[key] = strong_lru.begin();
++        strong_bytes += bytes;
++        while (strong_lru.size() > kMaxStrongLruEntries ||
++               (strong_bytes > kMaxStrongLruBytes && strong_lru.size() > 2u)) {
++            auto& tail = strong_lru.back();
++            strong_bytes = (strong_bytes >= tail.bytes) ? (strong_bytes - tail.bytes) : 0ull;
++            strong_idx.erase(tail.key);
++            strong_lru.pop_back();
++        }
++    }
++
++    void evict_key_locked(const CacheKey& key) {
++        weak_map.erase(key);
++        auto it = strong_idx.find(key);
++        if (it != strong_idx.end()) {
++            strong_bytes = (strong_bytes >= it->second->bytes) ? (strong_bytes - it->second->bytes) : 0ull;
++            strong_lru.erase(it->second);
++            strong_idx.erase(it);
++        }
++    }
++};
++
++static inline Cache& get_cache() noexcept {
++    static Cache* c = new Cache();
++    return *c;
++}
++
++static inline id<MTLTexture> lookup_cached(uintptr_t dev_key,
++                                           IOSurfaceRef surface,
++                                           MTLTextureDescriptor* desc,
++                                           std::shared_ptr<YCbCrBacking>* out_backing) noexcept {
++    const uint32_t surf_id = static_cast<uint32_t>(IOSurfaceGetID(surface));
++    if (surf_id == 0u) return nil;
++    const CacheKey key{dev_key, surf_id, static_cast<uint32_t>(desc.pixelFormat),
++                        static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height),
++                        pack_swizzle(desc.swizzle)};
++    const size_t alloc_sz = IOSurfaceGetAllocSize(surface);
++    const OSType fourcc = IOSurfaceGetPixelFormat(surface);
++    auto& cache = get_cache();
++    id<MTLTexture> hit = nil;
++    std::shared_ptr<YCbCrBacking> b;
++    {
++        std::lock_guard<std::mutex> lock(cache.mu);
++        auto it = cache.weak_map.find(key);
++        if (it != cache.weak_map.end()) {
++            id<MTLTexture> strongTex = it->second.tex;
++            b = it->second.backing.lock();
++            if (strongTex && b && b->surface &&
++                IOSurfaceGetID(b->surface) == surf_id &&
++                it->second.alloc_size == alloc_sz &&
++                it->second.fourcc == fourcc) {
++                hit = strongTex;
++                cache.touch_locked(key, strongTex, b->backing_bytes);
++            } else {
++                b.reset();
++                cache.evict_key_locked(key);
++            }
++        }
++    }
++    if (hit && b) {
++        if (out_backing) *out_backing = std::move(b);
++        return hit;
++    }
++    return nil;
++}
++
++static inline void insert_cached(uintptr_t dev_key,
++                                 IOSurfaceRef surface,
++                                 MTLTextureDescriptor* desc,
++                                 id<MTLTexture> tex,
++                                 const std::shared_ptr<YCbCrBacking>& b) noexcept {
++    const uint32_t surf_id = static_cast<uint32_t>(IOSurfaceGetID(surface));
++    if (surf_id == 0u || !tex || !b) return;
++    const CacheKey key{dev_key, surf_id, static_cast<uint32_t>(desc.pixelFormat),
++                        static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height),
++                        pack_swizzle(desc.swizzle)};
++    auto& cache = get_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    cache.weak_map[key] = WeakTexEntry{tex, b, IOSurfaceGetAllocSize(surface), IOSurfaceGetPixelFormat(surface)};
++    cache.touch_locked(key, tex, b->backing_bytes);
++}
++
++static inline void evict_device(uintptr_t dev_key) noexcept {
++    auto& cache = get_cache();
++    std::lock_guard<std::mutex> lock(cache.mu);
++    for (auto it = cache.weak_map.begin(); it != cache.weak_map.end(); ) {
++        if (it->first.dev_key == dev_key) it = cache.weak_map.erase(it);
++        else ++it;
++    }
++    for (auto it = cache.strong_lru.begin(); it != cache.strong_lru.end(); ) {
++        if (it->key.dev_key == dev_key) {
++            cache.strong_bytes = (cache.strong_bytes >= it->bytes) ? (cache.strong_bytes - it->bytes) : 0ull;
++            cache.strong_idx.erase(it->key);
++            it = cache.strong_lru.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++} // namespace nm_v2_ycbcr
+diff -ruN a/objc/NativeAdrenoMetalV2/nmv2_ios18_sdk_compat.h b/objc/NativeAdrenoMetalV2/nmv2_ios18_sdk_compat.h
+--- a/objc/NativeAdrenoMetalV2/nmv2_ios18_sdk_compat.h	1969-12-31 16:00:00
++++ b/objc/NativeAdrenoMetalV2/nmv2_ios18_sdk_compat.h	2026-12-22 01:35:18
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#ifdef __OBJC__
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++// Xcode 16.x (iPhoneOS 18.x SDK) compatibility shims for Metal 4 / iOS 26 symbols
++// referenced by NativeAdrenoMetalV2.mm.
++#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 260000
++
++typedef NS_ENUM(NSInteger, MTLBufferSparseTier) {
++    MTLBufferSparseTierNone = 0,
++    MTLBufferSparseTier1 = 1,
++};
++
++typedef NS_ENUM(NSInteger, MTLTextureSparseTier) {
++    MTLTextureSparseTierNone = 0,
++    MTLTextureSparseTier1 = 1,
++    MTLTextureSparseTier2 = 2,
++};
++
++#define MTLFunctionReflection NSObject
++
++#endif
++
++// Older iOS SDKs (< 18.0) compatibility shims if ever compiled with Xcode 15 or earlier.
++#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 180000
++
++@protocol MTLAllocation <NSObject>
++@optional
++@property (readonly) NSUInteger allocatedSize;
++@end
++
++@protocol MTLResidencySet <NSObject>
++@optional
++@property (readonly, nonnull) id<MTLDevice> device;
++@property (readonly, nullable) NSString *label;
++@property (readonly) uint64_t allocatedSize;
++- (void)requestResidency;
++- (void)endResidency;
++- (void)addAllocation:(nonnull id<MTLAllocation>)allocation;
++- (void)addAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations count:(NSUInteger)count;
++- (void)removeAllocation:(nonnull id<MTLAllocation>)allocation;
++- (void)removeAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations count:(NSUInteger)count;
++- (void)removeAllAllocations;
++- (BOOL)containsAllocation:(nonnull id<MTLAllocation>)anAllocation;
++@property (readonly, copy, nonnull) NSArray<id<MTLAllocation>> *allAllocations;
++@property (readonly) NSUInteger allocationCount;
++- (void)commit;
++@end
++
++@interface MTLResidencySetDescriptor : NSObject <NSCopying>
++@property (copy, nullable) NSString *label;
++@property (nonatomic) NSUInteger initialCapacity;
++@end
++
++typedef NS_ENUM(NSInteger, MTLShaderValidation) {
++    MTLShaderValidationDefault = 0,
++    MTLShaderValidationEnabled = 1,
++    MTLShaderValidationDisabled = 2,
++};
++
++#endif
++
++#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 170000
++
++static const MTLDataType MTLDataTypeBFloat  = (MTLDataType)121;
++static const MTLDataType MTLDataTypeBFloat2 = (MTLDataType)122;
++static const MTLDataType MTLDataTypeBFloat3 = (MTLDataType)123;
++static const MTLDataType MTLDataTypeBFloat4 = (MTLDataType)124;
++static const NSUInteger MTLAttributeStrideStatic = NSUIntegerMax;
++
++#endif
++#endif
+diff -ruN a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs	2026-12-22 01:35:04
++++ b/rust/backend-xnu-adreno/src/lib.rs	2026-12-22 03:03:04
+@@ -4818,6 +4818,29 @@
+ ) -> RawSubmitOutcome {
+     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+     const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
++    const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
++    let call_with_busy_retry = |method_id: u32, inp: &[u8], out_rep: &mut NativeAdrenoAbiSubmitReply| {
++        let mut attempt = 0u32;
++        loop {
++            let r = transport::iokit::call_tunnel_raw(
++                connect,
++                selector,
++                method_id,
++                inp,
++                as_bytes_mut(out_rep),
++            );
++            if matches!(
++                r,
++                Err(XnuAdrenoError::IoKitError { status: K_IORETURN_BUSY, .. })
++            ) && attempt < 250
++            {
++                attempt += 1;
++                std::thread::sleep(std::time::Duration::from_millis(1));
++                continue;
++            }
++            return r;
++        }
++    };
+     let mut rep = NativeAdrenoAbiSubmitReply::default();
+     let mut out = RawSubmitOutcome {
+         res: Err(XnuAdrenoError::EmptySubmission),
+@@ -4876,12 +4899,10 @@
+                     cpu_tag,
+                 }));
+             }
+-            let res = transport::iokit::call_tunnel_raw(
+-                connect,
+-                selector,
++            let res = call_with_busy_retry(
+                 method::SUBMIT_MANIFEST_FLEX,
+                 &wire[..len],
+-                as_bytes_mut(&mut rep),
++                &mut rep,
+             );
+             if matches!(
+                 res,
+@@ -4970,12 +4991,10 @@
+                     .copy_from_slice(as_bytes(&leg));
+             }
+         }
+-        let res = transport::iokit::call_tunnel_raw(
+-            connect,
+-            selector,
++        let res = call_with_busy_retry(
+             method::SUBMIT_MANIFEST,
+             as_bytes(&mreq),
+-            as_bytes_mut(&mut rep),
++            &mut rep,
+         );
+         if matches!(
+             res,
+diff -ruN a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs	2026-12-22 01:35:04
++++ b/rust/metal-plan/src/batch_builder.rs	2026-12-22 03:36:29
+@@ -862,6 +862,15 @@
+             .any(|d| d.depth_stencil_attachment.is_some())
+     }
+ 
++    #[inline]
++    pub fn has_vsc_candidate_pass(&self) -> bool {
++        self.arenas.pass_descs.iter().any(|d| {
++            d.sample_count > 1
++                || d.depth_stencil_attachment.is_some()
++                || d.color_attachments.len() >= 2
++        })
++    }
++
+     /// Collect unique `SetGraphicsBindless` descriptor-pool BO tokens referenced by this plan
+     /// that are present in `self.explicit_leases` (typically 1..4 arena BOs).
+     pub fn collect_pinned_bindless_tokens(&self, out: &mut Vec<NmResourceToken>) {
+@@ -4673,6 +4682,43 @@
+                     access_flags: ACCESS_WRITE,
+                     reserved: 0,
+                 });
++                #[cfg(target_os = "ios")]
++                {
++                    // On iOS A750, recycled Private UBWC4 textures have no CPU map (ubwcNoCpuMap=YES),
++                    // non-16-aligned backboardd sizes (1094x2432, 72x64, 152x336) leave edge UBWC padding
++                    // pixels outside full_rect, and A2D UBWC solid-color clear needs HW validation.
++                    // Linearly zeroing the pixel plane (0x00000000) under UNCOMPRESSED (0x1F) flags
++                    // guarantees 100% clean transparent-black pixels & edge padding with zero A2D UBWC quirks.
++                    let pixel_off = flag_off.saturating_add(tgt.flag_bytes);
++                    let pixel_bytes = owner_desc.gpu_addr.size_bytes.saturating_sub(pixel_off);
++                    if tgt.can_clear_color
++                        && pixel_bytes > 0
++                        && (pixel_off & 3) == 0
++                        && (pixel_bytes & 3) == 0
++                    {
++                        let pixel_va = owner_desc.gpu_addr.va.saturating_add(pixel_off);
++                        let px_cmd_idx = commands.len() as u32;
++                        commands.push(NmCommandRecord {
++                            opcode: CommandOpcode::BlitFillBuffer as u16,
++                            flags: command_flags::SAFE_SPLIT_POINT,
++                            pass_id: 0,
++                            resource_start: owner_idx,
++                            resource_count: 1,
++                            payload_offset: 0,
++                            payload_bytes: 0,
++                            inline_args: [pixel_va, pixel_bytes, 0u64, 0, 0],
++                        });
++                        relocs.push(NmRelocEntry {
++                            command_index: px_cmd_idx,
++                            resource_index: owner_idx,
++                            offset_in_resource: pixel_off,
++                            expected_va: pixel_va,
++                            access_flags: ACCESS_WRITE,
++                            reserved: 0,
++                        });
++                    }
++                }
++                #[cfg(not(target_os = "ios"))]
+                 if tgt.can_clear_color && !full_surface_write_covers {
+                     emit_barrier_if_needed(
+                         hazards,
+@@ -5881,7 +5927,7 @@
+                             let has_midpass_barrier =
+                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
+                             let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
+-                                && (samples > 1
++                                && (!matches!(samples, 1 | 2 | 4)
+                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
+                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
+                                 registry.get_descriptor(ds.texture).map_or(true, |d| {
+@@ -6281,6 +6327,9 @@
+                         {
+                             telemetry.depth_pass_count += 1;
+                         }
++                        if pl.sample_count > 1 || pl.has_depth_stencil != 0 || pl.color_count >= 2 {
++                            telemetry.vsc_candidate_pass_count += 1;
++                        }
+                         while payload.len() % 8 != 0 {
+                             payload.push(0);
+                         }
+@@ -9804,6 +9853,7 @@
+     pub sysmem_pass_count: u64,
+     pub ubwc_pass_count: u64,
+     pub depth_pass_count: u64,
++    pub vsc_candidate_pass_count: u64,
+     pub cache_clean_calls: u64,
+     pub cache_clean_bytes: u64,
+     pub cache_invalidate_calls: u64,
+diff -ruN a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs	2026-12-22 01:35:04
++++ b/rust/metal-plan/src/resource.rs	2026-12-22 01:35:18
+@@ -1279,6 +1279,11 @@
+     }
+ 
+     #[inline]
++    pub fn get_any_by_id(&self, token_id: u64) -> Option<&ManagedResource> {
++        self.resources.get(&token_id)
++    }
++
++    #[inline]
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+         let res = self
+             .resources
+diff -ruN a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-22 01:35:04
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-22 03:23:16
+@@ -7224,11 +7224,31 @@
+         {
+             return 1;
+         }
+-        if p.has_write_matching(|tok| {
++        let maybe_sibling = p.has_write_matching(|tok| {
+             if !d.view_alias_filter.may_contain(tok.id) {
+                 return false;
+             }
+             m.get(&tok.id).copied().unwrap_or(tok.id) == target_root_id
++        });
++        if !maybe_sibling {
++            return 0;
++        }
++        drop(m);
++        let Ok(g) = d.inner.lock() else {
++            return 1;
++        };
++        let target_tok = g.registry.get_any_by_id(token_id).map(|r| r.descriptor.token);
++        if p.has_write_matching(|tok| {
++            if tok.id == token_id {
++                return true;
++            }
++            if let Some(t) = target_tok {
++                if g.registry.get_any(tok).is_some() {
++                    return g.registry.resources_alias(t, tok);
++                }
++            }
++            let root_id = g.view_to_root.get(&tok.id).map(|r| r.id).unwrap_or(tok.id);
++            root_id == target_root_id
+         }) {
+             1
+         } else {
+@@ -11000,7 +11020,7 @@
+                         // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
+                         // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
+                         let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
++                        let lrz_scratch_bytes_cfg: u64 = if is_a750 && !cfg!(target_os = "ios") {
+                             12 * 1024 * 1024
+                         } else {
+                             6 * 1024 * 1024
+@@ -11061,16 +11081,27 @@
+                     }
+                 });
+                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
++                let ios_compact_a750_vsc = is_a750 && cfg!(target_os = "ios");
+                 let vsc_disabled = if vsc_override >= 0 {
+                     vsc_override != 0
+                 } else {
+                     !is_a750
+                 };
+                 if !vsc_disabled {
+-                    let has_rp = opt_prepared.as_ref().map_or_else(
+-                        || taken_plan.pass_count() > 0,
+-                        |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+-                    );
++                    // On iOS, allocate the compact 12.125 MiB A750 VSC BO strictly on demand
++                    // for 3D / MSAA / Depth / MRT clients (e.g. Maps, 3D Wallpapers, games) so
++                    // 2D UI processes and lightweight extensions pay 0 bytes!
++                    let has_rp = if ios_compact_a750_vsc {
++                        opt_prepared.as_ref().map_or_else(
++                            || taken_plan.has_vsc_candidate_pass(),
++                            |p| p.telemetry.vsc_candidate_pass_count > 0 || p.telemetry.depth_pass_count > 0,
++                        )
++                    } else {
++                        opt_prepared.as_ref().map_or_else(
++                            || taken_plan.pass_count() > 0,
++                            |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
++                        )
++                    };
+                     let need_vsc_alloc = match g.vsc_bo {
+                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+                             if has_rp {
+@@ -11092,12 +11123,18 @@
+                             }
+                             g.vsc_last_used = None;
+                         }
+-                        // A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
+-                        // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
++                        // A750 macOS: 82 MiB (2 x 41 MiB slots) for 4K AAA HW Concurrent Binning.
++                        // A750 iOS: compact 12.125 MiB (2 x 6.0625 MiB slots) on-demand for MSAA/3D.
+                         // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
+                         const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
++                        const A750_IOS_VSC_SLOT_STRIDE: usize = 0x610000;
++                        let a750_slot_stride = if ios_compact_a750_vsc {
++                            A750_IOS_VSC_SLOT_STRIDE
++                        } else {
++                            A750_VSC_SLOT_STRIDE
++                        };
+                         let vsc_bo_bytes_cfg: u64 = if is_a750 {
+-                            (2 * A750_VSC_SLOT_STRIDE) as u64
++                            (2 * a750_slot_stride) as u64
+                         } else {
+                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
+                                 std::sync::OnceLock::new();
+@@ -11128,12 +11165,16 @@
+                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+                                 if !ptr.is_null() {
+                                     if is_a750 {
+-                                        // Only zero the VSC size + state tail (8 KiB @ +0x2800000) in both slots;
++                                        // Only zero the VSC size + state tail (8 KiB) in both slots;
+                                         // prim/draw streams are written by VSC_BINNING_START before any read.
+-                                        const VSC_META_OFF: usize = 0x2800000;
++                                        let vsc_meta_off: usize = if ios_compact_a750_vsc {
++                                            0x600000
++                                        } else {
++                                            0x2800000
++                                        };
+                                         const VSC_META_BYTES: usize = 0x2000;
+                                         for slot_i in 0..2usize {
+-                                            let off = slot_i * A750_VSC_SLOT_STRIDE + VSC_META_OFF;
++                                            let off = slot_i * a750_slot_stride + vsc_meta_off;
+                                             if len >= off + VSC_META_BYTES {
+                                                 unsafe {
+                                                     core::ptr::write_bytes(
+@@ -12587,6 +12628,46 @@
+                         .collect()
+                 };
+                 if let Some((connect, selector)) = d.wait_fence_handle {
++                    // iOS per-client in-flight pacing: prevent any runaway non-compositor client
++                    // (e.g. unthrottled live wallpaper extension) from saturating the shared 32 KiB
++                    // CP ring and starving backboardd / triggering kIOReturnBusy frame drops!
++                    #[cfg(target_os = "ios")]
++                    {
++                        static IS_IOS_COMPOSITOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                        let is_comp = *IS_IOS_COMPOSITOR.get_or_init(|| unsafe {
++                            unsafe extern "C" { fn getprogname() -> *const core::ffi::c_char; }
++                            let p = getprogname();
++                            if p.is_null() {
++                                false
++                            } else {
++                                let name = core::ffi::CStr::from_ptr(p).to_bytes();
++                                name == b"backboardd" || name == b"WindowServer"
++                            }
++                        });
++                        if !is_comp && g.submitted_fences.len() >= 8 {
++                            g.poll_status_page_retire_collecting(None);
++                            if g.submitted_fences.len() >= 8 {
++                                let drain_idx = g.submitted_fences.len().saturating_sub(6);
++                                if let Some((&wait_val, _)) = g.submitted_fences.iter().nth(drain_idx) {
++                                    drop(g);
++                                    let _ = backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
++                                        connect,
++                                        selector,
++                                        wait_val,
++                                        50_000_000,
++                                    );
++                                    g = match d.inner.lock() {
++                                        Ok(guard) => guard,
++                                        Err(_) => {
++                                            drop(borrowed_pm4);
++                                            return NM_V2_ERR_FAULT;
++                                        }
++                                    };
++                                    g.poll_status_page_retire_collecting(None);
++                                }
++                            }
++                        }
++                    }
+                     // Leases were already pinned in `prepare_and_pin_submit_in_place_with_scratch`
+                     // (when `pre_pin_leases == true`); prepare PM4 ring/IB BOs under `d.inner`,
+                     // then RELEASE `d.inner` during the blocking IOKit submit ioctl so concurrent
+@@ -13611,6 +13692,12 @@
+         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
++        // Extended XR10 formats (Weather / Poster / QuartzCore private offscreen RTs):
++        // Owned 550/551 (RGB10A8_2P_XR10) & 552/553 (BGRA10_XR) -> RGBA16Float (8-bpp, full P3 + alpha);
++        // 554/555 (4-bpp BGR10_XR 'w30r') -> BGR10A2Unorm (4-bpp, opaque alpha swizzle).
++        // NOTE: 2-plane 'b3a8' IOSurfaces are unpacked to RGBA16Float via NativeMetalYCbCr.h (never raw-aliased).
++        550 | 551 | 552 | 553 => PixelFormat::Rgba16Float as u16,
++        554 | 555 => PixelFormat::Bgr10A2Unorm as u16,
+         _ => PixelFormat::None as u16,
+     }
+ }

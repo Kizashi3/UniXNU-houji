@@ -1,0 +1,476 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -24,6 +24,7 @@
+ #include <IOKit/pwr_mgt/IOPMpowerState.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <pexpert/pexpert.h>
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+@@ -55,6 +56,21 @@
+ extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
+ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
+ extern "C" void native_legacy_retirement_observed(IOService *);
++extern "C" void *houji_bl_service;
++extern "C" int houji_panel_try_set_properties(OSObject *obj);
++extern "C" int houji_panel_is_blank(void);
++extern "C" void native_legacy_direct_frame_observed(uint64_t startedAt,uint64_t bytes);
++extern "C" uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak));
++extern "C" void houji_dpu10_wait_idle(uint64_t maxUs) __attribute__((weak));
++extern "C" void houji_dpu10_flip_boot(uint32_t physAddr,uint32_t stride) __attribute__((weak));
++extern "C" uint64_t houji_dpu_vblank_count(void) __attribute__((weak));
++extern "C" uint64_t houji_dpu_ubwc_flips(void) __attribute__((weak));
++extern "C" uint32_t houji_dpu_ubwc_errors(void) __attribute__((weak));
++extern "C" void houji_dpu10_log_summary(bool includePipes) __attribute__((weak));
++extern "C" uint32_t houji_dpu_take_irq_events(void) __attribute__((weak));
++extern "C" bool houji_dpu_pp_done_active(void) __attribute__((weak));
++extern "C" bool houji_dpu_rdptr_vsync_enabled(void) __attribute__((weak));
++extern "C" void houji_dpu_on_pp_done(void) __attribute__((weak));
+ // GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
+ // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
+ // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
+@@ -566,6 +582,7 @@
+     uint64_t latchLeadAbs=0,latchPollAbs=0;
+     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
+     unsigned vsyncHz=0;
++    unsigned houjiVsyncBlankPace=1;
+     bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+@@ -659,7 +676,8 @@
+     }
+     const char *scanReach(int entry) const {
+         if(entry<0 || entry>=int(kDirectSlots))return nullptr;
+-        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
++        const uint32_t expectAddr=directSlots[entry].ubwc.active?(directSlots[entry].iova+directSlots[entry].ubwc.pixelOffset):directSlots[entry].iova;
++        if(!directBoot && mdp && expectAddr && mdp[(kVig[0]+0x14)/4]==expectAddr)
+             return "VIG0 active IOVA scans the page";
+         if(entry==shownSlot)return "shownSlot scans the page";
+         if(entry==pendingSlot)return "pendingSlot armed for latch";
+@@ -734,10 +752,17 @@
+         static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
+     }
+     void hwVblankTick() {
++        const uint32_t ev=(&houji_dpu_take_irq_events)?houji_dpu_take_irq_events():3u;
++        const bool rdVs=(&houji_dpu_rdptr_vsync_enabled && houji_dpu_rdptr_vsync_enabled());
++        if((ev&2u) && &houji_dpu_on_pp_done)houji_dpu_on_pp_done();
++        const bool doLatch=rdVs ? ((ev&1u)!=0u) : ((ev&2u)!=0u || !(&houji_dpu_pp_done_active && houji_dpu_pp_done_active()));
++        if(latchRequest && doLatch){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
++        if(!(ev&1u) || !rdVs)return;
+         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
+         const uint64_t now=hwTs?hwTs:mach_absolute_time();
+         if(gopVsyncPll)vsyncPllAnchor=now;
+-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
++        const bool blankNow=(houjiVsyncBlankPace!=0 && &houji_panel_is_blank && houji_panel_is_blank()!=0);
++        if(blankNow)return;
+         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+             native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+             native_legacy_vsync_observed(1,vsyncHz);
+@@ -756,6 +781,9 @@
+         }
+     }
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    IOMemoryMap *houjiBuf1Map=nullptr;
++    uint32_t houjiBootStride=4800u,houjiCurBuf=0,houjiDpuFaults=0,houjiWinFlips=0;
++    uint64_t houjiDirectFlips=0,houjiCopyFlips=0,houjiStatWindowStart=0;
+     static void fenceWakeCallback(void *ctx) {
+         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+         if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
+@@ -787,47 +815,64 @@
+ #endif
+     }
+     void startDirect() {
+-        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+-        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+-        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+-        if(memory)memory->release();
+-        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
++        if(!primary)return;
+         IOWorkLoop *loop=getWorkLoop();
+-        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+-        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+-        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
+-        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
+-        if(!mdpMap || !directPages || !addedLatch) {
+-            if(addedLatch)loop->removeEventSource(latchTimer);
+-            if(addedFence)loop->removeEventSource(fenceTimer);
+-            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+-            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+-            return;
+-        }
+-        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+-        if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+-            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+-            if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+-                backendActive=true;
+-            }
+-        }
+         unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
+         gopSurfaceFence=(sfMode!=0);
+         unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
+         gopDirectPipeline=(pipeMode!=0);
+         unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
+         gopFenceIrq=(irqMode!=0);
+-        if(gopFenceIrq && &native_adreno_register_display_wake) {
+-            fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
+-            if(fenceWakeSource) {
+-                if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {
+-                    fenceWakeSource->enable();
+-                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);
+-                } else {
+-                    OSSafeReleaseNULL(fenceWakeSource);
++        if(loop) {
++            fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
++            if(fenceTimer && loop->addEventSource(fenceTimer)!=kIOReturnSuccess)OSSafeReleaseNULL(fenceTimer);
++            if(gopFenceIrq && &native_adreno_register_display_wake) {
++                fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
++                if(fenceWakeSource) {
++                    if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {
++                        fenceWakeSource->enable();
++                        native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);
++                    } else {
++                        OSSafeReleaseNULL(fenceWakeSource);
++                    }
+                 }
+             }
++        }
++        if(bootMapping) {
++            PE_Video v={};
++            if(PE_current_console(&v)==0 && v.v_rowBytes)houjiBootStride=uint32_t(v.v_rowBytes);
++            if(uint32_t(bootMapping->getPhysicalAddress())==0xFC400000u) {
++                if(IODeviceMemory *b1=IODeviceMemory::withRange(0xFD400000ULL,bootMapping->getLength())) {
++                    houjiBuf1Map=b1->map(kIOMapAnywhere|kIOMapInhibitCache);
++                    b1->release();
++                }
++            }
++        }
++        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
++        const uint32_t smmuState=&native_ufs_dpu_state?native_ufs_dpu_state:0u;
++        if(mode<2 || !&native_ufs_dpu_map || !(smmuState>>31) || !loop || !fenceTimer)return;
++        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
++        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
++        if(memory)memory->release();
++        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
++        latchTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired);
++        const bool addedLatch=latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
++        if(!mdpMap || !directPages || !addedLatch) {
++            if(addedLatch)loop->removeEventSource(latchTimer);
++            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);
++            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
++            return;
++        }
++        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
++        if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
++            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
++            if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
++                backendActive=true;
++            }
++        }
++        if(!backendActive) {
++            IOLog("HOUJI-DPU: DPU10 backend inactive, disabling direct scanout\n");
++            return;
+         }
+         scanReturn.reset();
+         snapshotPin={};
+@@ -842,9 +887,12 @@
+         clearStaged();
+         pendingE1={};
+         latchCoarseWake=false;
++        houjiStatWindowStart=mach_absolute_time();
+         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
+         directOn=true;
+         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
++        IOLog("HOUJI-DPU: direct scanout ENABLED (SM8650 DPU10 backend=1 hw_vblank=%d buf1=%d smmu=0x%x)\n",
++              gopHwVblank?1:0,houjiBuf1Map?1:0,smmuState);
+     }
+     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+     // visible width) so the picture shows what the panel shows.
+@@ -1098,6 +1146,9 @@
+             known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
+                 (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+         }
++        if(!known && !fenceCaptured && detail[2]==0) {
++            *outE1={};fenceFor=nullptr;return true;
++        }
+         if(known && !fenceCaptured) {
+             if(bothRings) {
+                 fenceTarget=r0Sub;fenceTarget1=r1Sub;fenceCaptured=true;
+@@ -1325,6 +1376,12 @@
+     }
+     void armLatchTimer(bool initial) {
+         if(!latchTimer)return;
++        if(initial && ((&houji_dpu_rdptr_vsync_enabled && houji_dpu_rdptr_vsync_enabled()) ||
++                       (&houji_dpu_pp_done_active && houji_dpu_pp_done_active()))) {
++            latchCoarseWake=false;
++            latchTimer->setTimeoutUS(12000);
++            return;
++        }
+         if(!gopVsyncPll) {
+             latchCoarseWake=false;
+             latchTimer->setTimeoutUS(500);
+@@ -1371,7 +1428,7 @@
+             }
+         }
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+-        const bool late=ns>=50000000ull;
++        const bool late=ns>=18000000ull;
+         if(pending && !late){armLatchTimer(false);return;}
+         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
+             ++latchCoarseOvershoots;
+@@ -1485,6 +1542,37 @@
+         if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+             if(ops->scanoutReleased)ops->scanoutReleased(ops->context);
+         }
++        {
++            uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);
++            native_legacy_direct_frame_observed(latchStart,uint64_t(dw)*dh*4ULL);
++            ++houjiDirectFlips;++houjiWinFlips;
++            if(&native_ufs_dpu_live) {
++                const uint32_t fsr=native_ufs_dpu_live(1);
++                if(fsr!=0xffffffffu && (fsr&0xc00001feU)) {
++                    ++houjiDpuFaults;
++                    IOLog("HOUJI-DPU-FAULT: direct flip #%llu fsr=0x%x; disabling direct scanout\n",
++                          (unsigned long long)houjiDirectFlips,fsr);
++                    directOn=false;
++                }
++            }
++            if(houjiWinFlips>=120u) {
++                uint64_t winNs=0;
++                if(houjiStatWindowStart)absolutetime_to_nanoseconds(latchNow-houjiStatWindowStart,&winNs);
++                houjiStatWindowStart=latchNow;houjiWinFlips=0;
++                const uint64_t vbCnt=&houji_dpu_vblank_count?houji_dpu_vblank_count():0ull;
++                const uint64_t ubCnt=&houji_dpu_ubwc_flips?houji_dpu_ubwc_flips():0ull;
++                const uint32_t ubErr=&houji_dpu_ubwc_errors?houji_dpu_ubwc_errors():0u;
++                IOLog("HOUJI-DPU-STATS: direct=%llu copy=%llu win_ms=%llu max_latch_us=%u late=%u fence_wait=%u max_fence_us=%u hw_vb=%llu ubwc=%llu uerr=%u lb=%llu faults=%u\n",
++                      (unsigned long long)houjiDirectFlips,(unsigned long long)houjiCopyFlips,
++                      (unsigned long long)(winNs/1000000ULL),
++                      native_legacy_direct[4],native_legacy_direct[3],native_legacy_direct[9],native_legacy_direct[11],
++                      (unsigned long long)vbCnt,(unsigned long long)ubCnt,ubErr,
++                      (unsigned long long)__atomic_load_n(&native_legacy_latchup_broken,__ATOMIC_RELAXED),houjiDpuFaults);
++                if(&houji_dpu10_log_summary && (houjiDirectFlips==120ull || (houjiDirectFlips%600ull)==0ull)) {
++                    houji_dpu10_log_summary(houjiDirectFlips==120ull || houjiDirectFlips==1200ull);
++                }
++            }
++        }
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
+@@ -1524,7 +1612,9 @@
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;
+         if(phase1)lastConfirmedLatchUs=0;
+-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
++        if(&houji_dpu10_wait_idle)houji_dpu10_wait_idle(12000);
++        if(bootMapping && &houji_dpu10_flip_boot)houji_dpu10_flip_boot(uint32_t(bootMapping->getPhysicalAddress()),houjiBootStride);
++        hasBackendLayout=false;houjiCurBuf=0;directBoot=true;shownSlot=-1;
+         native_legacy_direct[8]=native_legacy_direct[8]+1;
+     }
+     bool vsyncWanted() const {
+@@ -1537,6 +1627,8 @@
+         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+         if(gopHwVblank && &sheng_dpu_vblank_arm) {
+             sheng_dpu_vblank_arm(true);
++        }
++        if(gopHwVblank && &houji_dpu_rdptr_vsync_enabled && houji_dpu_rdptr_vsync_enabled()) {
+             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+             vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
+         } else {
+@@ -1552,9 +1644,11 @@
+         const uint64_t now=mach_absolute_time();
+         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+         native_legacy_vsync_observed(1,vsyncHz);
+-        vsyncNext+=vsyncInterval;
+-        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+-        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
++        const bool blankNow=(houjiVsyncBlankPace!=0 && &houji_panel_is_blank && houji_panel_is_blank()!=0);
++        const uint64_t stepInterval=blankNow ? (vsyncInterval*6ull) : vsyncInterval;
++        vsyncNext+=stepInterval;
++        if(vsyncNext<=now){vsyncNext=now+stepInterval;native_legacy_vsync_observed(3,vsyncHz);}
++        if(!blankNow && gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
+             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
+             if(rem<=vsyncInterval/2) {
+@@ -1584,6 +1678,7 @@
+         if(!timer)return;
+         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
+         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
++        PE_parse_boot_argn("houji-vsync-blank-pace",&houjiVsyncBlankPace,sizeof(houjiVsyncBlankPace));
+         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
+         nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
+         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
+@@ -1676,7 +1771,7 @@
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         directOn=false;gPanelBlanked=false;
+         if(logicalPM){PMstop();logicalPM=false;}
+-        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
++        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(houjiBuf1Map);OSSafeReleaseNULL(bootMapping);
+     }
+     // The panel is already lit by the firmware's GOP framebuffer, which is the one thing the original code's power-state word (the "powered" word
+     // of the state pair) is meant to say; the platform subclass that normally writes it is not part of this
+@@ -1767,7 +1862,55 @@
+         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+         unsigned hz=native_legacy_refresh_hz();
+         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        if(primary) {
++            houji_bl_service=this;
++            setProperty("NativeSandboxGrantProcess","backboardd,SpringBoard,CoreBrightness,mediaserverd,powerd,UserEventAgent,thermalmonitord");
++            setProperty("backlight-control",true);
++            setProperty("Brightness_Scale",0x10000ULL,32);
++            setProperty("new-backlight-architecture",true);
++            auto setNum=[](OSDictionary *d,const char *k,uint64_t v){
++                if(OSNumber *n=OSNumber::withNumber(v,32)){d->setObject(k,n);n->release();}
++            };
++            OSDictionary *b=OSDictionary::withCapacity(3);
++            OSDictionary *p=OSDictionary::withCapacity(1);
++            if(b && p) {
++                setNum(b,"min",0);setNum(b,"max",65536);setNum(b,"value",45000);
++                p->setObject("brightness",b);
++                setProperty("IODisplayParameters",p);
++            }
++            OSSafeReleaseNULL(b);OSSafeReleaseNULL(p);
++            OSDictionary *cal=OSDictionary::withCapacity(9);
++            if(cal) {
++                setNum(cal,"current-for-max-backlight",100ULL<<16);
++                setNum(cal,"current-for-mid-backlight",35ULL<<16);
++                setNum(cal,"hardware-max-current-limit",100ULL<<16);
++                setNum(cal,"lMaxProduct",400ULL<<16);
++                setNum(cal,"lMidProduct",104ULL<<16);
++                setNum(cal,"lMinProduct",5ULL<<16);
++                setNum(cal,"lMaxPanel",400ULL<<16);
++                setNum(cal,"lMidPanel",104ULL<<16);
++                setNum(cal,"lMinPanel",5ULL<<16);
++                setProperty("backlight-calibration-parameters",cal);
++            }
++            OSSafeReleaseNULL(cal);
++            const int32_t kMarketingTable[11]={
++                (int32_t)(5u<<16),(int32_t)(9u<<16),(int32_t)(21u<<16),(int32_t)(41u<<16),
++                (int32_t)(68u<<16),(int32_t)(104u<<16),(int32_t)(147u<<16),(int32_t)(199u<<16),
++                (int32_t)(258u<<16),(int32_t)(325u<<16),(int32_t)(400u<<16),
++            };
++            if(OSData *lut=OSData::withBytes(kMarketingTable,sizeof(kMarketingTable))) {
++                setProperty("backlight-marketing-table",lut);
++                lut->release();
++            }
++            IOLog("HOUJI-BL: registered on NativeLegacyDisplay (DSI0 DCS 0x51, range 25..2866, cal=5/104/400 nba=1)\n");
++        }
+         IOService::registerService(options);native_legacy_registration_observed(this);
++    }
++    IOReturn setProperties(OSObject *properties) override {
++        if(houji_panel_try_set_properties(properties)) {
++            return kIOReturnSuccess;
++        }
++        return IOMobileFramebufferLegacy::setProperties(properties);
+     }
+     bool isMainDisplay() override {return primary;}
+ #if defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS
+@@ -1785,7 +1928,7 @@
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+         if(hz<=60 || hz>240)return true;
+-        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+@@ -1850,6 +1993,9 @@
+                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
++            if(&houji_dpu10_wait_idle)houji_dpu10_wait_idle(12000);
++            if(&houji_dpu10_flip_boot)houji_dpu10_flip_boot(uint32_t(bootMapping->getPhysicalAddress()),houjiBootStride);
++            hasBackendLayout=false;houjiCurBuf=0;
+             shadowValid=false;
+             transferred=true;
+             native_legacy_frame_observed(1,0,0,0,0,0);
+@@ -1953,10 +2099,10 @@
+         }
+         if(snapshotPin.deferFallbackKickIfActive())return;
+         if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+-        directToBoot();
+-        noteScanTaken(request,&scanBlank);
+-        stat(7);note(7,-1,request);
+         if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++            directToBoot();
++            noteScanTaken(request,&scanBlank);
++            stat(7);note(7,-1,request);
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -1971,6 +2117,13 @@
+             }
+             return;
+         }
++        if(fenceTimer && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
++        const bool useDbl=(houjiBuf1Map!=nullptr && &houji_dpu10_flip_boot!=nullptr);
++        const uint32_t dstBuf=useDbl?(houjiCurBuf^1u):0u;
++        IOMemoryMap *dstMap=(dstBuf==1u)?houjiBuf1Map:bootMapping;
++        if(!useDbl)directToBoot();
++        noteScanTaken(request,&scanBlank);
++        stat(7);note(7,-1,request);
+         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
+         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
+         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+@@ -1982,14 +2135,19 @@
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+             const int blitted=native_legacy_blit_scaled(
+-                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,width,height,
++                reinterpret_cast<volatile void *>(dstMap->getVirtualAddress()),
++                dstMap->getLength(),video.v_rowBytes,width,height,
+                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+                 srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
+             if(!blitted) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
++            if(&houji_dpu10_flip_boot) {
++                if(&houji_dpu10_wait_idle)houji_dpu10_wait_idle(15000);
++                houji_dpu10_flip_boot(uint32_t(dstMap->getPhysicalAddress()),houjiBootStride);
++                hasBackendLayout=false;houjiCurBuf=dstBuf;directBoot=true;shownSlot=-1;++houjiCopyFlips;
++            }
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);
+             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+@@ -1999,11 +2157,16 @@
+         if(half) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
++            if(!convertHalfRows(reinterpret_cast<volatile void *>(dstMap->getVirtualAddress()),dstMap->getLength(),video.v_rowBytes,
+                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
++            if(&houji_dpu10_flip_boot) {
++                if(&houji_dpu10_wait_idle)houji_dpu10_wait_idle(15000);
++                houji_dpu10_flip_boot(uint32_t(dstMap->getPhysicalAddress()),houjiBootStride);
++                hasBackendLayout=false;houjiCurBuf=dstBuf;directBoot=true;shownSlot=-1;++houjiCopyFlips;
++            }
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
+             obsPath(5);
+@@ -2038,14 +2201,19 @@
+         }
+         if(stored==UINT64_MAX) {
+             shadowValid=false;
+-            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
++            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(dstMap->getVirtualAddress()),
++                dstMap->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+                 source->getLength(),sourceStride,width,height)) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             stored=length;
+         }
+         __asm__ volatile("dsb sy" ::: "memory");
++        if(&houji_dpu10_flip_boot) {
++            if(&houji_dpu10_wait_idle)houji_dpu10_wait_idle(15000);
++            houji_dpu10_flip_boot(uint32_t(dstMap->getPhysicalAddress()),houjiBootStride);
++            hasBackendLayout=false;houjiCurBuf=dstBuf;directBoot=true;shownSlot=-1;++houjiCopyFlips;
++        }
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+         OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);

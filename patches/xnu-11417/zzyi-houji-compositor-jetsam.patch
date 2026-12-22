@@ -1,0 +1,125 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1c59fc2..0c96f88 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6156,24 +6156,27 @@ exec_extract_strings(struct image_params *imgp)
+ 			}
+ 		}
+ 		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
+-			unsigned ca_env = 1, allow_detached = 0;
++			unsigned ca_env = 1, allow_detached = 0, triple_buf = 1;
+ 			PE_parse_boot_argn("houji-ca-env", &ca_env, sizeof(ca_env));
+ 			PE_parse_boot_argn("houji-ca-detached", &allow_detached, sizeof(allow_detached));
++			PE_parse_boot_argn("ca-triple-buffer", &triple_buf, sizeof(triple_buf));
+ 			if (ca_env != 0) {
+ 				static const char kCaNoComp[] = "CA_DISABLE_FRAMEBUFFER_COMPRESSION=1";
++				static const char kCaNoSurfComp[] = "CA_DISABLE_IOSURFACE_COMPRESSION=1";
+ 				static const char kCaNoDet[] = "CA_DISABLE_DETACHED=1";
+-				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kCaNoComp), UIO_SYSSPACE, TRUE);
+-				if (error) {
+-					goto bad;
++				static const char kCaTripleBuf[] = "CA_FORCE_TRIPLE_BUFFERED_LATENCY=1";
++				const char *ca_vars[4];
++				size_t ca_n = 0;
++				ca_vars[ca_n++] = kCaNoComp;
++				ca_vars[ca_n++] = kCaNoSurfComp;
++				if (allow_detached == 0) {
++					ca_vars[ca_n++] = kCaNoDet;
+ 				}
+-				if (imgp->ip_argspace < new_ptr_size) {
+-					error = E2BIG;
+-					goto bad;
++				if (triple_buf != 0) {
++					ca_vars[ca_n++] = kCaTripleBuf;
+ 				}
+-				imgp->ip_argspace -= new_ptr_size;
+-				imgp->ip_envc++;
+-				if (allow_detached == 0) {
+-					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kCaNoDet), UIO_SYSSPACE, TRUE);
++				for (size_t ci = 0; ci < ca_n; ++ci) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ca_vars[ci]), UIO_SYSSPACE, TRUE);
+ 					if (error) {
+ 						goto bad;
+ 					}
+@@ -6184,8 +6187,8 @@ exec_extract_strings(struct image_params *imgp)
+ 					imgp->ip_argspace -= new_ptr_size;
+ 					imgp->ip_envc++;
+ 				}
+-				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nodetached=%u\n",
+-				    allow_detached == 0 ? 1u : 0u);
++				printf("HOUJI-CA-ENV: injected backboardd nocomp=1 nosurfcomp=1 nodetached=%u triplebuf=%u\n",
++				    allow_detached == 0 ? 1u : 0u, triple_buf != 0 ? 1u : 0u);
+ 			}
+ 		}
+ 	}
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index da1b922..4138c59 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3219,6 +3219,29 @@ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+ 	if (default_inactive_limit && inactive_limit == default_inactive_limit) {
+ 		options |= MEMLIMIT_INACTIVE_FATAL;
+ 	}
++	{
++		/* Houji m2v + Turnip footprint floor: prevent jetsam high-watermark kills of
++		 * wallpaper/widget/icon renderers (SBRendererService 16 MB, WidgetRenderer 45 MB,
++		 * iconservicesagent 6 MB) once Mesa Turnip + metal2vulkan load. */
++		const char *houji_name = proc_best_name(p);
++		int32_t houji_floor = 0;
++		if (strncmp(houji_name, "SBRenderer", 10) == 0 ||
++		    strncmp(houji_name, "PosterBoard", 11) == 0) {
++			houji_floor = 96;
++		} else if (strncmp(houji_name, "WidgetRenderer", 14) == 0) {
++			houji_floor = 128;
++		} else if (strncmp(houji_name, "iconservices", 12) == 0) {
++			houji_floor = 64;
++		}
++		if (houji_floor > 0) {
++			if (active_limit > 0 && active_limit < houji_floor) {
++				active_limit = houji_floor;
++			}
++			if (inactive_limit > 0 && inactive_limit < houji_floor) {
++				inactive_limit = houji_floor;
++			}
++		}
++	}
+ #if DEVELOPMENT || DEBUG
+ 	if (p->p_memlimit_increase) {
+ 		/* Apply memlimit increase (for testing with overlay roots) */
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+index c6f48d9..101f2fb 100644
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -151,6 +151,22 @@ native_kobj_self_vm_grant(ipc_port_t port, task_t curtask, mach_msg_id_t msgh_id
+ 	}
+ 	return ipc_kobject_get_locked(port, kt) == (ipc_kobject_t)curtask;
+ }
++
++/* Read-only self-thread thread_info (msgh_id 3612) on the caller's OWN thread port ONLY:
++ * stops com.apple.WebKit.GPU HOUJI-KOBJ-DENY storms during Safari Metal rendering. */
++static inline boolean_t
++native_kobj_self_thread_info_grant(ipc_port_t port, mach_msg_id_t msgh_id)
++{
++	if (msgh_id != 3612 || !IP_VALID(port)) {
++		return FALSE;
++	}
++	ipc_kobject_type_t kt = ip_kotype(port);
++	if (kt != IKOT_THREAD_CONTROL && kt != IKOT_THREAD_READ &&
++	    kt != IKOT_THREAD_INSPECT) {
++		return FALSE;
++	}
++	return ipc_kobject_get_locked(port, kt) == (ipc_kobject_t)current_thread();
++}
+ #include <ipc/ipc_voucher.h>
+ #include <kern/sync_sema.h>
+ #include <kern/work_interval.h>
+@@ -617,7 +633,8 @@ ipc_kobject_server_internal(
+ 	    (idx == KOBJ_IDX_NOT_SET || !bitstr_test(filter_mask, idx)) &&
+ 	    mac_task_kobj_msg_evaluate != NULL &&
+ 	    !native_kobj_map_grant(port, request_msgh_id) &&
+-	    !native_kobj_self_vm_grant(port, curtask, request_msgh_id)) {
++	    !native_kobj_self_vm_grant(port, curtask, request_msgh_id) &&
++	    !native_kobj_self_thread_info_grant(port, request_msgh_id)) {
+ 		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);

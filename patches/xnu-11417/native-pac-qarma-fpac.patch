@@ -1,0 +1,94 @@
+Detect QARMA5 (ISAR1.APA) and QARMA3 (ISAR2.APA3) PAC/FPAC features and use
+the FPAC-safe non-trapping authentication path in _ml_auth_ptr_unchecked() when
+HAS_NATIVE_PAC is active (required on Snapdragon SM8650 where APA3=5, API=0).
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 057daaf..ad8101e 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -502,17 +502,26 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++	uint64_t pauth_level = (isar1 & ID_AA64ISAR1_EL1_API_MASK) >> ID_AA64ISAR1_EL1_API_OFFSET;
++	uint64_t apa_level = (isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
++	uint64_t apa3_level = (__builtin_arm_rsr64("ID_AA64ISAR2_EL1") & ID_AA64ISAR2_EL1_APA3_MASK) >> ID_AA64ISAR2_EL1_APA3_OFFSET;
++	if (apa_level > pauth_level) {
++		pauth_level = apa_level;
++	}
++	if (apa3_level > pauth_level) {
++		pauth_level = apa3_level;
++	}
++	if (pauth_level >= 1) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++	if (pauth_level >= 3) {
+ 		gARM_FEAT_PAuth2 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++	if (pauth_level >= 4) {
+ 		gARM_FEAT_FPAC = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++	if (pauth_level >= 5) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index 95e7f47..67d3f22 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1294,7 +1294,7 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || HAS_NATIVE_PAC
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1326,7 +1326,7 @@ ml_poison_ptr(void *ptr, ptrauth_key key);
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || HAS_NATIVE_PAC */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 29dda7c..bc67b83 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -2472,6 +2472,10 @@ typedef enum {
+ 
+ #define ID_AA64ISAR1_EL1_APA_OFFSET     4
+ #define ID_AA64ISAR1_EL1_APA_MASK       (0xfull << ID_AA64ISAR1_EL1_APA_OFFSET)
++#define ID_AA64ISAR1_EL1_APA_PAuth_EN   (1ull << ID_AA64ISAR1_EL1_APA_OFFSET)
++#define ID_AA64ISAR1_EL1_APA_PAuth2_EN  (3ull << ID_AA64ISAR1_EL1_APA_OFFSET)
++#define ID_AA64ISAR1_EL1_APA_FPAC_EN    (4ull << ID_AA64ISAR1_EL1_APA_OFFSET)
++#define ID_AA64ISAR1_EL1_APA_FPACCOMBINE (5ull << ID_AA64ISAR1_EL1_APA_OFFSET)
+ 
+ #define ID_AA64ISAR1_EL1_DPB_OFFSET     0
+ #define ID_AA64ISAR1_EL1_DPB_MASK       (0xfull << ID_AA64ISAR1_EL1_DPB_OFFSET)
+@@ -2495,6 +2499,17 @@ typedef enum {
+ #define ID_AA64ISAR2_EL1_BC_MASK        (0xfull << ID_AA64ISAR2_EL1_BC_OFFSET)
+ #define ID_AA64ISAR2_EL1_BC_EN          (1ull << ID_AA64ISAR2_EL1_BC_OFFSET)
+ 
++#define ID_AA64ISAR2_EL1_APA3_OFFSET    12
++#define ID_AA64ISAR2_EL1_APA3_MASK      (0xfull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++#define ID_AA64ISAR2_EL1_APA3_PAuth_EN  (1ull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++#define ID_AA64ISAR2_EL1_APA3_PAuth2_EN (3ull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++#define ID_AA64ISAR2_EL1_APA3_FPAC_EN   (4ull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++#define ID_AA64ISAR2_EL1_APA3_FPACCOMBINE (5ull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++
++#define ID_AA64ISAR2_EL1_GPA3_OFFSET    8
++#define ID_AA64ISAR2_EL1_GPA3_MASK      (0xfull << ID_AA64ISAR2_EL1_GPA3_OFFSET)
++#define ID_AA64ISAR2_EL1_GPA3_EN        (1ull << ID_AA64ISAR2_EL1_GPA3_OFFSET)
++
+ #define ID_AA64ISAR2_EL1_RPRES_OFFSET   4
+ #define ID_AA64ISAR2_EL1_RPRES_MASK     (0xfull << ID_AA64ISAR2_EL1_RPRES_OFFSET)
+ #define ID_AA64ISAR2_EL1_RPRES_EN       (1ull << ID_AA64ISAR2_EL1_RPRES_OFFSET)

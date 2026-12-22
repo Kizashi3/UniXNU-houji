@@ -1,0 +1,19 @@
+{
+  "kernelcache_sha256": "6a90ce97f3b8927c69235a0cf01b0d01a16f36b30dcc15fcf5a0f2d695df1c9d",
+  "collection_slide": "0x0",
+  "build": "22G100",
+  "class": "IOAcceleratorES",
+  "metaclass": "0xfffffff00a7809c8",
+  "vtable": "0xfffffff007d8f870",
+  "vptr": "0xfffffff007d8f880",
+  "instance_bytes": 136,
+  "virtual_entries": 168,
+  "operational_overrides": [],
+  "protected_compatible_constructor_aliases": [
+    "0xfffffff009bcbaf0",
+    "0xfffffff009bcbb24"
+  ],
+  "nondeleting_destructor": "0xfffffff009bcbb60",
+  "deleting_destructor": "0xfffffff009bcbb68",
+  "get_metaclass": "0xfffffff009bcbbc4"
+}

@@ -1,0 +1,188 @@
+Stage B cellular baseband support: CommCenter Protobox exemption, conditional disabled.plist, Mav22 firmware & signed CommCenter compat bindfs overlays.
+
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -168,7 +168,9 @@
+ 		 * preserves proc_syscall_filter_mask (avoiding Sandbox.kext mask-mismatch panic) while still
+ 		 * enforcing full Seatbelt mac_vnode_check_* path authorization inside VFS/open1(). */
+ 		bool houji_is_net = (proc != NULL &&
+-		    (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0));
++		    (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0 ||
++		     strncmp(proc->p_comm, "CommCenter", 10) == 0 || strcmp(proc->p_comm, "abm-helper") == 0 ||
++		     strncmp(proc->p_comm, "WirelessRadioMa", 15) == 0));
+ 		if (syscode == SYS_openat_nocancel || syscode == SYS_openat ||
+ 		    syscode == SYS_open_dprotected_np || syscode == SYS_openat_dprotected_np) {
+ 			static uint32_t houji_open_exempt = 0;
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8301,6 +8301,8 @@
+ 		if (dis_daemons) {
+ 			static const char disabled_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 			static const char disabled_501_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
++			extern int coachz_baseband_enabled(void);
++			const int bb_on = coachz_baseband_enabled() != 0;
+ 			static const char disabled_xml[] =
+ 			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+@@ -8318,13 +8320,27 @@
+ 			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+ 			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+ 			    "</dict></plist>\n";
++			static const char disabled_cell_xml[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++			    "<plist version=\"1.0\"><dict>\n"
++			    "\t<key>com.apple.fairplayd.H2</key><true/>\n"
++			    "\t<key>com.apple.cameracaptured</key><true/>\n"
++			    "\t<key>com.apple.bluetoothd</key><true/>\n"
++			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
++			    "\t<key>com.apple.wifip2pd</key><true/>\n"
++			    "\t<key>com.apple.spaceattributiond</key><true/>\n"
++			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
++			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
++			    "</dict></plist>\n";
++			const char *xml = bb_on ? disabled_cell_xml : disabled_xml;
++			const size_t xml_len = bb_on ? (sizeof(disabled_cell_xml) - 1) : (sizeof(disabled_xml) - 1);
+ 			vfs_context_t ctx = vfs_context_current();
+ 			int perr = native_gpu_addon_parents(p, scratch, disabled_path);
+-			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)disabled_xml,
+-			    sizeof(disabled_xml) - 1, 0644, ctx);
+-			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)disabled_xml,
+-			    sizeof(disabled_xml) - 1, 0644, ctx);
+-			printf("HOUJI-DAEMONS: disabled.plist parents=%d write=%d w501=%d\n", perr, werr, w501);
++			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)xml, xml_len, 0644, ctx);
++			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)xml, xml_len, 0644, ctx);
++			printf("HOUJI-DAEMONS: disabled.plist bb=%d parents=%d write=%d w501=%d\n", bb_on, perr, werr, w501);
+ 		}
+ 	}
+ 
+@@ -8634,6 +8650,128 @@
+ 			    "/System/Library/Audio/Plug-Ins/HAL/HoujiAudio.driver/Info.plist",
+ 			    &audio_stage, &audio_err);
+ 			printf("HOUJI-AUDIO-HAL: mount stage=%d err=%d\n", audio_stage, audio_err);
++		}
++		{
++				extern int coachz_baseband_enabled(void);
++				if (coachz_baseband_enabled()) {
++					vfs_context_t bctx = vfs_context_current();
++					static const char bb_folder[] = "/private/var/ngpu/baseband/Mav22";
++					static const char compat_bin[] = "/private/var/ngpu/baseband/Mav22/compat/CommCenter";
++					static const char compat_src[] = "/private/var/ngpu/baseband/Mav22/compat";
++					static const char compat_dst[] = "/System/Library/Frameworks/CoreTelephony.framework/Support";
++					int compat_ok = 0, log_err = 0;
++					volatile int c_stage = 0, c_err = -1;
++					volatile int p_stage = 0, p_err = -1;
++					volatile int s_stage = 0, s_err = -1, sf_stage = 0, sf_err = -1;
++					/* 1. Verify patched CommCenter SHA-256 against /chosen/coachz-cellular-compat-sha256 */
++					DTEntry chosen = NULL;
++					const void *expected = NULL;
++					unsigned int expected_sz = 0;
++					if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++					    SecureDTGetProperty(chosen, "coachz-cellular-compat-sha256", &expected, &expected_sz) == kSuccess &&
++					    expected_sz == 32) {
++						vnode_t vp = NULLVP;
++						if (!vnode_open(compat_bin, FREAD | O_NOFOLLOW, 0, 0, &vp, bctx)) {
++							struct vnode_attr va;
++							VATTR_INIT(&va);
++							VATTR_WANTED(&va, va_data_size);
++							if (!vnode_getattr(vp, &va, bctx) && va.va_data_size > 0 && va.va_data_size < 64ULL * 1024 * 1024) {
++								const uint32_t csz = 256u * 1024u;
++								uint8_t *cbuf = kalloc_data(csz, Z_WAITOK);
++								if (cbuf) {
++									SHA256_CTX sctx;
++									uint8_t dig[32];
++									int rerr = 0;
++									SHA256_Init(&sctx);
++									for (uint64_t off = 0; !rerr && off < va.va_data_size; off += csz) {
++										int want = (int)((va.va_data_size - off) < csz ? (va.va_data_size - off) : csz);
++										int resid = 0;
++										rerr = vn_rdwr(UIO_READ, vp, (caddr_t)cbuf, want, (off_t)off, UIO_SYSSPACE,
++										    IO_NOAUTH, vfs_context_ucred(bctx), &resid, vfs_context_proc(bctx));
++										if (!rerr && !resid) SHA256_Update(&sctx, cbuf, (size_t)want);
++										else if (!rerr) rerr = EIO;
++									}
++									SHA256_Final(dig, &sctx);
++									kfree_data(cbuf, csz);
++									if (!rerr && !memcmp(dig, expected, 32)) compat_ok = 1;
++								}
++							}
++							vnode_close(vp, FREAD, bctx);
++						}
++					}
++					if (compat_ok) {
++						native_gpu_addon_mount(p, scratch, 0x400, compat_src, sizeof(compat_src),
++						    compat_dst, sizeof(compat_dst), compat_dst,
++						    "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
++						    &c_stage, &c_err);
++					}
++					/* 2. Enable private os_log for ABM / BB / CommCenter diagnostics */
++					static const char *const lpaths[] = {
++					    "/private/var/preferences/Logging/Subsystems/com.apple.telephony.abm.plist",
++					    "/private/var/preferences/Logging/Subsystems/com.apple.telephony.bb.plist",
++					    "/private/var/preferences/Logging/Subsystems/com.apple.CommCenter.plist",
++					};
++					static const char lplist[] =
++					    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>DEFAULT-OPTIONS</key><dict>"
++					    "<key>Enable-Private-Data</key><true/><key>Privacy-Enable-Level</key><string>Private</string></dict></dict></plist>\n";
++					for (unsigned li = 0; li < sizeof(lpaths) / sizeof(lpaths[0]); ++li) {
++						int wr = native_gpu_addon_write(lpaths[li], (const uint8_t *)lplist, sizeof(lplist) - 1, 0644, bctx);
++						if (wr == ENOENT && !(wr = native_gpu_addon_parents(p, scratch, lpaths[li]))) {
++							wr = native_gpu_addon_write(lpaths[li], (const uint8_t *)lplist, sizeof(lplist) - 1, 0644, bctx);
++						}
++						if (wr > 0 && !log_err) log_err = wr;
++					}
++					/* 3. Expose Mav22 firmware at /private/preboot/<HASH>/usr/local/standalone/firmware/Baseband/Mav22
++					 *    (reusing native_cryptex_os_view's existing union mount of /private/var/ngpu/preboot -> /private/preboot!) */
++					char bmh[97] = "";
++					const void *bmh_val = NULL;
++					unsigned int bmh_sz = 0;
++					extern volatile int native_owner_boot_manifest_status;
++					extern uint8_t native_owner_boot_manifest_hash[48];
++					if (chosen && SecureDTGetProperty(chosen, "boot-manifest-hash", &bmh_val, &bmh_sz) == kSuccess && bmh_sz && bmh_sz <= 48) {
++						for (unsigned bi = 0; bi < bmh_sz; ++bi) snprintf(bmh + 2 * bi, 3, "%02X", ((const uint8_t *)bmh_val)[bi]);
++					} else if (native_owner_boot_manifest_status == 0) {
++						for (unsigned bi = 0; bi < 48; ++bi) snprintf(bmh + 2 * bi, 3, "%02X", native_owner_boot_manifest_hash[bi]);
++					}
++					if (bmh[0]) {
++						char mk[192], pt[192], chk[224];
++						snprintf(mk, sizeof(mk), "/private/var/ngpu/preboot/%s/usr/local/standalone/firmware/Baseband/Mav22/", bmh);
++						int merr = native_gpu_addon_parents(p, scratch, mk);
++						if (!merr) {
++							snprintf(pt, sizeof(pt), "/private/preboot/%s/usr/local/standalone/firmware/Baseband/Mav22", bmh);
++							snprintf(chk, sizeof(chk), "%s/Info.plist", pt);
++							native_gpu_addon_mount(p, scratch, 0x400, bb_folder, sizeof(bb_folder),
++							    pt, strlen(pt) + 1, pt, chk, &p_stage, &p_err);
++						} else {
++							p_err = merr;
++						}
++						/* 3b. Ensure /private/preboot/<HASH>/System/Library/Caches/apticket.der exists for BBUpdater */
++						static const uint8_t apticket_der[7] = { 0x30, 0x05, 0x16, 0x03, 'I', 'M', '4' };
++						char ap_path[192];
++						snprintf(ap_path, sizeof(ap_path), "/private/var/ngpu/preboot/%s/System/Library/Caches/apticket.der", bmh);
++						if (native_gpu_addon_write(ap_path, apticket_der, sizeof(apticket_der), 0644, bctx) == ENOENT &&
++						    !native_gpu_addon_parents(p, scratch, ap_path)) {
++							native_gpu_addon_write(ap_path, apticket_der, sizeof(apticket_der), 0644, bctx);
++						}
++					}
++					/* 4. Expose Mav22 firmware at /usr/standalone/firmware/Baseband/Mav22 */
++					{
++						static const char st_src[] = "/private/var/ngpu/baseband/standalone";
++						static const char st_dst[] = "/usr/standalone/firmware";
++						static const char st_dir[] = "/usr/standalone/firmware/Baseband/Mav22";
++						int serr = native_gpu_addon_parents(p, scratch, "/private/var/ngpu/baseband/standalone/Baseband/Mav22/");
++						if (!serr) {
++							native_gpu_addon_mount(p, scratch, 0x400, st_src, sizeof(st_src), st_dst, sizeof(st_dst),
++							    "/usr/standalone/firmware/SmartIOFirmwareT7000.bin", st_dir, &s_stage, &s_err);
++							native_gpu_addon_mount(p, scratch, 0x400, bb_folder, sizeof(bb_folder), st_dir, sizeof(st_dir),
++							    st_dir, "/usr/standalone/firmware/Baseband/Mav22/Info.plist", &sf_stage, &sf_err);
++						} else {
++							s_err = serr;
++						}
++					}
++					printf("HOUJI-BASEBAND: compat=%d(%d/%d) preboot=%d/%d standalone=%d/%d(%d/%d) log=%d\n",
++					    compat_ok, c_stage, c_err, p_stage, p_err, s_stage, s_err, sf_stage, sf_err, log_err);
++				}
+ 		}
+ 	}
+ }

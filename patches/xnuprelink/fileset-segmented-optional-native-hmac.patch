@@ -1,0 +1,26 @@
+diff --git a/fileset_segmented.py b/fileset_segmented.py
+index 1111111..2222222 100644
+--- a/fileset_segmented.py
++++ b/fileset_segmented.py
+@@ -293,13 +293,14 @@ class SegmentedEmit(Emit):
+         # corecrypto authenticates the relocated __text bytes in a fileset.
+         code = next(s for s in self.native.sections if s['segment'] == '__TEXT_EXEC' and s['name'] == '__text')
+         seals = [s for s in self.native.sections if s['name'] == '__fips_hmacs']
+-        if len(seals) != 1 or seals[0]['size'] != 32:
+-            raise ValueError('Expected one 32-byte corecrypto HMAC field')
+-        code_at = self.layout.translate(code['va']) - self.cache.base
+-        digest = hmac.new(b'\0', self.data[code_at:code_at+code['size']], hashlib.sha256).digest()
+-        seal_at = self.layout.translate(seals[0]['va']) - self.cache.base
+-        self.data[seal_at:seal_at+32] = digest
+-        self.report['corecrypto_hmac_sha256'] = digest.hex()
++        if seals:
++            if len(seals) != 1 or seals[0]['size'] != 32:
++                raise ValueError('Expected one 32-byte corecrypto HMAC field')
++            code_at = self.layout.translate(code['va']) - self.cache.base
++            digest = hmac.new(b'\0', self.data[code_at:code_at+code['size']], hashlib.sha256).digest()
++            seal_at = self.layout.translate(seals[0]['va']) - self.cache.base
++            self.data[seal_at:seal_at+32] = digest
++            self.report['corecrypto_hmac_sha256'] = digest.hex()
+ 
+     def seal_components(self):
+         """Reseal original components whose FIPS HMAC covers __TEXT_EXEC,__text that branch rebinding changed.

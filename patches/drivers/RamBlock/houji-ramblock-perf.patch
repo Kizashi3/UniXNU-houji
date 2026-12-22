@@ -1,0 +1,45 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 070c60b..f94147f 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -78,14 +78,14 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+-  static constexpr uint32_t kStagePages = 32;
++  static constexpr uint32_t kStagePages = 64;
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
+   //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
+   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
+   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
+-  static constexpr uint32_t kStagePool = 8, kRanges = 16;
++  static constexpr uint32_t kStagePool = 16, kRanges = 32;
+   uint8_t *stagePool[kStagePool] = {};
+   uint32_t stageFree = 0, stageCount = 0;
+   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
+@@ -428,6 +428,10 @@ bool NativeRamBlock::start(IOService *provider)
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  setProperty("IOMaximumByteCountRead", 1048576ULL, 64);
++  setProperty("IOMaximumBlockCountRead", 2048ULL, 64);
++  setProperty("IOMaximumByteCountWrite", 1048576ULL, 64);
++  setProperty("IOMaximumBlockCountWrite", 2048ULL, 64);
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+index 8f6126a..f267d3c 100644
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -98,7 +98,7 @@ struct Overlay {
+     header = checkHeader (block, pages, seed, &generation);
+     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+     if (header == 0) {
+-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
++      if (!ops.read (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
+       // Bits past the last page must be clear, or the loader would read blocks outside the window.
+       for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
+       for (uint64_t i = 0; i < pages; ++i) present += has (i);

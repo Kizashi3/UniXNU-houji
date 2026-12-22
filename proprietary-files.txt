@@ -1,0 +1,48 @@
+# Xiaomi 14 (houji / SM8650) proprietary inputs manifest — iOS 18.6.2 (22G100, arm64e)
+# Format: relative path | source | SHA-256 / verification | consumer
+#
+# Per UniXNU policy, NO Apple IPSW files, kernelcaches, disk images, TrustCaches,
+# APFS Data seeds, boot images, compiled binaries, personal FairPlay credentials,
+# or Qualcomm/OEM vendor firmware blobs are committed to this repository.
+# Place locally extracted inputs under `.cache/firmware/` (git-ignored) before
+# running local builds or packaging.
+#
+# === 1. Apple iOS 18.6.2 (22G100) Restore IPSW (iPhone15,2 / D73AP, arm64e) ===
+# Official URL:
+#   https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20972/EF7B05A9-30C5-45F5-A1E4-EF4026465B85/iPhone15,2_18.6.2_22G100_Restore.ipsw
+ipsw/22G100/kernelcache.release.iphone15 | Apple 22G100 IPSW (IM4P kernelcache, 18635822 B) | verify-from-BuildManifest.plist | XnuPrelink (34-root)
+ipsw/22G100/kernelcache.release.iphone15.macho | Apple 22G100 IPSW (decompressed arm64e Mach-O, 59195392 B) | verify-from-BuildManifest.plist | XnuPrelink, scripts/pack-ios18-boot.py
+ipsw/22G100/043-18532-102.dmg | Apple 22G100 IPSW (decrypted OS RootFS) | verify-from-BuildManifest.plist | SHNGROOT, data-seed-100g, scripts/build-houji-air-seed.py
+ipsw/22G100/043-18771-102.dmg | Apple 22G100 IPSW (decrypted Cryptex1,SystemOS) | verify-from-BuildManifest.plist | SHNGROOT, scripts/build-houji-air-seed.py
+ipsw/22G100/043-18958-102.dmg | Apple 22G100 IPSW (Cryptex1,AppOS) | verify-from-BuildManifest.plist | SHNGROOT
+ipsw/22G100/Firmware/043-18532-102.dmg.aea.trustcache | Apple 22G100 IPSW (StaticTrustCache) | verify-from-BuildManifest.plist | trustcache-bundle
+ipsw/22G100/Firmware/043-18771-102.dmg.aea.trustcache | Apple 22G100 IPSW (Cryptex1,SystemTrustCache) | verify-from-BuildManifest.plist | trustcache-bundle
+ipsw/22G100/Firmware/043-18958-102.dmg.trustcache | Apple 22G100 IPSW (Cryptex1,AppTrustCache) | verify-from-BuildManifest.plist | trustcache-bundle
+ipsw/22G100/Firmware/all_flash/DeviceTree.d73ap.im4p | Apple 22G100 IPSW (D73AP /product & Dynamic Island properties) | verify-from-BuildManifest.plist | ADT generation
+#
+# === 2. Qualcomm Adreno 750 (SM8650) GPU Firmware ===
+# Place under `.cache/firmware/gpu/` (or set UNIXNU_GPU_FIRMWARE_DIR).
+gpu/gmu_gen70900.bin | Xiaomi 14 stock /vendor/firmware/gmu_gen70900.bin (78588 B) | 9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72 | scripts/build-houji-gpu.py
+gpu/gen70900_sqe.fw | linux-firmware qcom/gen70900_sqe.fw (85364 B) | f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842 | scripts/build-houji-gpu.py
+gpu/gen70900_aqe.fw | Xiaomi 14 stock /vendor/firmware/gen70900_aqe.fw (33176 B) | 25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825 | scripts/build-houji-gpu.py
+gpu/gen70900_zap.mbn | Xiaomi 14 stock /odm/firmware/gen70900_zap.mbn (12088 B, Xiaomi-signed) | ab6035deaf3df20b52f1fc0b27b10f2ad392398e2eb802b68746d5511981931e | scripts/build-houji-gpu.py
+#
+# === 3. Qualcomm WCN7850 (SM8650) Native Wi-Fi / SoftAP Firmware ===
+# Place under `.cache/firmware/wifi/` and pack locally into houji-wcn7850.gwfw.
+wifi/amss20.bin | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/amss20.bin | 4db7b0e1aa7e4ec071708359c9d0db8d3d7872390cd8e88ffa0bbb30d560bcc8 | scripts/embed-wifi-firmware.py
+wifi/regdb_xiaomi.bin | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/regdb.bin | 237fc60976e5eb383ef0832e67d530d8b032e08e974fbe88a35f25c8c5784210 | scripts/embed-wifi-firmware.py
+wifi/bd_n3.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/bdwlan.e* (houji board data) | 866c520d8f3546af587801e2f98e9280c9eeea55fd0d8be9aca76b4790d6f0c7 | scripts/embed-wifi-firmware.py
+wifi/phy_ucode20.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/phy_ucode20.elf | 97c6accd597026a116a36ed2a167a1d229bd00d62653bbe381c2ec814cbbe3a7 | scripts/embed-wifi-firmware.py
+#
+# === 4. Qualcomm Iris33 (VPU3.3) Video Firmware & On-Device Partitions ===
+# Video firmware is embedded read-only into __IRIS_FW by scripts/embed-iris-firmware.py.
+# ADSP / MPSS / IPA firmware images are read directly at runtime from the device's stock read-only partitions.
+video/vpu33_4v.mbn | Xiaomi 14 stock /vendor/firmware/vpu33_4v.mbn (2339528 B, Xiaomi-signed) | device-stock-rom | scripts/embed-iris-firmware.py
+#
+# === 5. Xiaomi 14 (houji) UEFI / Board DTB & Per-Device Runtime Inputs ===
+# Supplied locally by the builder; NEVER committed or publicly redistributed.
+uefi/houji.dtb | Extracted from Xiaomi 14 stock HyperOS boot/vendor_boot DTB | device-stock-rom | scripts/make-houji-ios18-bootimg.py
+uefi/SILICIUM_UEFI-arm64e.fd | Locally built DarwinBoot/Silicium arm64e UEFI image (with patches/uefi/*) | local-build-output | scripts/make-houji-ios18-bootimg.py
+runtime/unique-chip-id | Per-device 8-hex-digit platform seed (UNIXNU_UNIQUE_CHIP_ID) | per-device-secret | payload-adt
+runtime/data-22G100-100g.dbr | Locally generated 100 GiB APFS Data ramdisk seed | local-build-output | scripts/pack-ios18-boot.py
+runtime/fairplay-seed/ | Optional personal FairPlay credential seed (opt-in --fp-seed, STRICTLY PRIVATE) | per-account-secret | scripts/embed-fp-seed.py

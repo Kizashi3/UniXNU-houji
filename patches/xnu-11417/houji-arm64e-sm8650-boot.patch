@@ -1,0 +1,121 @@
+SM8650 (houji) arm64e early boot safety, SMP MPIDR affinity, & 22G100 fileset layout fit:
+- Expand 4 KiB BOOTSTRAP_TABLE_SIZE from 16 to 22 pages for 8 GiB DRAM window.
+- Include <arm/caches_internal.h> and flush cpu_ttep to PoC in arm_vm_init for secondary cores started with MMU off.
+- Define arm64_platform_sleep_hook (NULL) so ArmCpu's weak_import links cleanly on arm64e.
+- Map segTEXTB without ARM64_GRANULE_ALLOW_HINT so 4 KiB arm_vm_prot_finalize(__PRELINK_TEXT) does not hit the arm_vm_init.c:1106 ARM_PTE_HINT assertion.
+- Mask MPIDR_EL1 with 0xFFFF in start.s reset_vector for BCM2837 because SM8650 encodes CPU numbers in Aff1 (0x0000..0x0700).
+- Place DEVELOPMENT __assert descriptors in __DATA,__assert (230 KiB headroom) so __DATA_CONST + __LASTDATA_CONST fits cleanly in 22G100's 0xff090 front slot before the first retained kext.
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 425791b..e831c66 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -119,7 +119,7 @@
+ /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 22)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 52feebb..8b7f221 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -42,6 +42,7 @@
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
+ #include <arm/cpu_data_internal.h>
++#include <arm/caches_internal.h>
+ #include <arm/misc_protos.h>
+ #include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+@@ -51,6 +52,8 @@
+ 
+ #include <san/kasan.h>
+ 
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ #if __ARM_KERNEL_PROTECT__
+ /*
+  * If we want to support __ARM_KERNEL_PROTECT__, we need a sufficient amount of
+@@ -1430,7 +1433,7 @@
+ 	 *
+ 	 * TEXT segment contains mach headers and other non-executable data. This will become RONX later.
+ 	 */
+-	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+ 	/* Can DATACONST start out and stay RNX?
+ 	 * NO, stuff in this segment gets modified during startup (viz. mac_policy_init()/mac_policy_list)
+@@ -2000,6 +2003,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
++	FlushPoC_DcacheRegion((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
+ 	bzero(cpu_tte, ARM_PGBYTES);
+ 	avail_end = gPhysBase + mem_size;
+ 	assert(!(avail_end & PAGE_MASK));
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 1111111..2222222 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,8 +145,8 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
+-	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++#if HAS_CLUSTER || defined(BCM2837)
++	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1 (SM8650 numbers cores in Affinity1)
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
+diff --git a/osfmk/kern/assert.h b/osfmk/kern/assert.h
+index fcbeeb9..b988946 100644
+--- a/osfmk/kern/assert.h
++++ b/osfmk/kern/assert.h
+@@ -132,7 +132,7 @@ STATIC_IF_KEY_DECLARE_TRUE(mach_assert);
+ #endif /* !MACH_ASSERT && !APPLE_KEXT_ASSERTIONS */
+ 
+ #define MACH_ASSERT_TRAP_CODE       0xbffc /*  XNU_HARD_TRAP_ASSERT_FAILURE  */
+-#define MACH_ASSERT_SEGSECT         "__DATA_CONST,__assert"
++#define MACH_ASSERT_SEGSECT         "__DATA,__assert"
+ 
+ /*!
+  * @abstract
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -131,8 +131,8 @@ extern volatile struct xnu_hw_shmem_dbg_command_info *hwsd_info;
+ 
+ #if CONFIG_XNUPOST
+ #include <tests/xnupost.h>
+-extern int vsnprintf(char *, size_t, const char *, va_list);
+ #endif
++extern int vsnprintf(char *, size_t, const char *, va_list);
+ 
+ #if CONFIG_CSR
+ #include <sys/csr.h>
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4282,6 +4282,7 @@ dtrace_get_thread_inprobe(thread_t thread)
+ 	}
+ }
+ 
++#endif /* CONFIG_DTRACE */
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+ {
+@@ -4291,6 +4292,7 @@ thread_get_kernel_stack(thread_t thread)
+ 		return 0;
+ 	}
+ }
++#if CONFIG_DTRACE
+ 
+ #if KASAN
+ struct kasan_thread_data *

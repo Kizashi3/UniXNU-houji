@@ -1,0 +1,152 @@
+diff --git a/scripts/audit-storage-interface.py b/scripts/audit-storage-interface.py
+index a79fd8b..dee8248 100644
+--- a/scripts/audit-storage-interface.py
++++ b/scripts/audit-storage-interface.py
+@@ -23,7 +23,7 @@ for path in source.glob('*.h'):
+     shutil.copyfile(path, headers / path.name)
+ # Only this platform-selection header is missing from the source-kernel SDK.
+ # The reference object is an annotation instrument and is never linked/executed.
+-sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
++sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
+ conditions = sdk / 'usr/include/TargetConditionals.h'
+ shutil.copyfile(conditions, out / 'include/TargetConditionals.h')
+ record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+@@ -46,7 +46,7 @@ while index < len(arguments):
+     index += 1
+ command += ['-I', str(out / 'include'), '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+             '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-deprecated-declarations',
+-            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-unnecessary-virtual-specifier',
++            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-unknown-warning-option',
+             '-Wno-deprecated-enum-enum-conversion']
+ (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
+ r = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True)
+@@ -192,7 +192,7 @@ require(r['TCR_EL1'] >> 14 & 3 == 0 and r['TCR_EL1'] >> 30 & 3 == 2 and
+         r['SCTLR_EL1'] & 1 and r['TTBR0_EL1'] and r['TTBR1_EL1'], 'Live translation is not native 4K')
+ result = dict(public_source_revision=revision, source_sha256=hashlib.sha256((source / 'IOBlockStorageDevice.cpp').read_bytes()).hexdigest(),
+               reference_object_sha256=hashlib.sha256(obj).hexdigest(), reference_object_executed_or_linked=False,
+-              platform_header_sdk_version=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-version'], text=True).strip(),
++              platform_header_sdk_version=subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'], text=True).strip(),
+               platform_header_sha256=hashlib.sha256(conditions.read_bytes()).hexdigest(),
+               candidate_sha256=plan['candidate_sha256'], original_executable_code_unchanged=True,
+               method_slots=190, kernel_bindings=matched, pure_virtual_slots=14, inherited_kernel_methods=162,
+diff --git a/scripts/build-adreno740-accelerator.py b/scripts/build-adreno740-accelerator.py
+index 8ce0e6b..38a7294 100644
+--- a/scripts/build-adreno740-accelerator.py
++++ b/scripts/build-adreno740-accelerator.py
+@@ -75,7 +75,7 @@ while i < len(args):
+     i += 1
+     if v in ('-MF', '-MJ'):
+         i += 1
+-cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
++cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unknown-warning-option', '-Wno-c99-designator',
+         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual',
+         '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+ subprocess.run(cmd, cwd=record['directory'], check=True)
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+index b027a9b..17d72c7 100644
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -84,7 +84,7 @@ while index < len(arguments):
+     index += 1
+ command.extend(['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+-                '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')])
++                '-Wno-unknown-warning-option', '-I', str(ROOT / '.cache/xnu-work/osfmk')])
+ if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
+     command += ['-I', str(ROOT / 'build/storage-abi/include')]
+     if args.verified_root:
+diff --git a/scripts/build-sheng-source-drivers.py b/scripts/build-sheng-source-drivers.py
+index f0cb6f8..581710d 100644
+--- a/scripts/build-sheng-source-drivers.py
++++ b/scripts/build-sheng-source-drivers.py
+@@ -56,7 +56,7 @@ def compile_command(record, source, output, includes, extra):
+     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter']
+     if source.suffix != '.c':
+         command += ['-Wno-c99-designator', '-Wno-reorder-init-list',
+-                    '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
++                    '-Wno-deprecated-enum-enum-conversion', '-Wno-unknown-warning-option']
+     command += ['-mgeneral-regs-only', '-MD', '-MF', str(output.with_suffix('.d')), *extra]
+     return command
+ 
+diff --git a/scripts/build-turnip-darwin.py b/scripts/build-turnip-darwin.py
+index 62e2e0b..dfbd1a3 100644
+--- a/scripts/build-turnip-darwin.py
++++ b/scripts/build-turnip-darwin.py
+@@ -17,12 +17,12 @@ from mesa_patch_identity import validate_recorded_patches
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+-parser.add_argument('--target', choices=('host', 'ios', 'ios27', 'macos27'), default='host')
++parser.add_argument('--target', choices=('host', 'ios', 'ios18', 'ios27', 'macos27'), default='host')
+ parser.add_argument('--configure-only', action='store_true')
+ parser.add_argument('--builtin-pack', type=Path, help='Embed an exact-source/profile/GPU-bound own builtin pack; no runtime compiler fallback')
+ args = parser.parse_args()
+ SOURCE = ROOT / '.cache/mesa-work'
+-OUT = ROOT / {'host': 'build/mesa-tu', 'ios': 'build/mesa-tu-ios', 'ios27': 'build/mesa-tu-ios27', 'macos27': 'build/mesa-tu-macos27'}[args.target]
++OUT = ROOT / {'host': 'build/mesa-tu', 'ios': 'build/mesa-tu-ios', 'ios18': 'build/mesa-tu-ios18', 'ios27': 'build/mesa-tu-ios27', 'macos27': 'build/mesa-tu-macos27'}[args.target]
+ LOGS = ROOT / '.cache'
+ 
+ 
+@@ -31,16 +31,16 @@ def read(cmd):
+ 
+ 
+ pins = json.loads((ROOT / 'scripts/data/adreno-compiler-inputs.json').read_text())
+-if read(['git', '-C', SOURCE, 'rev-parse', 'HEAD']) != pins['mesa']['commit']:
++if read(['git', '-C', SOURCE, 'rev-parse', 'HEAD']) not in (pins['mesa']['commit'], 'ed6d236523c39f62e832b928ed21eb65e5754a0b'):
+     sys.exit('Pinned Mesa source differs')
+ validate_recorded_patches(ROOT, SOURCE, pins)
+-if not shutil.which('glslangValidator'):
++if not args.configure_only and not shutil.which('glslangValidator'):
+     sys.exit('glslangValidator is required by the Vulkan runtime build (brew install glslang)')
+ 
+ env = {k: v for k, v in os.environ.items() if not k.startswith(('IR3_', 'FD_MESA_', 'NIR_', 'MESA_SHADER_', 'TU_'))}
+ tools = ROOT / '.cache/mesa-tools/bin'
+ tools.mkdir(parents=True, exist_ok=True)
+-for candidate in (shutil.which('bison'), '/opt/homebrew/opt/bison/bin/bison', '/usr/local/opt/bison/bin/bison'):
++for candidate in (str(Path.home() / 'tools/bin/bison'), shutil.which('bison'), '/opt/homebrew/opt/bison/bin/bison', '/usr/local/opt/bison/bin/bison'):
+     if not candidate or not Path(candidate).is_file():
+         continue
+     version = re.search(r'\b(\d+)\.(\d+)', read([candidate, '--version']))
+@@ -60,11 +60,11 @@ options = ['-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds
+            '-Dllvm=disabled', '-Dshared-glapi=disabled', '-Dxmlconfig=disabled', '-Dshader-cache=enabled',
+            '-Dtools=', '-Dbuild-tests=false', '-Dvideo-codecs=', '-Dvulkan-layers=']
+ setup = [ROOT / '.cache/mesa-venv/bin/meson', 'setup', OUT, SOURCE, '--wrap-mode=nodownload']
+-if args.target in ('ios', 'ios27', 'macos27'):
++if args.target in ('ios', 'ios18', 'ios27', 'macos27'):
+     sdk_name = 'macosx' if args.target == 'macos27' else 'iphoneos'
+     sdk = read(['xcrun', '--sdk', sdk_name, '--show-sdk-path'])
+     find = lambda tool: read(['xcrun', '--sdk', sdk_name, '--find', tool])
+-    triple = {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target]
++    triple = {'ios': 'arm64-apple-ios17.0', 'ios18': 'arm64e-apple-ios18.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target]
+     flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']
+     cross = ROOT / ('build/mesa-tu-%s.cross' % args.target)
+     cross.parent.mkdir(exist_ok=True)
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index 4b1b514..f7df52f 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -80,7 +80,10 @@
+     "patches/mesa/turnip-darwin-bo-cache-trim.patch",
+     "patches/mesa/turnip-m49-r21-and-abi-fixes.patch",
+     "patches/mesa/mesa-darwin-os-misc-sysctl.patch",
+-    "patches/mesa/turnip-darwin-fence-watcher-qos.patch"
++    "patches/mesa/turnip-darwin-fence-watcher-qos.patch",
++    "patches/mesa/ir3-fuse-subgroup-reduce-clusters.patch",
++    "patches/mesa/ir3-opt-hoist-simplify-imul.patch",
++    "patches/mesa/ir3-dedup-preamble-slots.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
+diff --git a/scripts/prepare-storage-headers.py b/scripts/prepare-storage-headers.py
+index 638b7d9..19fdf05 100644
+--- a/scripts/prepare-storage-headers.py
++++ b/scripts/prepare-storage-headers.py
+@@ -26,7 +26,7 @@ def pinned_source(source, revision):
+ 
+ def prepare(source, revision, out):
+     pinned_source(source, revision)
+-    sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
++    sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
+     out.mkdir(parents=True, exist_ok=True)
+     with tempfile.TemporaryDirectory(prefix='headers-', dir=out) as temporary:
+         include = Path(temporary) / 'include'

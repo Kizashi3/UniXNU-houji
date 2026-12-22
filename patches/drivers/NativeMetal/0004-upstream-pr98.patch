@@ -1,0 +1,282 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index ad89251..940b6b4 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -95,6 +95,11 @@ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
+ constexpr uint32_t NM_CS_REFLECT_USES_SUBGROUPS = 1u << 9;
+ constexpr uint32_t NM_CS_REFLECT_WRITES_3D_IMG  = 1u << 10;
+ 
++// Largest SP_*_CNTL_0.BRANCHSTACK value ir3 emits: ir3_shader_branchstack_hw() is
++// align(MIN2(branchstack, compiler->max_branchstack = 64), 2), so 64 is valid (the field is 7 bits).
++// A shader whose divergence depth reaches the cap reports exactly 64.
++constexpr uint32_t NM_MAX_BRANCHSTACK_HW = 64u;
++
+ struct PersistentComputeState {
+     bool valid = false;
+     uint64_t shader_va = 0;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index d0121a2..d353d7a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7888,7 +7888,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
+                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+-                    cs.half_regs > 63u || cs.branchstack > 63u) {
++                    cs.half_regs > 63u || cs.branchstack > NM_MAX_BRANCHSTACK_HW) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 cs.shader_token = shader_desc.token;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index b62dcef..6465bf4 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2712,7 +2712,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+-        state.half_regs > 63u || state.branchstack > 63u) {
++        state.half_regs > 63u || state.branchstack > NM_MAX_BRANCHSTACK_HW) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 846f918..00a1f81 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2315,8 +2315,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
++        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -3310,7 +3310,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     if (pl.vs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 328a93e..10d9263 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -936,6 +936,31 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+     pso.vs_vpc_dst[0] = 0x00000004u;
+     auto [pso_off, pso_sz] = push_pod(pso);
+ 
++    // ir3_shader_branchstack_hw() is align(MIN2(branchstack, max_branchstack = 64), 2) and BRANCHSTACK
++    // is a 7-bit field: a shader at the divergence cap reports exactly 64 and must be accepted (macOS
++    // WindowServer has such a fragment shader); anything above is not an ir3 value.
++    {
++        std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
++        for (const uint32_t chip : chips) {
++            for (const uint32_t bs : {64u, 65u}) {
++                for (const bool fs : {false, true}) {
++                    nm::pm4::IbLimits lim{8192, 64, 128, 16};
++                    lim.chip_id = chip;
++                    nm::pm4::IbWriter bw(lim);
++                    assert(bw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++                    NmRenderPipelinePayload p = pso;
++                    (fs ? p.fs_branchstack : p.vs_branchstack) = bs;
++                    const NmEmitStatus bst = nm::pm4::emit_render_pipeline_state(bw, p);
++                    if ((bst == NM_EMIT_OK) != (bs == 64u)) {
++                        std::fprintf(stderr, "branchstack chip=0x%x %s=%u: status %d\n", chip, fs ? "fs" : "vs", bs,
++                                     static_cast<int>(bst));
++                        assert(false);
++                    }
++                }
++            }
++        }
++    }
++
+     NmViewportScissorPayload vp{};
+     vp.origin_x = 0.0f;
+     vp.origin_y = 0.0f;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a2e0ced..f8a8800 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1201,9 +1201,6 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
+     }
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+ }
+-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+-    return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
+-}
+ 
+ // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
+ // Explicit NATIVE_METAL_DISABLE_IOS_FEATURE_SETS ("0" -> YES, non-"0" -> NO) or
+@@ -11585,13 +11582,26 @@ + (instancetype)_encoderWithDevice:(id<MTLDevice>)device
+                          alignHint:(NSUInteger)alignHint;
+ @end
+ 
++// Most functions in a system metallib are never requested. Keep only the
++// validated stage and hash until a lookup needs the full compiler state.
++@interface NMV2AirEntry : NSObject {
++@public
++    MTLFunctionType type;
++    uint8_t hashBytes[32];
++}
++@end
++@implementation NMV2AirEntry
++@end
++
+ @interface NMV2Library : NMV2Object <MTLLibrary> {
+ @public
+     __weak id<MTLDevice> _device;
+     NSData *_metallibData;
+     NMV2Lock _appleLibLock;
+     id _appleLibrary;
+-    NSMutableDictionary<NSString *, NMV2Function *> *_functions;
++    // NMV2AirEntry -> NMV2Function under _appleLibLock. Stitched functions and
++    // Apple fallback functions are created with their full state from the start.
++    NSMutableDictionary<NSString *, id> *_functions;
+     NSMutableArray<NSString *> *_externFunctionNames;
+     BOOL _shaderValidationEnabled;
+     BOOL _isOpenCL;
+@@ -11606,6 +11616,7 @@ @interface NMV2Library : NMV2Object <MTLLibrary> {
+     uint64_t _diagSpecCacheHits;
+     uint64_t _diagSpecCacheMisses;
+ }
++- (NMV2Function *)_prototypeLocked:(NSString *)name;
+ @property(copy, nullable) NSString *label;
+ @end
+ 
+@@ -19689,9 +19700,12 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
+             NM_V2_NOTE_UNSUPPORTED("foreign preloaded library ignored");
+             continue;
+         }
+-        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:lib->_functions.count];
+-        for (NSString *name in [lib->_functions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+-            if (NMV2Function *fn = lib->_functions[name]) [libFns addObject:fn];
++        NSArray *names = [lib.functionNames sortedArrayUsingSelector:@selector(compare:)];
++        NSMutableArray *libFns = [[NSMutableArray alloc] initWithCapacity:names.count];
++        NMV2_LOCK_RAW(lib->_appleLibLock) {
++            for (NSString *name in names) {
++                if (NMV2Function *fn = [lib _prototypeLocked:name]) [libFns addObject:fn];
++            }
+         }
+         [lists addObject:libFns];
+     }
+@@ -22774,6 +22788,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+ #if NM_V2_HAS_AIR_COMPILER
+     if (src->_hasAirCompiled) {
+         fn->_airCompiled = src->_airCompiled;
+@@ -22808,6 +22826,21 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+ 
+ @implementation NMV2Library
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
++- (NMV2Function *)_prototypeLocked:(NSString *)name {
++    id value = _functions[name];
++    if (![value isKindOfClass:[NMV2AirEntry class]]) return value;
++    NMV2AirEntry *entry = value;
++    NMV2Function *fn = [[NMV2Function alloc] init];
++    fn->_device = _device;
++    fn->_name = [name copy];
++    fn->_functionType = entry->type;
++    fn->_metallibData = _metallibData;
++    fn->_dependentLibraries = _dependentLibraries;
++    fn->_isOpenCL = _isOpenCL;
++    memcpy(fn->_bitCodeHash, entry->hashBytes, sizeof(entry->hashBytes));
++    _functions[name] = fn;
++    return fn;
++}
+ // A fresh clone of the cached compile for `cacheKey`, or nil.
+ - (NMV2Function *)_newCachedSpecializedFunctionForKey:(NSString *)cacheKey {
+     if (!cacheKey) return nil;
+@@ -22882,7 +22915,7 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+     NMV2Function *proto = nil;
+     id appleLib = nil;
+     NMV2_LOCK_RAW(_appleLibLock) {
+-        proto = _functions[functionName];
++        proto = [self _prototypeLocked:functionName];
+         if (!proto) appleLib = _appleLibrary;
+     }
+     if (!proto && appleLib && [appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
+@@ -22894,7 +22927,7 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+                 _device, wrapSel, appleFn, (MTLFunctionType)0, "NMV2Library.newFunctionWithName:");
+             if ([wrapped isKindOfClass:[NMV2Function class]]) {
+                 NMV2_LOCK_RAW(_appleLibLock) {
+-                    NMV2Function *existing = _functions[functionName];
++                    NMV2Function *existing = [self _prototypeLocked:functionName];
+                     if (existing) {
+                         proto = existing;
+                     } else {
+@@ -22935,7 +22968,7 @@ - (id)reflectionForFunctionWithName:(NSString *)name {
+     }
+     NMV2Function *proto = nil;
+     NMV2_LOCK_RAW(_appleLibLock) {
+-        proto = _functions[functionName];
++        proto = [self _prototypeLocked:functionName];
+     }
+     if (!proto) {
+         if (error) {
+@@ -23174,7 +23207,9 @@ - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+     if (srcLang == 1u) {
+         lib->_isOpenCL = YES;
+     }
+-    for (NMV2Function *proto in lib->_functions.allValues) {
++    for (id value in lib->_functions.objectEnumerator) {
++        if ([value isKindOfClass:[NMV2AirEntry class]]) continue;
++        NMV2Function *proto = value;
+         proto->_dependentLibraries = lib->_dependentLibraries;
+         if (lib->_isOpenCL) {
+             proto->_isOpenCL = YES;
+@@ -43382,22 +43417,18 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+         if (!funcs[i].name || !funcs[i].name[0]) continue;
+         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+         if (!fnName || fnName.length == 0) continue;
+-        NMV2Function *fn = [[NMV2Function alloc] init];
+-        fn->_device = (id<MTLDevice>)self;
+-        fn->_name = fnName;
+-        fn->_metallibData = lib->_metallibData;
++        NMV2AirEntry *entry = [[NMV2AirEntry alloc] init];
+         switch (funcs[i].stage) {
+-            case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+-            case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
+-            case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
++            case NM_AIR_STAGE_VERTEX:   entry->type = MTLFunctionTypeVertex; break;
++            case NM_AIR_STAGE_FRAGMENT: entry->type = MTLFunctionTypeFragment; break;
++            case NM_AIR_STAGE_COMPUTE:  entry->type = MTLFunctionTypeKernel; break;
+             case NM_AIR_STAGE_EXTERN:
+-                fn->_functionType = MTLFunctionTypeVisible;
+                 [lib->_externFunctionNames addObject:fnName];
+-                break;
+-            default:                    fn->_functionType = MTLFunctionTypeVisible; break;
++                [[fallthrough]];
++            default:                    entry->type = MTLFunctionTypeVisible; break;
+         }
+-        memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
+-        lib->_functions[fnName] = fn;
++        memcpy(entry->hashBytes, funcs[i].sha256, sizeof(entry->hashBytes));
++        lib->_functions[fnName] = entry;
+     }
+     if (funcs) nm_air_metallib_free_functions(funcs);
+     return lib;
+@@ -48257,7 +48288,10 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     NMV2Library *nvLib = (NMV2Library *)lib;
+     NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
+     if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
+-    NMV2Function *proto = nvLib->_functions[fnName];
++    NMV2Function *proto = nil;
++    NMV2_LOCK_RAW(nvLib->_appleLibLock) {
++        proto = [nvLib _prototypeLocked:fnName];
++    }
+     if (!proto) return NO;
+     NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
+     const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};

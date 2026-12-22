@@ -1,0 +1,319 @@
+Boot-time FairPlay credential seeder from optional read-only Mach-O __FP_SEED segment.
+
+Runs in bsd/kern/kern_exec.c immediately after /private/var (Data) is verified
+mounted read-write and before launchd starts userland daemons. When a local
+packing run embeds an HFPSEED1 container in the __FP_SEED segment, this verifies
+the SHA-256 digest, creates /private/var/hakios (0755) and
+/private/var/hakios/fairplay (0700), and writes any missing files (0600,
+uid=0/gid=0) without overwriting existing user credentials (overrideable via
+houji-fp-seed=0 to disable or houji-fp-seed=2 to force refresh). Clean kernels
+without __FP_SEED return silently with zero side effects.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8778,6 +8778,296 @@
+ 	}
+ }
+ 
++#ifndef VM_WIMG_USE_DEFAULT
++#include <vm/memory_types.h>
++#endif
++
++extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++
++static int
++houji_fp_seed_mkdir(proc_t p, user_addr_t scratch, const char *dir_path, uint32_t mode, vfs_context_t ctx)
++{
++	size_t len = strlen(dir_path);
++	if (len == 0 || len >= 192) {
++		return EINVAL;
++	}
++	struct mkdir_args req = {.path = scratch + 0xc00, .mode = (int)mode};
++	int32_t res = 0;
++	int err = copyout(dir_path, req.path, len + 1);
++	if (!err) {
++		err = mkdir(p, &req, &res);
++	}
++	if (err && err != EEXIST) {
++		return err;
++	}
++	vnode_t dvp = NULLVP;
++	err = vnode_lookup(dir_path, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
++	if (err) {
++		return err;
++	}
++	if (vnode_vtype(dvp) != VDIR) {
++		vnode_put(dvp);
++		return ENOTDIR;
++	}
++	struct vnode_attr dva;
++	VATTR_INIT(&dva);
++	VATTR_SET(&dva, va_uid, 0);
++	VATTR_SET(&dva, va_gid, 0);
++	VATTR_SET(&dva, va_mode, (mode_t)mode);
++	(void)vnode_setattr(dvp, &dva, ctx);
++	vnode_put(dvp);
++	return 0;
++}
++
++static int
++houji_fp_seed_name_ok(const uint8_t *name, uint16_t name_len)
++{
++	if (name_len == 0 || name_len > 120) {
++		return 0;
++	}
++	if (name[0] == '.') {
++		return 0;
++	}
++	for (uint16_t i = 0; i < name_len; ++i) {
++		uint8_t c = name[i];
++		int ok = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++		    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-');
++		if (!ok) {
++			return 0;
++		}
++		if (c == '.' && i + 1 < name_len && name[i + 1] == '.') {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static void
++houji_fp_seed_prepare(proc_t p, user_addr_t scratch)
++{
++	extern struct mach_header_64 _mh_execute_header;
++	extern unsigned long gPhysBase, gPhysSize, gVirtBase;
++
++	uint32_t fp_mode = 1;
++	PE_parse_boot_argn("houji-fp-seed", &fp_mode, sizeof(fp_mode));
++	if (fp_mode == 0) {
++		printf("HOUJI-FP-SEED: disabled by houji-fp-seed=0\n");
++		return;
++	}
++
++	const struct mach_header_64 *cands[2] = {
++		&_mh_execute_header,
++		(const struct mach_header_64 *)gVirtBase,
++	};
++	struct segment_command_64 fp_seg;
++	bzero(&fp_seg, sizeof(fp_seg));
++	int found = 0;
++	for (unsigned ci = 0; ci < 2 && !found; ++ci) {
++		const struct mach_header_64 *h = cands[ci];
++		if (!h || h->magic != MH_MAGIC_64 || h->ncmds > 512 || h->sizeofcmds > 0x40000) {
++			continue;
++		}
++		const uint8_t *cur = (const uint8_t *)(h + 1);
++		size_t left = h->sizeofcmds;
++		int bad = 0;
++		for (unsigned i = 0; i < h->ncmds; ++i) {
++			if (left < sizeof(struct load_command)) {
++				bad = 1;
++				break;
++			}
++			struct load_command lc;
++			memcpy(&lc, cur, sizeof(lc));
++			if (lc.cmdsize < 8 || lc.cmdsize > left || (lc.cmdsize & 7)) {
++				bad = 1;
++				break;
++			}
++			if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(struct segment_command_64)) {
++				struct segment_command_64 seg;
++				memcpy(&seg, cur, sizeof(seg));
++				if (strncmp(seg.segname, "__FP_SEED", 16) == 0) {
++					if (found || lc.cmdsize != sizeof(seg) || seg.nsects != 0 || seg.flags != 0 ||
++					    seg.initprot != VM_PROT_READ || seg.maxprot != VM_PROT_READ) {
++						bad = 1;
++						break;
++					}
++					fp_seg = seg;
++					found = 1;
++				}
++			}
++			cur += lc.cmdsize;
++			left -= lc.cmdsize;
++		}
++		if (bad || left != 0) {
++			found = 0;
++		}
++	}
++	if (!found) {
++		return;
++	}
++	if (fp_seg.filesize < 48 || fp_seg.filesize > 262144 ||
++	    fp_seg.vmaddr < gVirtBase || fp_seg.vmsize < fp_seg.filesize ||
++	    (fp_seg.vmaddr - gVirtBase) > gPhysSize ||
++	    fp_seg.vmsize > gPhysSize - (fp_seg.vmaddr - gVirtBase)) {
++		printf("HOUJI-FP-SEED: invalid __FP_SEED segment bounds (size=%llu)\n",
++		    (unsigned long long)fp_seg.filesize);
++		return;
++	}
++
++	uint64_t phys = (uint64_t)gPhysBase + (fp_seg.vmaddr - (uint64_t)gVirtBase);
++	vm_offset_t phys_pg = trunc_page((vm_offset_t)phys);
++	vm_offset_t phys_off = (vm_offset_t)phys - phys_pg;
++	vm_size_t map_sz = round_page((vm_size_t)fp_seg.filesize + phys_off);
++	vm_offset_t map_va = io_map((vm_map_offset_t)phys_pg, map_sz, VM_WIMG_USE_DEFAULT, VM_PROT_READ, true);
++	if (!map_va) {
++		printf("HOUJI-FP-SEED: io_map failed (phys=%#llx)\n", (unsigned long long)phys);
++		return;
++	}
++	const uint8_t *blob = (const uint8_t *)(map_va + phys_off);
++	uint32_t count = 0, total_bytes = 0;
++	if (memcmp(blob, "HFPSEED1", 8) != 0) {
++		printf("HOUJI-FP-SEED: bad magic\n");
++		ml_io_unmap(map_va, map_sz);
++		return;
++	}
++	memcpy(&count, blob + 8, 4);
++	memcpy(&total_bytes, blob + 12, 4);
++	if (count == 0 || count > 64 || total_bytes != (uint32_t)fp_seg.filesize) {
++		printf("HOUJI-FP-SEED: bad header (count=%u total=%u seg=%llu)\n",
++		    count, total_bytes, (unsigned long long)fp_seg.filesize);
++		ml_io_unmap(map_va, map_sz);
++		return;
++	}
++	uint8_t digest[32];
++	SHA256_CTX sctx;
++	SHA256_Init(&sctx);
++	SHA256_Update(&sctx, blob + 48, total_bytes - 48);
++	SHA256_Final(digest, &sctx);
++	if (memcmp(digest, blob + 16, 32) != 0) {
++		printf("HOUJI-FP-SEED: sha256 mismatch (len=%u)\n", total_bytes);
++		ml_io_unmap(map_va, map_sz);
++		return;
++	}
++	printf("HOUJI-FP-SEED: __FP_SEED mapped read-only (%u B, phys=%#llx, files=%u, sha256 OK)\n",
++	    total_bytes, (unsigned long long)phys, count);
++
++	/* Pass 1: validate all records before touching Data filesystem. */
++	uint32_t at = 48;
++	for (uint32_t i = 0; i < count; ++i) {
++		if (total_bytes - at < 8) {
++			printf("HOUJI-FP-SEED: truncated entry header #%u\n", i);
++			ml_io_unmap(map_va, map_sz);
++			return;
++		}
++		uint16_t name_len = 0, mode = 0;
++		uint32_t data_len = 0;
++		memcpy(&name_len, blob + at, 2);
++		memcpy(&mode, blob + at + 2, 2);
++		memcpy(&data_len, blob + at + 4, 4);
++		at += 8;
++		if (name_len == 0 || name_len > 120 || (mode & ~0777u) != 0 ||
++		    data_len == 0 || data_len > 65536 ||
++		    total_bytes - at < (uint32_t)name_len + data_len ||
++		    !houji_fp_seed_name_ok(blob + at, name_len)) {
++			printf("HOUJI-FP-SEED: invalid entry #%u\n", i);
++			ml_io_unmap(map_va, map_sz);
++			return;
++		}
++		uint32_t pad = (4u - ((8u + (uint32_t)name_len + data_len) & 3u)) & 3u;
++		if (total_bytes - at < (uint32_t)name_len + data_len + pad) {
++			printf("HOUJI-FP-SEED: truncated padding #%u\n", i);
++			ml_io_unmap(map_va, map_sz);
++			return;
++		}
++		at += (uint32_t)name_len + data_len + pad;
++	}
++	if (at != total_bytes) {
++		printf("HOUJI-FP-SEED: trailing bytes (%u != %u)\n", at, total_bytes);
++		ml_io_unmap(map_va, map_sz);
++		return;
++	}
++
++	/* Pass 2: create directories and seed missing files. */
++	vfs_context_t ctx = vfs_context_current();
++	int dir_err = houji_fp_seed_mkdir(p, scratch, "/private/var/hakios", 0755, ctx);
++	if (!dir_err) {
++		dir_err = houji_fp_seed_mkdir(p, scratch, "/private/var/hakios/fairplay", 0700, ctx);
++	}
++	if (dir_err) {
++		printf("HOUJI-FP-SEED: mkdir failed err=%d\n", dir_err);
++		ml_io_unmap(map_va, map_sz);
++		return;
++	}
++
++	uint32_t seeded = 0, skipped = 0, failed = 0;
++	int last_err = 0;
++	at = 48;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint16_t name_len = 0, mode = 0;
++		uint32_t data_len = 0;
++		memcpy(&name_len, blob + at, 2);
++		memcpy(&mode, blob + at + 2, 2);
++		memcpy(&data_len, blob + at + 4, 4);
++		at += 8;
++		char name[128];
++		memcpy(name, blob + at, name_len);
++		name[name_len] = '\0';
++		const uint8_t *data = blob + at + name_len;
++		uint32_t pad = (4u - ((8u + (uint32_t)name_len + data_len) & 3u)) & 3u;
++		at += (uint32_t)name_len + data_len + pad;
++
++		char path[192];
++		snprintf(path, sizeof(path), "/private/var/hakios/fairplay/%s", name);
++		vnode_t vp = NULLVP;
++		if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++			vnode_put(vp);
++			if (fp_mode != 2) {
++				skipped++;
++				continue;
++			}
++		}
++
++		vp = NULLVP;
++		int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, (int)mode, 0, &vp, ctx);
++		if (!err) {
++			int resid = 0;
++			err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)data_len, 0,
++			    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx),
++			    &resid, vfs_context_proc(ctx));
++			if (!err && resid != 0) {
++				err = EIO;
++			}
++			if (!err) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_uid, 0);
++				VATTR_SET(&va, va_gid, 0);
++				VATTR_SET(&va, va_mode, (mode_t)mode);
++				VATTR_SET(&va, va_data_size, (uint64_t)data_len);
++				err = vnode_setattr(vp, &va, ctx);
++			}
++			if (!err) {
++				err = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++			}
++			int cerr = vnode_close(vp, FWRITE, ctx);
++			if (!err) {
++				err = cerr;
++			}
++		}
++		if (err) {
++			failed++;
++			last_err = err;
++			printf("HOUJI-FP-SEED: failed %s err=%d\n", name, err);
++		} else {
++			seeded++;
++			printf("HOUJI-FP-SEED: wrote %s (%u B, mode=0%o)\n", name, data_len, (unsigned)mode);
++		}
++	}
++	printf("HOUJI-FP-SEED: seeded=%u skipped=%u failed=%u err=%d mode=%u\n",
++	    seeded, skipped, failed, last_err, fp_mode);
++	ml_io_unmap(map_va, map_sz);
++}
++
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+  * them into the Data volume, where SystemAppMigrator installs them during the first-boot data migration; until then only the
+  * placeholders in /System/Library/AppPlaceholders exist and the widgets of those apps stay blank. The owner Data mount hides the OS
+@@ -9383,6 +9673,7 @@
+ 		printf("HOUJI-APPS-UNION: pre=%d/%d post=%d\n", houji_apps_stage, houji_apps_err, post_err);
+ 	}
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) houji_fp_seed_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ 	if (!error) {
+ 		if (native_staged_apps_stage != 0) {

@@ -1,0 +1,19 @@
+# NativeMetal V2 Patches for Xiaomi 14 (`houji`, SM8650 / Adreno 750) — iOS 18.6.2
+
+These patches apply in sorted order on top of upstream [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) pinned at commit:
+
+- **Base commit**: `24d15979cf470f90b312c2c5db42f41a80638e0b`
+
+## Patch Series
+
+1. `0001-upstream-pr95.patch` — Upstream NativeMetal PR #95.
+2. `0002-upstream-pr96.patch` — Upstream NativeMetal PR #96.
+3. `0003-upstream-pr92.patch` — Upstream NativeMetal PR #92.
+4. `0004-upstream-pr98.patch` — Upstream NativeMetal PR #98.
+5. `0005-houji-ios18-nativemetal-v2.patch` — Xiaomi 14 iOS 18.6.2 (`22G100`, `arm64e`, 4 KiB page) adaptations and Adreno 750 120 Hz optimizations:
+   - iOS 18.6.2 SDK / `IOGPU` ABI compatibility and `NativeMetalYCbCr` (`420v`/`420f`/`x420`/`xf20`) video texture support;
+   - Adreno 750 `2x`/`4x MSAA` `TILE6_2` GMEM framebuffer fetch + HW-VSC path (eliminates SYSMEM fallback in MapKit/VectorKit);
+   - Expanded compact FB-GMEM tile limit (`16 -> 32`), high-bpp wide LUT UBWC 4.0 promotion, non-compositor multi-render-pass CB coalescing guard, adaptive sticky Ring 0 in-flight backpressure, and heavy `*PosterExtension` 30 Hz cooperative pacing;
+   - Fat LTO (`lto = "fat"`) release configuration.
+
+Apply automatically via [`scripts/build-houji-nativemetal.py`](../../../scripts/build-houji-nativemetal.py).

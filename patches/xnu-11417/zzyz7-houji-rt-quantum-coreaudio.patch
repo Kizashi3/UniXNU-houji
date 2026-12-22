@@ -1,0 +1,24 @@
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -403,6 +403,20 @@
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++		/*
++		 * Houji (SM8650 19.2 MHz timer): iOS CoreAudio long-pull mode
++		 * (4096 frames @ 48 kHz on screen blank) caps computation at
++		 * 1,200,000 ticks (50 ms on Apple 24 MHz timer), whereas SM8650's
++		 * 50 ms max_rt_quantum is 960,000 ticks. Without clamping,
++		 * thread_policy_set fails with KERN_INVALID_ARGUMENT and throws
++		 * an uncaught exception in audiomxd SyncTimeline, permanently
++		 * stalling all media playback after screen lock.
++		 */
++		if (info->computation > max_rt_quantum &&
++		    info->computation <= info->constraint &&
++		    info->computation <= (max_rt_quantum * 2u)) {
++			info->computation = max_rt_quantum;
++		}
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||

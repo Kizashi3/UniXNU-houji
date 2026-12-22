@@ -1,0 +1,2533 @@
+diff --git a/iokit/Kernel/arm/HoujiWiFi.cpp b/iokit/Kernel/arm/HoujiWiFi.cpp
+index 09f7e39..2a01fad 100644
+--- a/iokit/Kernel/arm/HoujiWiFi.cpp
++++ b/iokit/Kernel/arm/HoujiWiFi.cpp
+@@ -50,6 +50,7 @@ extern volatile uint64_t armcpu_spi_unhandled;
+ extern volatile uint32_t armcpu_spi_unhandled_id;
+ extern void proc_selfname(char *buf, int size);
+ }
++#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+ #include "houji_wifi_pci.h"
+ #include "houji_wifi_link.h"
+ #include "houji_wifi_smmu.h"
+@@ -64,12 +65,16 @@ extern void proc_selfname(char *buf, int size);
+ #if defined(GW_FIRMWARE_PACK_HOUJI) && !defined(HOUJI_DP_RINGS)
+ #define HOUJI_DP_RINGS 1
+ #endif
++#pragma clang attribute pop
+ #include "houji_wifi_dp.h"
++#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+ #include "houji_wifi_station.h"
++#include "houji_wifi_ap.h"
+ #include "houji_wifi_rsn.h"
+ #include "houji_wifi_rsn_crypto.h"
+ #include "houji_wifi_security.h"
+ #include "houji_wifi_pmf_crypto.h"
++#pragma clang attribute pop
+ 
+ #ifndef HOUJI_PLATFORM_BROKER_ENABLED
+ #define HOUJI_PLATFORM_BROKER_ENABLED 1
+@@ -117,6 +122,9 @@ struct houji_wifi_runtime {
+     struct gwp_io pio;struct gws_io sio;struct gwm_io mio;struct gwq_io qio;struct gwc_io cio;struct gww_io wio;
+     ifnet_t interface;uint8_t mac[6];unsigned ready,powered,scan_pending,stage,error,quarantine,qmp_retained;
+     IO80211Interface *service;unsigned stopping,worker_running;
++    ifnet_t ap_interface;IO80211Interface *ap_service;uint8_t ap_mac[6];
++    unsigned ap_created,ap_active,ap_channel,ap_ssid_len;uint8_t ap_ssid[32];
++    struct gwap_state ap;
+     const char *error_domain,*operation;unsigned pci_trace,smmu_last_offset,smmu_last_value,smmu_seen,debug_wait;
+     unsigned mhi_last_offset,mhi_last_value,mhi_seen;
+     uint64_t last_full_scan_ms,last_sweep_start_ms,auth_since_ms,last_scan_done_ms,blank_since_ms;
+@@ -198,6 +206,8 @@ public:
+     void free(void) APPLE_KEXT_OVERRIDE;
+     IOReturn query(const struct gwi_request &,void *,size_t *,struct gwi_cursor *);
+     bool publishInterface();
++    bool createApInterface(const uint8_t *req_mac);
++    void deleteApInterface();
+ };
+ OSDefineMetaClassAndStructors(IO80211Controller,IONetworkController);
+ static vm_offset_t gw_map_region(houji_wifi_runtime *r,unsigned id) {
+@@ -1050,6 +1060,7 @@ static void gw_shutdown(houji_wifi_runtime *r) {
+         bzero(&r->dma,sizeof(r->dma));gw_unmap_regions(r);}
+ }
+ static void gw_unpublish(houji_wifi_runtime *r) {
++    if(r->owner)r->owner->deleteApInterface();
+     if(r->service){r->service->terminate();r->service->detach(r->owner);OSSafeReleaseNULL(r->service);}
+     /* ifnet_detach is asynchronous. gn_detached owns the matching release. */
+     if(r->interface)(void)ifnet_detach(r->interface);
+@@ -1090,14 +1101,18 @@ static void gw_worker(void *v,wait_result_t) {
+         }
+         gn_work(r);
+         r->error=(unsigned)gw_pump(r,0);gww_tick(&r->wmi,&r->wio);
++        unsigned ap_busy=(r->ap.phase!=GWAP_IDLE && r->ap.phase!=GWAP_RUNNING)||
++            r->ap.ev_count||r->ap.link_pending||r->ap.power_ev_pending||
++            r->ap.gtk_dirty||r->ap.stop_requested;
+         unsigned busy=(r->dp.rx_packets!=last_rx)||(r->dp.tx_packets!=last_tx)||
+-            r->tx_queue.count||r->rx_queue.count||r->eapol_queue.count||
++            r->tx_queue.count||r->rx_queue.count||r->eapol_queue.count||ap_busy||
+             r->scan_pending||r->wmi.scanning||r->join_pending||r->disconnect_pending||
+             (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN);
+         last_rx=r->dp.rx_packets;last_tx=r->dp.tx_packets;
+         if(busy)idle_ticks=0;
+         else if(idle_ticks<40)idle_ticks++;
+         if(r->mhi_pm_enabled && r->mhi_wake_held && !busy && idle_ticks>=4u &&
++           r->ap.phase==GWAP_IDLE && !r->ap.requested &&
+            (r->station.phase==GWT_IDLE || r->station.phase==GWT_RUN)) {
+             uint32_t wdb=r->mhi.chdb+127u*8u;
+             gw_write_region(r,GWMAP_BAR,wdb+4u,0u);
+@@ -1150,7 +1165,8 @@ static void gw_worker(void *v,wait_result_t) {
+             }
+             last_perf_ms=pnow;last_perf_rx=r->dp.rx_packets;last_perf_tx=r->dp.tx_packets;
+         }
+-        unsigned more_work=(r->rx_queue.count || r->tx_queue.count || r->eapol_queue.count);
++        unsigned more_work=(r->rx_queue.count || r->tx_queue.count || r->eapol_queue.count ||
++            r->ap.ev_count || r->ap.link_pending || r->ap.power_ev_pending);
+         IOLockUnlock(r->lock);
+         gn_deliver(r);
+         static unsigned busy_streak=0;
+@@ -1161,7 +1177,8 @@ static void gw_worker(void *v,wait_result_t) {
+         } else {
+             busy_streak=0;
+             unsigned sleep_ms=5;
+-            if(idle_ticks>=40)sleep_ms=(houji_panel_is_blank()&&r->mhi_pm_enabled&&r->mhi.in_m2)?250u:(houji_panel_is_blank()?120u:((r->station.phase==GWT_IDLE)?50u:25u));
++            if(r->ap.phase!=GWAP_IDLE || r->ap.requested)sleep_ms=5u;
++            else if(idle_ticks>=40)sleep_ms=(houji_panel_is_blank()&&r->mhi_pm_enabled&&r->mhi.in_m2)?250u:(houji_panel_is_blank()?120u:((r->station.phase==GWT_IDLE)?50u:25u));
+             else if(idle_ticks>=8)sleep_ms=(r->station.phase==GWT_IDLE)?25u:10u;
+             gw_wait_ms(r,sleep_ms);
+         }
+@@ -1175,8 +1192,12 @@ static void gw_worker(void *v,wait_result_t) {
+     if(r->stage==9)
+         IOLog("HOUJI WIFI: stopped stage=9 error_domain=XNU_PCIE error_code=%u error_name=%s quarantine=%u\n",
+             r->error,gwl_error_name(r->error),r->quarantine);
+-    else IOLog("HOUJI WIFI: stopped stage=%u error=%u MHI=%u QMI=%u CE=%u WMI=%u quarantine=%u\n",
+-        r->stage,r->error,r->mhi.error,r->qmi.error,r->ce.error,r->wmi.error,r->quarantine);
++    else {
++        IOLog("HOUJI WIFI: stopped stage=%u error=%u MHI=%u QMI=%u CE=%u WMI=%u quarantine=%u\n",
++            r->stage,r->error,r->mhi.error,r->qmi.error,r->ce.error,r->wmi.error,r->quarantine);
++        if(r->mhi.error) IOLog("HOUJI MHI CRASH: st=0x%x ee=0x%x err=0x%x dbg=0x%x/0x%x/0x%x\n",
++            r->mhi.mhi_status,r->mhi.err_ee,r->mhi.err_code,r->mhi.err_dbg1,r->mhi.err_dbg2,r->mhi.err_dbg3);
++    }
+     r->owner->setProperty("HoujiWiFiError",r->error,32);r->owner->setProperty("HoujiWiFiStage",r->stage,32);
+     r->owner->setProperty("HoujiWiFiMappingError",r->mapping_error,32);
+     IO80211Controller *owner=r->owner;
+@@ -1190,7 +1211,7 @@ bool IO80211Controller::start(IOService *provider) {
+ #endif
+     unsigned handoff=(unsigned)gw_handoff();
+     if(!handoff){IOLog("HOUJI WIFI: no valid enumerated/prepared handoff; PCIe resource ownership unavailable\n");return false;}
+-    r=(houji_wifi_runtime *)IOMallocZero(sizeof(*r));if(!r)return false;r->owner=this;r->lock=IOLockAlloc();if(!r->lock)return false;
++    r=(houji_wifi_runtime *)IOMallocZero(sizeof(*r));if(!r){IOLog("HOUJI WIFI: IOMallocZero(%zu) failed\n",sizeof(*r));return false;}r->owner=this;r->lock=IOLockAlloc();if(!r->lock){IOLog("HOUJI WIFI: IOLockAlloc failed\n");return false;}
+     r->handoff_mode=handoff;
+     static const uint8_t fallback_mac[6]={0x02,0x48,0x4f,0x55,0x4a,0x49};
+     memcpy(r->mac,fallback_mac,6);
+@@ -1324,9 +1345,17 @@ static errno_t gn_ioctl(ifnet_t interface,unsigned long command,void *data) {
+             kbuf=(uint8_t *)IOMallocZero(kbuf_bytes);
+             if(!kbuf)return ENOMEM;
+             if(copyin(req->req_data,kbuf,kbuf_bytes)!=0){gwn_clear(kbuf,kbuf_bytes);IOFree(kbuf,kbuf_bytes);return EFAULT;}
++        } else if(!is_set && req->req_data && !gwi_scalar(req->req_type)) {
++            size_t def_bytes=gwi_get_bytes(req->req_type);
++            if(def_bytes && def_bytes<=GWI_GET_CAPACITY) {
++                kbuf_bytes=def_bytes;
++                kbuf=(uint8_t *)IOMallocZero(kbuf_bytes);
++                if(!kbuf)return ENOMEM;
++            }
+         }
+         struct gwi_request q;
+         q.set=is_set;q.type=req->req_type;q.value=req->req_val;
++        q.is_ap=(interface==r->ap_interface || (req->req_if_name[0]=='a' && req->req_if_name[1]=='p'))?1u:0u;
+         unsigned scalar_get=(!is_set && gwi_scalar(q.type));
+         q.data=(scalar_get || !kbuf_bytes)?NULL:kbuf;
+         q.bytes=scalar_get?0:kbuf_bytes;
+@@ -1414,15 +1443,257 @@ bool IO80211Controller::publishInterface() {
+     interface->setProperty("IOMACAddress",r->mac,6);interface->setProperty("IO80211InterfaceRole","Infrastructure");
+     interface->setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");interface->setProperty("NativeSandboxGrantProcess","*");interface->registerService();registerService();return true;
+ }
++static inline void gw_ap_hexdump(const char *,unsigned,const uint8_t *,size_t) {}
++static void gn_ap_detached(ifnet_t interface) {
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);
++    if(r)r->ap_interface=NULL;
++    ifnet_release(interface);
++    if(r && r->owner)r->owner->release();
++}
++static errno_t gn_ap_output(ifnet_t interface,mbuf_t packet) {
++    if(!packet)return 0;
++    if(!interface){mbuf_freem(packet);return ENXIO;}
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);
++    if(!r || !r->lock){mbuf_freem(packet);return ENXIO;}
++    size_t bytes=mbuf_pkthdr_len(packet);
++    if(bytes<14u || bytes>GWN_FRAME_BYTES){mbuf_freem(packet);return EMSGSIZE;}
++    uint8_t frame[GWN_FRAME_BYTES];
++    if(mbuf_copydata(packet,0,bytes,frame)!=0){mbuf_freem(packet);return EINVAL;}
++    errno_t error=0;
++    IOLockLock(r->lock);
++    if(!r->ready || !r->powered || !r->network_available || r->ap.phase!=GWAP_RUNNING ||
++       __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))error=ENETDOWN;
++    else if(!gwn_enqueue(&r->tx_queue,frame,bytes))error=ENOBUFS;
++    IOLockUnlock(r->lock);
++    if(!error) {
++        gw_worker_wake(r);
++        (void)ifnet_stat_increment_out(interface,1u,(u_int32_t)bytes,0u);
++        bpf_tap_out(interface,HOUJI_DLT_EN10MB,packet,NULL,0);
++    }
++    mbuf_freem(packet);
++    return error;
++}
++static errno_t gn_ap_ioctl(ifnet_t interface,unsigned long command,void *data) {
++    if(!interface)return ENXIO;
++    houji_wifi_runtime *r=(houji_wifi_runtime *)ifnet_softc(interface);
++    if(!r || !r->lock)return ENXIO;
++    if(command==SIOCSIFADDR){((void)0);return ifnet_set_flags(interface,IFF_UP|IFF_RUNNING,IFF_UP|IFF_RUNNING);}
++    if(command==SIOCSIFFLAGS){
++        u_int16_t fl=ifnet_flags(interface);
++        ((void)0);
++        if(fl&IFF_UP)return ifnet_set_flags(interface,IFF_RUNNING,IFF_RUNNING);
++        return ifnet_set_flags(interface,0,IFF_RUNNING);
++    }
++    if(command==SIOCADDMULTI || command==SIOCDELMULTI)return 0;
++    if(command==SIOCSIFMTU || command==SIOCGIFDEVMTU) {
++        if(!data)return EINVAL;struct ifreq *request=(struct ifreq *)data;
++        if(command==SIOCSIFMTU) {
++            if(request->ifr_mtu<IF_MINMTU || request->ifr_mtu>1500)return EINVAL;
++            return ifnet_set_mtu(interface,(unsigned)request->ifr_mtu);
++        }
++        request->ifr_devmtu.ifdm_current=(int)ifnet_mtu(interface);
++        request->ifr_devmtu.ifdm_min=IF_MINMTU;request->ifr_devmtu.ifdm_max=1500;return 0;
++    }
++    if(command==SIOCGIFMEDIA32 || command==SIOCGIFMEDIA64) {
++        struct ifmediareq *m=(struct ifmediareq *)data;if(!m)return EINVAL;
++        IOLockLock(r->lock);unsigned active=r->ap_active;IOLockUnlock(r->lock);
++        int media=IFM_IEEE80211|IFM_AUTO;int requested=m->ifm_count;
++        m->ifm_current=media;m->ifm_active=media;
++        m->ifm_mask=0;m->ifm_status=IFM_AVALID|(active?IFM_ACTIVE:0);m->ifm_count=1;
++        if(requested>0) {
++            user_addr_t ulist=(command==SIOCGIFMEDIA64)
++                ?(user_addr_t)((struct ifmediareq64 *)data)->ifmu_ulist
++                :(user_addr_t)((struct ifmediareq32 *)data)->ifmu_ulist;
++            if(ulist){int err=copyout(&media,ulist,sizeof(media));if(err)return err;}
++        }
++        return 0;
++    }
++    if(command==SIOCSIFMEDIA)return 0;
++    if(command==GWI_GET || command==GWI_SET)return gn_ioctl(interface,command,data);
++    return EOPNOTSUPP;
++}
++bool IO80211Controller::createApInterface(const uint8_t *req_mac) {
++    if(!r)return false;
++    if(r->ap_interface)return true;
++    static const uint8_t broadcast[6]={255,255,255,255,255,255};
++    if(req_mac && (req_mac[0]||req_mac[1]||req_mac[2]||req_mac[3]||req_mac[4]||req_mac[5])) {
++        memcpy(r->ap_mac,req_mac,6);
++    } else {
++        memcpy(r->ap_mac,r->mac,6);
++        r->ap_mac[0]=(uint8_t)((r->ap_mac[0]|0x02u)^0x04u);
++    }
++    struct ifnet_init_eparams p;bzero(&p,sizeof(p));
++    p.ver=IFNET_INIT_CURRENT_VERSION;p.len=sizeof(p);p.flags=IFNET_INIT_LEGACY;
++    p.name="ap";p.unit=1;p.family=IFNET_FAMILY_ETHERNET;
++    p.type=IFT_ETHER;p.subfamily=IFNET_SUBFAMILY_WIFI;
++    p.output=gn_ap_output;p.demux=ether_demux;p.add_proto=ether_add_proto;p.del_proto=ether_del_proto;
++    p.check_multi=ether_check_multi;p.framer_extended=ether_frameout_extended;
++    p.ioctl=gn_ap_ioctl;p.detach=gn_ap_detached;p.softc=r;p.broadcast_addr=broadcast;p.broadcast_len=6;
++    ifnet_t ap_if=NULL;
++    if(ifnet_allocate_extended(&p,&ap_if))return false;
++    struct sockaddr_dl address;bzero(&address,sizeof(address));
++    address.sdl_len=sizeof(address);address.sdl_family=AF_LINK;address.sdl_type=IFT_ETHER;
++    address.sdl_alen=6;memcpy(address.sdl_data,r->ap_mac,6);
++    if(ifnet_attach(ap_if,&address)){ifnet_release(ap_if);return false;}
++    retain();
++    (void)ifnet_set_lladdr(ap_if,r->ap_mac,6);(void)ifnet_set_mtu(ap_if,1500);
++    (void)ifnet_set_addrlen(ap_if,6);(void)ifnet_set_hdrlen(ap_if,14);
++    (void)ifnet_set_flags(ap_if,IFF_BROADCAST|IFF_SIMPLEX|IFF_MULTICAST,0xffff);
++    bpfattach(ap_if,HOUJI_DLT_EN10MB,14u);
++    r->ap_interface=ap_if;
++    r->ap_created=1;
++    IO80211Interface *ap_svc=new IO80211Interface;
++    if(ap_svc) {
++        if(ap_svc->init() && ap_svc->attach(this)) {
++            if(ap_svc->start(this)) {
++                ap_svc->setProperty("BSD Name","ap1");ap_svc->setProperty("IOBSDName","ap1");
++                ap_svc->setProperty("IOInterfaceName","ap1");ap_svc->setProperty("IOInterfaceNamePrefix","ap");
++                ap_svc->setProperty("IOInterfaceType",IFT_ETHER,32);ap_svc->setProperty("IOInterfaceUnit",1ULL,32);
++                ap_svc->setProperty("IOBuiltin",true);ap_svc->setProperty("IOMACAddress",r->ap_mac,6);
++                ap_svc->setProperty("IO80211InterfaceRole","AP");
++                ap_svc->setProperty("IO80211VirtualInterfaceRole",7ULL,32);
++                ap_svc->setProperty(kIOUserClientClassKey,"HoujiWiFiUserClient");
++                ap_svc->setProperty("NativeSandboxGrantProcess","*");
++                ap_svc->registerService();
++                r->ap_service=ap_svc;
++            } else { ap_svc->detach(this); ap_svc->release(); }
++        } else { ap_svc->release(); }
++    }
++    IOLog("HOUJI AP: created ap1 mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
++        r->ap_mac[0],r->ap_mac[1],r->ap_mac[2],r->ap_mac[3],r->ap_mac[4],r->ap_mac[5]);
++    return true;
++}
++void IO80211Controller::deleteApInterface() {
++    if(!r)return;
++    r->ap_active=0;r->ap_created=0;
++    if(r->ap_service){r->ap_service->terminate();r->ap_service->detach(this);OSSafeReleaseNULL(r->ap_service);}
++    if(r->ap_interface){ifnet_t f=r->ap_interface;r->ap_interface=NULL;(void)ifnet_detach(f);}
++    IOLog("HOUJI AP: deleted ap1\n");
++}
+ IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_t *bytes,struct gwi_cursor *cursor) {
+     if(!bytes)return kIOReturnBadArgument;
+     if(!cursor || q.set>1 || (q.bytes && !q.data)){*bytes=0;return kIOReturnBadArgument;}
+     if(!r || !r->lock){*bytes=0;return kIOReturnNotReady;}
++    if(q.set && q.type==GWI_VIRTUAL_IF_CREATE) {
++        ((void)0);
++        gw_ap_hexdump("CREATE",q.type,q.data,q.bytes);
++        const uint8_t *req_mac=(q.data && q.bytes>=10u)?(q.data+4):NULL;
++        bool ok=createApInterface(req_mac);
++        *bytes=0;
++        return ok?kIOReturnSuccess:kIOReturnError;
++    }
++    if(q.set && q.type==GWI_VIRTUAL_IF_DELETE) {
++        ((void)0);
++        gw_ap_hexdump("DELETE",q.type,q.data,q.bytes);
++        deleteApInterface();
++        *bytes=0;
++        return kIOReturnSuccess;
++    }
++    if(q.is_ap || q.type==GWI_HOST_AP_MODE || q.type==GWI_AP_MODE || q.type==GWI_AP_IE_LIST ||
++       q.type==GWI_STA_IE_LIST || q.type==GWI_STA_AUTHORIZE || q.type==GWI_STA_DISASSOCIATE ||
++       q.type==GWI_STA_DEAUTH || q.type==GWI_KEY_SEQ || q.type==GWI_STA_STATS || q.type==GWI_HOST_AP_MODE_HIDDEN ||
++       q.type==GWI_SOFTAP_PARAMS || q.type==GWI_SOFTAP_STATS) {
++        char pname[32];pname[0]=0;proc_selfname(pname,(int)sizeof(pname));
++        ((void)0);
++    }
++    if(q.set && q.type==GWI_HOST_AP_MODE && q.value==1u && !r->ap_interface) {
++        (void)createApInterface(NULL);
++    }
+     IOLockLock(r->lock);
+     int handled=0,status=GWI_NOT_READY;
+     if(!r->ready)*bytes=0;
+     else {
+-        status=gn_query(r,q,output,bytes,cursor,&handled);
++        /* Handle GWI_HOST_AP_MODE / GWI_AP_MODE / SoftAP control on EITHER en0 or ap1! */
++        if(q.set && (q.type==GWI_HOST_AP_MODE || q.type==GWI_AP_MODE)) {
++            if(q.type==GWI_HOST_AP_MODE && (q.value==2u || (q.value==0u && q.bytes==0u))) {
++                r->ap_active=0u;
++                gwap_request_stop(&r->ap);
++            } else if(q.type==GWI_HOST_AP_MODE && q.bytes>=0x40u && q.data) {
++                unsigned auth_upper=gwq_u32(q.data+0x0c);
++                unsigned ch=gwq_u32(q.data+0x14);
++                unsigned slen=gwq_u32(q.data+0x1c);
++                if(slen>32u)slen=32u;
++                if(!slen){r->ap_ssid_len=6u;memcpy(r->ap_ssid,"iPhone",6u);}
++                else{r->ap_ssid_len=slen;memcpy(r->ap_ssid,q.data+0x20,slen);}
++                r->ap_channel=ch?ch:1u;
++                r->ap_active=1u;
++                if(!r->ap_created) {
++                    memcpy(r->ap_mac,r->mac,6u);
++                    r->ap_mac[0]=(uint8_t)((r->ap_mac[0]|0x02u)^0x04u);
++                }
++                gwap_set_ap_ie(&r->ap,q.data,q.bytes);
++                gwap_request_start(&r->ap,r->ap_mac,r->ap_channel,r->ap_ssid,r->ap_ssid_len,auth_upper!=0u);
++            } else if(q.type==GWI_AP_MODE) {
++                if(q.value==0u){r->ap_active=0u;gwap_request_stop(&r->ap);}
++            }
++            if(*bytes && output && q.bytes && *bytes>=q.bytes){memcpy(output,q.data,q.bytes);*bytes=q.bytes;}
++            else *bytes=0;
++            status=GWI_OK;handled=1;
++        } else if(q.set && (q.type==GWI_HOST_AP_MODE_HIDDEN || q.type==GWI_SOFTAP_PARAMS)) {
++            *bytes=0;status=GWI_OK;handled=1;
++        } else if(!q.set && q.type==GWI_HOST_AP_MODE && output && *bytes>=4u) {
++            gwq_w32((uint8_t *)output,r->ap_active?1u:0u);*bytes=4u;status=GWI_OK;handled=1;
++        }
++        if(!handled && q.is_ap) {
++            size_t cap=*bytes;
++            if(!q.set && q.type==GWI_VIRTUAL_IF_ROLE && output && cap>=4u) {
++                gwq_w32((uint8_t *)output,7u);*bytes=4u;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_VIRTUAL_IF_PARENT && output && cap>=4u) {
++                size_t n=q.bytes?q.bytes:16u;if(n>cap)n=cap;
++                bzero(output,n);gwi_string((uint8_t *)output,n,"en0");*bytes=n;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_OP_MODE && output && cap>=4u) {
++                gwq_w32((uint8_t *)output,r->ap_active?8u:0u);*bytes=4u;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_STATE && output && cap>=4u) {
++                gwq_w32((uint8_t *)output,r->ap_active?4u:0u);*bytes=4u;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_BSSID && output && cap>=6u) {
++                memcpy(output,r->ap_mac,6u);*bytes=6u;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_CHANNEL && output && cap>=16u) {
++                bzero(output,16u);
++                gwq_w32((uint8_t *)output,1u);
++                gwq_w32((uint8_t *)output+4,r->ap_channel?r->ap_channel:1u);
++                gwq_w32((uint8_t *)output+8,(r->ap.frequency>=5000u)?0x12u:0x0au);
++                *bytes=16u;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_SSID && output && r->ap_active && r->ap_ssid_len && cap>=r->ap_ssid_len) {
++                memcpy(output,r->ap_ssid,r->ap_ssid_len);*bytes=r->ap_ssid_len;status=GWI_OK;handled=1;
++            } else if(q.set && q.type==GWI_SSID && q.data && q.bytes && q.bytes<=32u) {
++                r->ap_ssid_len=(unsigned)q.bytes;memcpy(r->ap_ssid,q.data,q.bytes);
++                *bytes=0;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_CAPABILITIES && output && cap>=12u) {
++                size_t n=(q.bytes>=12u && q.bytes<=64u)?q.bytes:GWI_CAPABILITIES_BYTES;
++                if(n>cap)n=cap;bzero(output,n);
++                ((uint8_t *)output)[0]=(1u<<2)|(1u<<3)|(1u<<6)|(1u<<7);
++                ((uint8_t *)output)[1]=(1u<<1)|(1u<<2)|(1u<<6);
++                ((uint8_t *)output)[2]=(1u<<1)|(1u<<3)|(1u<<6);
++                ((uint8_t *)output)[5]=(1u<<6);
++                ((uint8_t *)output)[9]=(1u<<3);
++                *bytes=n;status=GWI_OK;handled=1;
++            } else if(q.set && q.type==GWI_CIPHER_KEY && q.data && q.bytes>=0x62u) {
++                gwap_set_key(&r->ap,q.data,q.bytes);
++                *bytes=0;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_STA_IE_LIST && q.data && output) {
++                size_t used_ie=0;
++                status=gwap_get_sta_ie(&r->ap,q.data,q.bytes,(uint8_t *)output,cap,&used_ie);
++                *bytes=used_ie;handled=1;
++            } else if(q.set && q.type==GWI_STA_AUTHORIZE && q.data && q.bytes>=14u) {
++                gwap_set_authorize(&r->ap,q.data,q.bytes);
++                *bytes=0;status=GWI_OK;handled=1;
++            } else if(q.set && (q.type==GWI_STA_DISASSOCIATE || q.type==GWI_STA_DEAUTH) && q.data && q.bytes>=14u) {
++                gwap_set_deauth(&r->ap,q.data,q.bytes);
++                *bytes=0;status=GWI_OK;handled=1;
++            } else if(q.set && (q.type==GWI_AP_IE_LIST || q.type==GWI_IE)) {
++                if(q.type==GWI_AP_IE_LIST && q.data && q.bytes)gwap_set_ap_ie(&r->ap,q.data,q.bytes);
++                *bytes=0;status=GWI_OK;handled=1;
++            } else if(!q.set && q.type==GWI_KEY_SEQ && output && cap>=0x94u) {
++                bzero(output,0x94u);
++                if(q.data && q.bytes>=0x94u)memcpy(output,q.data,0x94u);
++                gwq_w64((uint8_t *)output+0x54,0ULL);
++                *bytes=0x94u;status=GWI_OK;handled=1;
++            } else if(!q.set && (q.type==GWI_STA_STATS || q.type==GWI_SOFTAP_STATS) && output && cap>=16u) {
++                size_t n=q.bytes?q.bytes:cap;if(n>cap)n=cap;
++                bzero(output,n);*bytes=n;status=GWI_OK;handled=1;
++            }
++        }
++        if(!handled && !q.is_ap)status=gn_query(r,q,output,bytes,cursor,&handled);
+         if(!handled){struct gwi_state state={r->ready,r->powered,r->scan_pending,&r->wmi};
+             status=gwi_query(&state,&q,output,bytes,cursor,gw_now(NULL));
+             if(status==GWI_OK){r->powered=state.powered;r->scan_pending=state.scan_pending;
+@@ -1432,6 +1703,7 @@ IOReturn IO80211Controller::query(const struct gwi_request &q,void *output,size_
+                         r->disconnect_pending=3;(void)gt_port(r,r->dp.peer_id,0);
+                         gn_forget_profile(r);
+                         gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
++                        if(r->ap_active || r->ap.phase!=GWAP_IDLE){r->ap_active=0;gwap_request_stop(&r->ap);}
+                     }
+                 }}}
+     }
+@@ -1494,7 +1766,9 @@ IOReturn HoujiWiFiUserClient::performRequest(uint32_t selector,IOExternalMethodA
+     if(a->scalarInputCount || a->scalarOutputCount)return kIOReturnBadArgument;
+     if(selector==1 || selector==5 || selector==7) {
+         if(a->structureInputSize || a->structureInputDescriptor || direct_capacity!=1 || !a->structureOutput || a->structureOutputDescriptor)return kIOReturnBadArgument;
+-        *(uint8_t *)a->structureOutput=(selector==1)?1:0;a->structureOutputSize=1;
++        OSString *_bsd_n=getProvider()?OSDynamicCast(OSString,getProvider()->getProperty("BSD Name")):NULL;
++        bool _is_ap_uc=(_bsd_n && strcmp(_bsd_n->getCStringNoCopy(),"ap1")==0);
++        *(uint8_t *)a->structureOutput=(selector==1 && !_is_ap_uc)?1:0;a->structureOutputSize=1;
+         static unsigned gw_caps_log;
+         if(++gw_caps_log<=24){
+             char pname[32];pname[0]=0;proc_selfname(pname,(int)sizeof(pname));
+diff --git a/iokit/Kernel/arm/houji_wifi_ap.h b/iokit/Kernel/arm/houji_wifi_ap.h
+new file mode 100644
+index 0000000..27ec63a
+--- /dev/null
++++ b/iokit/Kernel/arm/houji_wifi_ap.h
+@@ -0,0 +1,1302 @@
++#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * WCN7850 SoftAP (Personal Hotspot) controller for ap1 (vdev_id=1).
++ * Bridges iOS wifid (APPLE80211_IOC_HOST_AP_MODE) and Apple's native
++ * /usr/libexec/hostapd (darwin_hapd) to Qualcomm WCN7850 WMI + DP.
++ * All WMI/DP calls run serialized on the HoujiWiFi device worker under r->lock.
++ */
++#ifndef HOUJI_WIFI_AP_H
++#define HOUJI_WIFI_AP_H
++#include "houji_wifi_wmi.h"
++#include "houji_wifi_dp.h"
++#include "houji_wifi_station.h"
++
++#define GWAP_VDEV_ID 0u
++#define GWAP_MAX_STAS 7u
++#define GWAP_EV_CAP 16u
++#define GWAP_MGMT_TXQ 8u
++
++enum gwap_phase {
++    GWAP_IDLE = 0,
++    GWAP_WAIT_STA_IDLE,
++    GWAP_DEL_STA_WAIT,
++    GWAP_SELF_PEER_WAIT,
++    GWAP_START_WAIT,
++    GWAP_RUNNING,
++    GWAP_STOPPING
++};
++
++enum gwap_sta_state {
++    GWAP_STA_FREE = 0,
++    GWAP_STA_NEED_CREATE,
++    GWAP_STA_MAP_WAIT,
++    GWAP_STA_ASSOC_WAIT,
++    GWAP_STA_ASSOC,
++    GWAP_STA_DELETING
++};
++
++struct gwap_sta {
++    unsigned state;
++    unsigned aid;
++    unsigned dp_slot;
++    unsigned peer_id;
++    unsigned peer_created, peer_mapped, assoc_conf, del_conf;
++    unsigned ht, qos, nss, cap, listen_int;
++    unsigned rate_count;
++    uint8_t rates[16];
++    uint8_t mac[6];
++    uint8_t rsn_len;
++    uint8_t rsn[64];
++    unsigned ptk_dirty, ptk_pending, ptk_confirm, ptk_installed, ptk_cipher, ptk_len, ptk_idx;
++    uint8_t ptk[16];
++    uint64_t ptk_sent_ms;
++    unsigned auth_dirty, auth_req, authorized, probe_auth_sent;
++    unsigned leave_pending, deauth_tx_pending, deauth_reason;
++    uint64_t deadline_ms;
++};
++
++struct gwap_ev {
++    unsigned code;
++    size_t len;
++    uint8_t body[32];
++};
++
++struct gwap_mgmt_slot {
++    unsigned used;
++    uint32_t cookie;
++    uint64_t sent_ms;
++};
++
++struct gwap_mgmt_tx_item {
++    unsigned len;
++    uint8_t frame[320];
++};
++
++struct gwap_state {
++    unsigned requested, stop_requested;
++    unsigned phase, stop_stage;
++    unsigned channel, frequency, wpa2;
++    unsigned ssid_len;
++    uint8_t ssid[32];
++    uint8_t mac[6];
++    unsigned vdev_created, self_peer_created, self_peer_mapped, self_dp_slot, self_peer_id;
++    unsigned vdev_started, vdev_up, start_confirm, stop_confirm, self_del_confirm, vdev_del_confirm, sta_vdev_deleted, ap_mac_id;
++    unsigned seq;
++    uint32_t mgmt_cookie_seq;
++    uint64_t phase_deadline_ms;
++    struct gwap_mgmt_slot mgmt_slots[GWD_AP_MGMT_SLOTS];
++    unsigned mgmt_txq_head, mgmt_txq_count;
++    struct gwap_mgmt_tx_item mgmt_txq[GWAP_MGMT_TXQ];
++    unsigned gtk_valid, gtk_dirty, gtk_pending, gtk_installed, gtk_idx, gtk_len, gtk_cipher;
++    uint8_t gtk[16];
++    struct gwap_sta stas[GWAP_MAX_STAS];
++    unsigned link_pending, link_up, power_ev_pending;
++    unsigned ev_head, ev_count;
++    struct gwap_ev evs[GWAP_EV_CAP];
++    unsigned bcn_tx_count, probe_rx_count, auth_rx_count, assoc_rx_count, data_tx_logged, data_rx_logged;
++    unsigned bcn_tx_status_count,mgmt_rx_count,bcn_dirty;
++    unsigned ap_rsn_len,ap_rsnxe_len;
++    uint8_t ap_rsn[64],ap_rsnxe[18];
++    uint64_t last_stat_ms;
++};
++
++__attribute__((noinline, minsize)) static unsigned gwap_chan_to_freq(unsigned ch) {
++    if(ch>=1u && ch<=13u)return 2407u+ch*5u;
++    if(ch==14u)return 2484u;
++    if(ch>=36u && ch<=177u)return 5000u+ch*5u;
++    return 0u;
++}
++
++static inline unsigned gwap_assoc_count(const struct gwap_state *a,const struct gwap_sta *exclude) {
++    unsigned n=0;
++    for(unsigned i=0;i<GWAP_MAX_STAS;i++)
++        if(&a->stas[i]!=exclude && a->stas[i].state==GWAP_STA_ASSOC)n++;
++    return n;
++}
++
++__attribute__((noinline, minsize)) static void gwap_push_ev(struct gwap_state *a,unsigned code,const void *body,size_t len) {
++    if(!a || len>sizeof(a->evs[0].body))return;
++    if(a->ev_count>=GWAP_EV_CAP) {
++        a->ev_head=(a->ev_head+1u)%GWAP_EV_CAP;
++        a->ev_count--;
++    }
++    unsigned idx=(a->ev_head+a->ev_count)%GWAP_EV_CAP;
++    a->evs[idx].code=code;a->evs[idx].len=len;
++    if(len && body)gwq_copy(a->evs[idx].body,body,len);
++    a->ev_count++;
++}
++
++__attribute__((noinline, minsize)) static int gwap_pop_ev(struct gwap_state *a,struct gwap_ev *out) {
++    if(!a || !out || !a->ev_count)return 0;
++    *out=a->evs[a->ev_head];
++    a->ev_head=(a->ev_head+1u)%GWAP_EV_CAP;
++    a->ev_count--;
++    return 1;
++}
++
++__attribute__((noinline, minsize)) static struct gwap_sta *gwap_find_sta(struct gwap_state *a,const uint8_t mac[6]) {
++    if(!a || !mac)return NULL;
++    for(unsigned i=0;i<GWAP_MAX_STAS;i++)
++        if(a->stas[i].state!=GWAP_STA_FREE && gwd_same(a->stas[i].mac,mac))return &a->stas[i];
++    return NULL;
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_send(struct gww_state *wmi,const struct gww_io *wio,const uint8_t *p,size_t n) {
++    if(!wmi || !wio || !wmi->fw_ready || wmi->error)return GWW_STATE;
++    return gww_send(wmi,wio,wmi->endpoint,p,n);
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_vdev_create(struct gww_state *wmi,const struct gww_io *wio,const uint8_t mac[6]) {
++    uint8_t cmd[88]={0};
++    gwq_w32(cmd,0x5001);gww_tlv(cmd+4,86,44);
++    gwq_w32(cmd+8,GWAP_VDEV_ID);
++    gwq_w32(cmd+12,1u); /* WMI_VDEV_TYPE_AP */
++    gwq_w32(cmd+16,0u); /* subtype NONE */
++    gwq_copy(cmd+20,mac,6);
++    gwq_w32(cmd+28,2u); /* num_cfg_txrx_streams */
++    gwq_w32(cmd+32,wmi->pdev);
++    gwq_w32(cmd+48,0xffu);
++    gww_tlv(cmd+52,18,32);
++    for(unsigned i=0;i<2;i++) {
++        uint8_t *p=cmd+56+i*16;
++        gww_tlv(p,411,12);gwq_w32(p+4,i);gwq_w32(p+8,wmi->chains?wmi->chains:1u);gwq_w32(p+12,wmi->chains?wmi->chains:1u);
++    }
++    return gwap_wmi_send(wmi,wio,cmd,sizeof(cmd));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_vdev_cmd(struct gww_state *wmi,const struct gww_io *wio,unsigned id,unsigned tag) {
++    uint8_t p[12]={0};
++    gwq_w32(p,id);gww_tlv(p+4,tag,4);gwq_w32(p+8,GWAP_VDEV_ID);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_vdev_set_param(struct gww_state *wmi,const struct gww_io *wio,unsigned param,unsigned val) {
++    uint8_t p[20]={0};
++    gwq_w32(p,0x5008);gww_tlv(p+4,95,12);
++    gwq_w32(p+8,GWAP_VDEV_ID);gwq_w32(p+12,param);gwq_w32(p+16,val);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_recreate_sta_vdev(struct gww_state *wmi,const struct gww_io *wio) {
++    uint8_t cmd[88]={0};
++    gwq_w32(cmd,0x5001);gww_tlv(cmd+4,86,44);
++    gwq_w32(cmd+8,0u);
++    gwq_w32(cmd+12,2u); /* WMI_VDEV_TYPE_STA */
++    gwq_copy(cmd+20,wmi->mac,6);
++    gwq_w32(cmd+28,2u);
++    gwq_w32(cmd+32,wmi->pdev);
++    gwq_w32(cmd+48,0xffu);
++    gww_tlv(cmd+52,18,32);
++    for(unsigned i=0;i<2;i++) {
++        uint8_t *p=cmd+56+i*16;
++        gww_tlv(p,411,12);gwq_w32(p+4,i);gwq_w32(p+8,wmi->chains?wmi->chains:1u);gwq_w32(p+12,wmi->chains?wmi->chains:1u);
++    }
++    int e=gwap_wmi_send(wmi,wio,cmd,sizeof(cmd));
++    if(e)return e;
++    (void)gwap_wmi_vdev_set_param(wmi,wio,0x30u,2u);
++    (void)gwap_wmi_vdev_set_param(wmi,wio,0x5bu,2u);
++    return 0;
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_pdev_set_param(struct gww_state *wmi,const struct gww_io *wio,unsigned param,unsigned val) {
++    uint8_t p[20]={0};
++    gwq_w32(p,0x4003);gww_tlv(p+4,82,12);
++    gwq_w32(p+8,wmi->pdev);gwq_w32(p+12,param);gwq_w32(p+16,val);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_peer_create(struct gww_state *wmi,const struct gww_io *wio,const uint8_t mac[6]) {
++    uint8_t p[24]={0};
++    gwq_w32(p,0x6001);gww_tlv(p+4,97,16);
++    gwq_w32(p+8,GWAP_VDEV_ID);gwq_copy(p+12,mac,6);gwq_w32(p+20,0u);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_peer_delete(struct gww_state *wmi,const struct gww_io *wio,const uint8_t mac[6]) {
++    uint8_t p[20]={0};
++    gwq_w32(p,0x6002);gww_tlv(p+4,98,12);
++    gwq_w32(p+8,GWAP_VDEV_ID);gwq_copy(p+12,mac,6);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_peer_set_param(struct gww_state *wmi,const struct gww_io *wio,const uint8_t mac[6],unsigned param,unsigned val) {
++    uint8_t p[28]={0};
++    gwq_w32(p,0x6004);gww_tlv(p+4,100,20);
++    gwq_w32(p+8,GWAP_VDEV_ID);gwq_copy(p+12,mac,6);
++    gwq_w32(p+20,param);gwq_w32(p+24,val);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_peer_reo(struct gww_state *wmi,const struct gww_io *wio,const uint8_t mac[6],unsigned tid,uint64_t iova) {
++    uint8_t p[44]={0};
++    gwq_w32(p,0x6013);gww_tlv(p+4,549,36);
++    gwq_w32(p+8,GWAP_VDEV_ID);gwq_copy(p+12,mac,6);
++    gwq_w32(p+20,tid);gwq_w32(p+24,(uint32_t)iova);gwq_w32(p+28,(uint32_t)(iova>>32));
++    gwq_w32(p+32,tid);gwq_w32(p+36,1u);gwq_w32(p+40,1u);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_vdev_start(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio) {
++    struct gwt_channel ch={40,40,0};
++    (void)gwt_channel_allowed(wmi,a->frequency,&ch);
++    uint8_t p[152]={0};
++    gwq_w32(p,0x5003);gww_tlv(p+4,88,112);
++    uint8_t *c=p+4;
++    gwq_w32(c+4,GWAP_VDEV_ID);
++    gwq_w32(c+12,100u); /* beacon_interval */
++    gwq_w32(c+16,1u);   /* dtim_period */
++    gwq_w32(c+20,0u);   /* flags: match working STA */
++    gwq_w32(c+24,a->ssid_len);
++    if(a->ssid_len)gwq_copy(c+28,a->ssid,a->ssid_len);
++    gwq_w32(c+60,0u);   /* bcn_tx_rate=0 (auto; BEACON_RATE sets hw_rate) */
++    gwq_w32(c+64,ch.max_power?ch.max_power:40u);
++    unsigned streams=(wmi->chains>=2u)?2u:1u;
++    gwq_w32(c+76,streams);gwq_w32(c+80,streams);
++    gwq_w32(c+100,1u); /* WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP */
++    gwq_w32(c+112,0xffffffffu);
++    c=p+120;gww_tlv(c,80,24);
++    unsigned phymode=(a->frequency<3000u)?5u:4u; /* 11NG_HT20 / 11NA_HT20 */
++    gwq_w32(c+4,a->frequency);gwq_w32(c+8,a->frequency);
++    unsigned cinfo=(phymode&0x3fu)|(1u<<11); /* allow_ht */
++    gwq_w32(c+16,cinfo);
++    unsigned txp=ch.max_power?ch.max_power:40u;
++    unsigned regp=ch.max_reg_power?ch.max_reg_power:txp;
++    gwq_w32(c+20,(txp<<8)|(regp<<16));
++    gwq_w32(c+24,ch.max_antenna_gain|(txp<<8));
++    gww_tlv(p+148,18,0);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_vdev_up(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio) {
++    uint8_t p[40]={0};
++    gwq_w32(p,0x5005);gww_tlv(p+4,92,32);
++    gwq_w32(p+8,GWAP_VDEV_ID);
++    gwq_w32(p+12,0u); /* aid=0 for AP */
++    gwq_copy(p+16,a->mac,6);
++    return gwap_wmi_send(wmi,wio,p,sizeof(p));
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_install_key(struct gww_state *wmi,const struct gww_io *wio,
++    const uint8_t peer_mac[6],unsigned key_idx,unsigned pairwise,unsigned cipher,const uint8_t *key_data,unsigned key_len) {
++    uint8_t p[128]={0};
++    unsigned aligned=(key_len+3u)&~3u;
++    if(aligned>16u)return GWW_ARGUMENT;
++    gwq_w32(p,0x5009);gww_tlv(p+4,96,100);
++    gwq_w32(p+8,GWAP_VDEV_ID);
++    gwq_copy(p+12,peer_mac,6);
++    gwq_w32(p+20,key_idx);
++    gwq_w32(p+24,pairwise?0u:1u); /* WMI_KEY_PAIRWISE=0, WMI_KEY_GROUP=1 */
++    gwq_w32(p+28,cipher);         /* WMI_CIPHER_AES_CCM=4, NONE=0 */
++    gwq_w64(p+32,0ULL);           /* rsc=0 */
++    gwq_w32(p+88,key_len);
++    gww_tlv(p+108,17,aligned);
++    if(key_len && key_data)gwq_copy(p+112,key_data,key_len);
++    int e=gwap_wmi_send(wmi,wio,p,112u+aligned);
++    for(size_t i=0;i<sizeof(p);i++)p[i]=0;
++    return e;
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_peer_assoc(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,const struct gwap_sta *sta) {
++    uint8_t p[384]={0};
++    gwq_w32(p,0x6005);gww_tlv(p+4,101,244);
++    uint8_t *c=p+4;
++    unsigned pflags=1u|(a->wpa2?4u:0u); /* WMI_PEER_AUTH | [WMI_PEER_NEED_PTK_4_WAY] */
++    if(sta->qos || sta->ht)pflags|=0x00000002u; /* WMI_PEER_QOS */
++    if(sta->ht)pflags|=0x00001000u;            /* WMI_PEER_HT */
++    unsigned nss=sta->ht?(sta->nss?sta->nss:1u):1u;
++    if(nss>(wmi->chains?wmi->chains:1u))nss=wmi->chains?wmi->chains:1u;
++    unsigned ht_rates=sta->ht?(nss*8u):0u;
++    unsigned phymode=(a->frequency<3000u)?(sta->ht?5u:1u):(sta->ht?4u:0u);
++    uint8_t clean_rates[16];unsigned rcnt=0u;
++    static const uint8_t def_2g[12]={0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c};
++    static const uint8_t def_5g[8]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
++    for(unsigned i=0;i<sta->rate_count && rcnt<16u;i++){
++        uint8_t rv=sta->rates[i]&0x7fu;
++        if(rv>=2u && rv<=0x6cu)clean_rates[rcnt++]=rv;
++    }
++    if(!rcnt){
++        const uint8_t *dr=(a->frequency<3000u)?def_2g:def_5g;
++        rcnt=(a->frequency<3000u)?12u:8u;
++        for(unsigned i=0;i<rcnt;i++)clean_rates[i]=dr[i]&0x7fu;
++    }
++    const uint8_t *rates=clean_rates;
++    gwq_copy(c+4,sta->mac,6);
++    gwq_w32(c+12,GWAP_VDEV_ID);
++    gwq_w32(c+16,1u); /* peer_new_assoc */
++    gwq_w32(c+20,sta->aid);
++    gwq_w32(c+24,pflags);
++    gwq_w32(c+28,sta->cap?sta->cap:0x0431u);
++    gwq_w32(c+32,sta->listen_int?sta->listen_int:1u);
++    if(sta->ht){
++        unsigned rcaps=0x08u|0x04u|((nss>=2u)?0x01u:0u); /* HT | SGI | [DS] */
++        gwq_w32(c+36,0x002cu); /* SGI20 + SMPS_DISABLED (no LDPC mismatch) */
++        gwq_w32(c+40,65535u);  /* peer_max_mpdu: (1<<(13+3))-1 */
++        gwq_w32(c+44,4u);      /* peer_mpdu_density */
++        gwq_w32(c+48,rcaps);   /* peer_rate_caps */
++    } else {
++        gwq_w32(c+40,2304u);
++    }
++    gwq_w32(c+52,nss);
++    gwq_w32(c+60,phymode);
++    gwq_w32(c+72,rcnt);
++    gwq_w32(c+76,ht_rates);
++    gwq_w32(c+180,0xffffffffu);
++    size_t aligned=(rcnt+3u)&~3u,at=252u;
++    gww_tlv(p+at,17,(unsigned)aligned);at+=4u;
++    for(unsigned i=0;i<rcnt;i++)p[at+i]=rates[i]&0x7fu;
++    at+=aligned;
++    size_t ht_aligned=(ht_rates+3u)&~3u;
++    gww_tlv(p+at,17,(unsigned)ht_aligned);at+=4u;
++    for(unsigned i=0;i<ht_rates;i++)p[at+i]=(uint8_t)i;
++    at+=ht_aligned;
++    gww_tlv(p+at,102,20);at+=24u;
++    for(unsigned i=0;i<4;i++){gww_tlv(p+at,18,0);at+=4u;}
++    return gwap_wmi_send(wmi,wio,p,at);
++}
++
++__attribute__((noinline, minsize)) static size_t gwap_build_bcn_or_prb(const struct gwap_state *a,const struct gww_state *wmi,
++    uint8_t *out,size_t cap,int is_beacon,const uint8_t *dst_mac,unsigned seq,unsigned *tim_offset_out) {
++    if(!a || !out || cap<256u)return 0u;
++    for(size_t i=0;i<36u;i++)out[i]=0;
++    out[0]=is_beacon?0x80u:0x50u;
++    static const uint8_t bcast[6]={255,255,255,255,255,255};
++    gwq_copy(out+4,is_beacon?bcast:dst_mac,6);
++    gwq_copy(out+10,a->mac,6);
++    gwq_copy(out+16,a->mac,6);
++    gwq_w16(out+22,is_beacon?0u:(uint16_t)((seq&0xfffu)<<4));
++    gwq_w16(out+32,100u);
++    uint16_t capinfo=(a->frequency<3000u)?0x0421u:0x0001u;
++    if(a->wpa2)capinfo|=0x0010u;
++    gwq_w16(out+34,capinfo);
++    size_t at=36u;
++    /* SSID */
++    out[at++]=0u;out[at++]=(uint8_t)a->ssid_len;
++    if(a->ssid_len){gwq_copy(out+at,a->ssid,a->ssid_len);at+=a->ssid_len;}
++    /* Supported Rates */
++    if(a->frequency<3000u) {
++        static const uint8_t sr[8]={0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24};
++        out[at++]=1u;out[at++]=8u;gwq_copy(out+at,sr,8u);at+=8u;
++        out[at++]=3u;out[at++]=1u;out[at++]=(uint8_t)a->channel;
++    } else {
++        static const uint8_t sr5[8]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
++        out[at++]=1u;out[at++]=8u;gwq_copy(out+at,sr5,8u);at+=8u;
++    }
++    /* TIM IE (Beacon only) */
++    if(is_beacon) {
++        if(tim_offset_out)*tim_offset_out=(unsigned)at;
++        out[at++]=5u;out[at++]=4u;out[at++]=0u;out[at++]=1u;out[at++]=0u;out[at++]=0u;
++    }
++    /* Country */
++    out[at++]=7u;out[at++]=6u;out[at++]='C';out[at++]='N';out[at++]=' ';
++    out[at++]=(a->frequency<3000u)?1u:((a->channel>=149u)?149u:36u);out[at++]=(a->frequency<3000u)?13u:((a->channel>=149u)?5u:4u);out[at++]=20u;
++    /* ERP & Extended Supported Rates (2.4 GHz) */
++    if(a->frequency<3000u) {
++        out[at++]=42u;out[at++]=1u;out[at++]=0u;
++        static const uint8_t er[4]={0x30,0x48,0x60,0x6c};
++        out[at++]=50u;out[at++]=4u;gwq_copy(out+at,er,4u);at+=4u;
++    }
++    /* RSN IE (+ optional RSNXE): mirror hostapd's exact RSN IE from GWI_AP_IE_LIST so M3 matches Beacon/ProbeResp */
++    if(a->wpa2) {
++        if(a->ap_rsn_len>=20u && a->ap_rsn_len<=sizeof(a->ap_rsn) && at+a->ap_rsn_len+a->ap_rsnxe_len+96u<=cap) {
++            gwq_copy(out+at,a->ap_rsn,a->ap_rsn_len);at+=a->ap_rsn_len;
++            if(a->ap_rsnxe_len>=3u && a->ap_rsnxe_len<=sizeof(a->ap_rsnxe)) {
++                gwq_copy(out+at,a->ap_rsnxe,a->ap_rsnxe_len);at+=a->ap_rsnxe_len;
++            }
++        } else {
++            static const uint8_t rsn[22]={
++                48u,20u, 1u,0u,
++                0x00u,0x0fu,0xacu,0x04u,
++                1u,0u, 0x00u,0x0fu,0xacu,0x04u,
++                1u,0u, 0x00u,0x0fu,0xacu,0x02u,
++                0x0cu,0x00u
++            };
++            gwq_copy(out+at,rsn,sizeof(rsn));at+=sizeof(rsn);
++        }
++    }
++    /* HT Capabilities */
++    {
++        uint8_t htc[26]={0};
++        gwq_w16(htc,0x002du);
++        htc[2]=0x1bu;
++        htc[3]=0xffu;
++        if(wmi && wmi->chains>=2u)htc[4]=0xffu;
++        out[at++]=45u;out[at++]=26u;gwq_copy(out+at,htc,26u);at+=26u;
++    }
++    /* HT Operation */
++    {
++        uint8_t hto[22]={0};
++        hto[0]=(uint8_t)a->channel;
++        out[at++]=61u;out[at++]=22u;gwq_copy(out+at,hto,22u);at+=22u;
++    }
++    /* WMM Parameter Element */
++    {
++        static const uint8_t wmm[26]={
++            221u,24u, 0x00u,0x50u,0xf2u,0x02u,0x01u,0x01u, 0x00u,0x00u,
++            0x03u,0xa4u,0x00u,0x00u,
++            0x27u,0xa4u,0x00u,0x00u,
++            0x42u,0x43u,0x5eu,0x00u,
++            0x62u,0x32u,0x2fu,0x00u
++        };
++        gwq_copy(out+at,wmm,sizeof(wmm));at+=sizeof(wmm);
++    }
++    return at;
++}
++
++__attribute__((noinline, minsize)) static int gwap_wmi_bcn_tmpl(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio) {
++    uint8_t bcn[512];unsigned tim_off=0;
++    size_t blen=gwap_build_bcn_or_prb(a,wmi,bcn,sizeof(bcn),1,NULL,0,&tim_off);
++    if(!blen || blen>440u)return GWW_ARGUMENT;
++    size_t aligned=(blen+3u)&~3u;
++    uint8_t p[640]={0};
++    gwq_w32(p,0x7003);   /* WMI_BCN_TMPL_CMDID */
++    gww_tlv(p+4,103,52); /* WMI_TAG_BCN_TMPL_CMD */
++    gwq_w32(p+8,GWAP_VDEV_ID);
++    gwq_w32(p+12,tim_off);
++    gwq_w32(p+16,(uint32_t)blen);
++    gww_tlv(p+60,105,8); /* WMI_TAG_BCN_PRB_INFO */
++    gww_tlv(p+72,17,(unsigned)aligned);
++    gwq_copy(p+76,bcn,blen);
++    a->bcn_tx_count++;
++    return gwap_wmi_send(wmi,wio,p,76u+aligned);
++}
++
++__attribute__((noinline, minsize)) static int gwap_mgmt_send(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,const uint8_t *frame,size_t bytes) {
++    if(!a || !wmi || !wio || !dp || !dio || !frame || bytes<24u || bytes>GWD_AP_MGMT_SLOT_BYTES)return GWW_ARGUMENT;
++    if(!dp->active || !dio->memory)return GWW_STATE;
++    uint64_t now=wio->now_ms(wio->context);
++    unsigned slot=GWD_AP_MGMT_SLOTS;
++    for(unsigned i=0;i<GWD_AP_MGMT_SLOTS;i++) {
++        if(a->mgmt_slots[i].used && now>=a->mgmt_slots[i].sent_ms+2000ULL)a->mgmt_slots[i].used=0;
++        if(!a->mgmt_slots[i].used && slot==GWD_AP_MGMT_SLOTS)slot=i;
++    }
++    if(slot==GWD_AP_MGMT_SLOTS)return GWW_BUSY;
++    uint32_t cookie=0x80000000u|(((frame[0]&0x0cu)==0x08u)?0x40000000u:0u)|((++a->mgmt_cookie_seq)&0x3fffffffu);
++    if(cookie==0x80000000u)cookie=0x80000001u;
++    size_t off=GWD_AP_MGMT+(size_t)slot*GWD_AP_MGMT_SLOT_BYTES;
++    gwq_copy(dio->memory+off,frame,bytes);
++    dio->sync(dio->context,off,bytes,1);
++    uint64_t iova=dio->dma+off;
++    uint8_t p[108]={0};
++    unsigned prefix=bytes>64u?64u:(unsigned)bytes;
++    gwq_w32(p,0x7008); /* WMI_MGMT_TX_SEND_CMDID */
++    gww_tlv(p+4,422,32);
++    gwq_w32(p+8,GWAP_VDEV_ID);
++    gwq_w32(p+12,cookie);
++    gwq_w32(p+16,0u);
++    gwq_w32(p+20,(uint32_t)iova);
++    gwq_w32(p+24,(uint32_t)(iova>>32));
++    gwq_w32(p+28,(uint32_t)bytes);
++    gwq_w32(p+32,prefix);
++    gww_tlv(p+40,17,prefix);
++    gwq_copy(p+44,frame,prefix);
++    a->mgmt_slots[slot].used=1;
++    a->mgmt_slots[slot].cookie=cookie;
++    a->mgmt_slots[slot].sent_ms=now;
++    int e=gwap_wmi_send(wmi,wio,p,44u+((prefix+3u)&~3u));
++    if(e)a->mgmt_slots[slot].used=0;
++    return e;
++}
++
++/* Defer AP mgmt TX out of CE RX callbacks (gwap_event -> gwap_handle_mgmt_rx):
++ * calling gww_send() inside gwc_poll() can invoke io->pump() -> recursive gwc_poll()
++ * on an unretired RX descriptor, causing stack overflow. Drain in gwap_tick() instead. */
++__attribute__((noinline, minsize)) static void gwap_queue_mgmt_tx(struct gwap_state *a,const uint8_t *frame,size_t bytes,int priority) {
++    if(!a || !frame || bytes<24u || bytes>sizeof(a->mgmt_txq[0].frame))return;
++    if(!priority && a->mgmt_txq_count>=4u)return; /* reserve slots for Auth/Assoc */
++    if(a->mgmt_txq_count>=GWAP_MGMT_TXQ)return;
++    unsigned idx=(a->mgmt_txq_head+a->mgmt_txq_count)%GWAP_MGMT_TXQ;
++    a->mgmt_txq[idx].len=(unsigned)bytes;
++    gwq_copy(a->mgmt_txq[idx].frame,frame,bytes);
++    a->mgmt_txq_count++;
++}
++
++__attribute__((noinline, minsize)) static void gwap_send_auth_resp(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,const uint8_t dst[6],uint16_t status) {
++    (void)wmi;(void)wio;(void)dp;(void)dio;
++    uint8_t f[30]={0};
++    f[0]=0xb0u;
++    gwq_copy(f+4,dst,6);gwq_copy(f+10,a->mac,6);gwq_copy(f+16,a->mac,6);
++    gwq_w16(f+22,(uint16_t)((a->seq++&0xfffu)<<4));
++    gwq_w16(f+24,0u); /* Open System */
++    gwq_w16(f+26,2u); /* Seq 2 */
++    gwq_w16(f+28,status);
++    gwap_queue_mgmt_tx(a,f,sizeof(f),1);
++}
++
++__attribute__((noinline, minsize)) static void gwap_send_assoc_resp(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,const uint8_t dst[6],int reassoc,uint16_t status,uint16_t aid) {
++    uint8_t f[192]={0};
++    f[0]=reassoc?0x30u:0x10u;
++    gwq_copy(f+4,dst,6);gwq_copy(f+10,a->mac,6);gwq_copy(f+16,a->mac,6);
++    gwq_w16(f+22,(uint16_t)((a->seq++&0xfffu)<<4));
++    uint16_t capinfo=(a->frequency<3000u)?0x0421u:0x0001u;
++    if(a->wpa2)capinfo|=0x0010u;
++    gwq_w16(f+24,capinfo);
++    gwq_w16(f+26,status);
++    gwq_w16(f+28,(uint16_t)(0xc000u|(aid&0x3fffu)));
++    size_t at=30u;
++    if(a->frequency<3000u) {
++        static const uint8_t sr[8]={0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24};
++        f[at++]=1u;f[at++]=8u;gwq_copy(f+at,sr,8u);at+=8u;
++        static const uint8_t er[4]={0x30,0x48,0x60,0x6c};
++        f[at++]=50u;f[at++]=4u;gwq_copy(f+at,er,4u);at+=4u;
++    } else {
++        static const uint8_t sr5[8]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
++        f[at++]=1u;f[at++]=8u;gwq_copy(f+at,sr5,8u);at+=8u;
++    }
++    {
++        uint8_t htc[26]={0};gwq_w16(htc,0x002du);htc[2]=0x1bu;htc[3]=0xffu;
++        if(wmi && wmi->chains>=2u)htc[4]=0xffu;
++        f[at++]=45u;f[at++]=26u;gwq_copy(f+at,htc,26u);at+=26u;
++    }
++    {
++        uint8_t hto[22]={0};hto[0]=(uint8_t)a->channel;
++        f[at++]=61u;f[at++]=22u;gwq_copy(f+at,hto,22u);at+=22u;
++    }
++    {
++        static const uint8_t wmm[26]={
++            221u,24u, 0x00u,0x50u,0xf2u,0x02u,0x01u,0x01u, 0x00u,0x00u,
++            0x03u,0xa4u,0x00u,0x00u, 0x27u,0xa4u,0x00u,0x00u,
++            0x42u,0x43u,0x5eu,0x00u, 0x62u,0x32u,0x2fu,0x00u
++        };
++        gwq_copy(f+at,wmm,sizeof(wmm));at+=sizeof(wmm);
++    }
++    (void)wio;(void)dp;(void)dio;
++    gwap_queue_mgmt_tx(a,f,at,1);
++}
++
++__attribute__((noinline, minsize)) static void gwap_send_deauth(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,const uint8_t dst[6],uint16_t reason) {
++    uint8_t f[26]={0};
++    f[0]=0xc0u;
++    gwq_copy(f+4,dst,6);gwq_copy(f+10,a->mac,6);gwq_copy(f+16,a->mac,6);
++    gwq_w16(f+22,(uint16_t)((a->seq++&0xfffu)<<4));
++    gwq_w16(f+24,reason?reason:3u);
++    (void)gwap_mgmt_send(a,wmi,wio,dp,dio,f,sizeof(f));
++}
++
++__attribute__((noinline, minsize)) static void gwap_handle_mgmt_rx(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,const uint8_t *f,size_t n) {
++    if(!a || a->phase!=GWAP_RUNNING || !f || n<24u)return;
++    if((f[0]&0x0cu)!=0u)return;
++    unsigned subtype=f[0]&0xf0u;
++    const uint8_t *da=f+4,*sa=f+10,*bssid=f+16;
++    static const uint8_t bcast[6]={255,255,255,255,255,255};
++    if(gwd_same(sa,a->mac))return;
++
++    if(subtype==0x40u) { /* ProbeReq */
++        if(!gwd_same(da,bcast) && !gwd_same(da,a->mac))return;
++        int match=0;
++        for(size_t at=24u;at+2u<=n;) {
++            unsigned id=f[at],len=f[at+1u];
++            if(at+2u+len>n)break;
++            if(id==0u) {
++                if(len==0u || (len==a->ssid_len && gww_same_bytes(f+at+2u,a->ssid,len)))match=1;
++                break;
++            }
++            at+=2u+len;
++        }
++        if(!match)return;
++        a->probe_rx_count++;
++        uint8_t prb[320];
++        size_t plen=gwap_build_bcn_or_prb(a,wmi,prb,sizeof(prb),0,sa,a->seq++,NULL);
++        if(plen)gwap_queue_mgmt_tx(a,prb,plen,0);
++        return;
++    }
++
++    if(!gwd_same(da,a->mac) || !gwd_same(bssid,a->mac))return;
++
++    if(subtype==0xb0u) { /* Auth */
++        if(n<30u)return;
++        unsigned alg=gwq_u16(f+24),seq=gwq_u16(f+26);
++        a->auth_rx_count++;
++        ((void)0);
++        if(alg!=0u) {
++            gwap_send_auth_resp(a,wmi,wio,dp,dio,sa,13u);
++            return;
++        }
++        if(seq==1u)gwap_send_auth_resp(a,wmi,wio,dp,dio,sa,0u);
++        return;
++    }
++
++    if(subtype==0x00u || subtype==0x20u) { /* AssocReq / ReassocReq */
++        int reassoc=(subtype==0x20u);
++        size_t ie_off=reassoc?34u:28u;
++        if(n<ie_off)return;
++        unsigned cap=gwq_u16(f+24),li=gwq_u16(f+26);
++        int ssid_ok=0,ht=0,qos=0;unsigned nss=1u;
++        uint8_t rates[16]={0};unsigned rcnt=0;
++        uint8_t rsn[64]={0};unsigned rsn_len=0;
++        for(size_t at=ie_off;at+2u<=n;) {
++            unsigned id=f[at],len=f[at+1u];
++            if(at+2u+len>n)break;
++            const uint8_t *v=f+at+2u;
++            if(id==0u) {
++                if(len==a->ssid_len && gww_same_bytes(v,a->ssid,len))ssid_ok=1;
++            } else if(id==1u || id==50u) {
++                for(unsigned j=0;j<len && rcnt<16u;j++)rates[rcnt++]=v[j];
++            } else if(id==45u && len>=26u) {
++                ht=1;qos=1;nss=(v[4]!=0u)?2u:1u;
++            } else if(id==48u && len+2u<=sizeof(rsn)) {
++                gwq_copy(rsn,f+at,len+2u);rsn_len=len+2u;
++            } else if(id==221u && len>=7u && v[0]==0x00u && v[1]==0x50u && v[2]==0xf2u && v[3]==0x02u) {
++                qos=1;
++            }
++            at+=2u+len;
++        }
++        a->assoc_rx_count++;
++        ((void)0);
++        if(!ssid_ok || (a->wpa2 && !rsn_len)) {
++            gwap_send_assoc_resp(a,wmi,wio,dp,dio,sa,reassoc,a->wpa2&&!rsn_len?40u:1u,0u);
++            return;
++        }
++        struct gwap_sta *sta=gwap_find_sta(a,sa);
++        if(sta && sta->state==GWAP_STA_DELETING) {
++            gwap_send_assoc_resp(a,wmi,wio,dp,dio,sa,reassoc,30u,0u);
++            return;
++        }
++        if(sta) {
++            unsigned had_ptk=(sta->ptk_installed || sta->ptk_pending)?1u:0u;
++            unsigned had_auth=sta->authorized?1u:0u;
++            sta->rsn_len=(uint8_t)rsn_len;
++            if(rsn_len)gwq_copy(sta->rsn,rsn,rsn_len);
++            sta->ht=ht;sta->qos=qos;sta->nss=nss;sta->cap=cap;sta->listen_int=li;
++            sta->rate_count=rcnt;if(rcnt)gwq_copy(sta->rates,rates,rcnt);
++            sta->ptk_dirty=sta->ptk_pending=sta->ptk_confirm=sta->ptk_installed=0;
++            sta->ptk_cipher=0;sta->ptk_len=0;
++            sta->auth_dirty=sta->auth_req=sta->authorized=0;
++            struct gwd_ap_peer *dp_p=gwd_ap_find_mac(dp,sa);
++            if(dp_p){dp_p->authorized=0;dp_p->ptk_valid=0;gwd_zero(dp_p->pn,sizeof(dp_p->pn));}
++            if(had_ptk)(void)gwap_wmi_install_key(wmi,wio,sta->mac,0u,1u,0u,NULL,0u);
++            if(had_auth)(void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,3u,0u);
++            ((void)0);
++            gwap_send_assoc_resp(a,wmi,wio,dp,dio,sa,reassoc,0u,(uint16_t)sta->aid);
++            if(sta->state==GWAP_STA_ASSOC) {
++                uint8_t evb[20]={0};gwq_copy(evb,sta->mac,6);
++                evb[8]=(uint8_t)gwap_assoc_count(a,NULL);
++                gwap_push_ev(a,12u,evb,sizeof(evb));
++            }
++            return;
++        }
++        unsigned free_i=GWAP_MAX_STAS;
++        for(unsigned i=0;i<GWAP_MAX_STAS;i++)if(a->stas[i].state==GWAP_STA_FREE){free_i=i;break;}
++        if(free_i==GWAP_MAX_STAS) {
++            gwap_send_assoc_resp(a,wmi,wio,dp,dio,sa,reassoc,17u,0u);
++            return;
++        }
++        sta=&a->stas[free_i];
++        gwd_zero(sta,sizeof(*sta));
++        sta->state=GWAP_STA_NEED_CREATE;
++        sta->aid=free_i+1u;
++        gwq_copy(sta->mac,sa,6);
++        sta->cap=cap;sta->listen_int=li;sta->ht=ht;sta->qos=qos;sta->nss=nss;
++        sta->rate_count=rcnt;if(rcnt)gwq_copy(sta->rates,rates,rcnt);
++        sta->rsn_len=(uint8_t)rsn_len;if(rsn_len)gwq_copy(sta->rsn,rsn,rsn_len);
++        sta->deadline_ms=wio->now_ms(wio->context)+5000ULL;
++        gwap_send_assoc_resp(a,wmi,wio,dp,dio,sa,reassoc,0u,(uint16_t)sta->aid);
++        return;
++    }
++
++    if(subtype==0xa0u || subtype==0xc0u) { /* Disassoc / Deauth */
++        unsigned reason=(n>=26u)?gwq_u16(f+24):3u;
++        ((void)0);
++        struct gwap_sta *sta=gwap_find_sta(a,sa);
++        if(sta && sta->state!=GWAP_STA_DELETING)sta->leave_pending=1;
++    }
++}
++
++__attribute__((noinline, minsize)) static void gwap_event(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,unsigned event,const uint8_t *p,size_t n) {
++    if(!a || !p)return;
++    size_t z=0;const uint8_t *v=NULL;
++    if(a->phase!=GWAP_IDLE && event!=0x7001 && event!=0x7004 && event!=0x7006 && event!=0x3001 && event!=0x5001 && event!=0x5002 && event!=0x5003 && event!=0x6006 && event!=0x6007) {
++        ((void)0);
++    }
++    if(event==0x7006) {
++        v=gww_field(p,n,423,&z);
++        if(!v || z<12u)return;
++        uint32_t cookie=gwq_u32(v);
++        if(!(cookie&0x80000000u))return;
++        unsigned status=gwq_u32(v+4);
++        for(unsigned i=0;i<GWD_AP_MGMT_SLOTS;i++) {
++            if(a->mgmt_slots[i].used && a->mgmt_slots[i].cookie==cookie) {
++                a->mgmt_slots[i].used=0;
++                if(status || (cookie&0x40000000u))((void)0);
++                break;
++            }
++        }
++    } else if(event==0x7004 && a->phase==GWAP_RUNNING) {
++        a->bcn_tx_status_count++;
++        if(a->bcn_tx_status_count<=3u) {
++            v=gww_field(p,n,437,&z);
++            ((void)0);
++        }
++    } else if(event==0x7001 && a->phase==GWAP_RUNNING) {
++        v=gww_field(p,n,44,&z);if(!v || z<68u)return;
++        unsigned bytes=gwq_u32(v+16),status=gwq_u32(v+20);
++        const uint8_t *frame=gww_field(p,n,17,&z);
++        if(!frame || bytes>z || status)return;
++        a->mgmt_rx_count++;
++        if(a->mgmt_rx_count<=6u && bytes>=24u) {
++            ((void)0);
++        }
++        gwap_handle_mgmt_rx(a,wmi,wio,dp,dio,frame,bytes);
++    } else if(event==0x5001) {
++        v=gww_field(p,n,40,&z);if(!v || z<16u)return;
++        if(gwq_u32(v)!=GWAP_VDEV_ID)return;
++        unsigned st=gwq_u32(v+12);
++        unsigned mac_id=(z>=28u)?gwq_u32(v+24):0u;
++        ((void)0);
++        if(!st && a->phase==GWAP_START_WAIT){a->ap_mac_id=mac_id;a->start_confirm=1;}
++        else if(st)a->stop_requested=1;
++    } else if(event==0x5006) {
++        unsigned dv=(n>=8u)?gwq_u32(p+4):GWAP_VDEV_ID;
++        if(dv!=GWAP_VDEV_ID)return;
++        ((void)0);
++        a->vdev_del_confirm=1;
++    } else if(event==0x5002) {
++        v=gww_field(p,n,41,&z);if(!v || z<4u)return;
++        if(gwq_u32(v)!=GWAP_VDEV_ID)return;
++        ((void)0);
++        a->stop_confirm=1;
++    } else if(event==0x5003) {
++        v=gww_field(p,n,42,&z);if(!v || z<24u)return;
++        if(gwq_u32(v)!=GWAP_VDEV_ID)return;
++        const uint8_t *kmac=v+4;
++        unsigned kidx=gwq_u32(v+12),kflags=gwq_u32(v+16),st=gwq_u32(v+20);
++        ((void)0);
++        if(gwd_same(kmac,a->mac)) {
++            a->gtk_pending=0;if(!st)a->gtk_installed=(a->gtk_cipher!=0u && a->gtk_len==16u)?1u:0u;
++        } else {
++            struct gwap_sta *sta=gwap_find_sta(a,kmac);
++            if(sta){sta->ptk_pending=0;if(!st){sta->ptk_confirm=1;sta->ptk_installed=(sta->ptk_cipher!=0u && sta->ptk_len==16u)?1u:0u;}}
++        }
++    } else if(event==0x6006) {
++        v=gww_field(p,n,434,&z);if(!v || z<12u)return;
++        if(gwq_u32(v)!=GWAP_VDEV_ID)return;
++        struct gwap_sta *sta=gwap_find_sta(a,v+4);
++        if(sta){sta->assoc_conf=1;((void)0);}
++    } else if(event==0x6007) {
++        v=gww_field(p,n,451,&z);if(!v || z<12u)return;
++        if(gwq_u32(v)!=GWAP_VDEV_ID)return;
++        if(gwd_same(v+4,a->mac))a->self_del_confirm=1;
++        else {
++            struct gwap_sta *sta=gwap_find_sta(a,v+4);
++            if(sta)sta->del_conf=1;
++        }
++    }
++}
++
++__attribute__((noinline, minsize)) static void gwap_peer_map(struct gwap_state *a,unsigned vdev,const uint8_t *mac,unsigned peer_id,unsigned mapped) {
++    if(!a || vdev!=GWAP_VDEV_ID || !mac)return;
++    if(gwd_same(mac,a->mac)) {
++        a->self_peer_mapped=mapped?1u:0u;
++        if(mapped)a->self_peer_id=peer_id;
++        ((void)0);
++        return;
++    }
++    struct gwap_sta *sta=gwap_find_sta(a,mac);
++    if(!sta)return;
++    sta->peer_mapped=mapped?1u:0u;
++    if(mapped)sta->peer_id=peer_id;
++    ((void)0);
++}
++
++__attribute__((noinline, minsize)) static void gwap_request_start(struct gwap_state *a,const uint8_t ap_mac[6],
++    unsigned channel,const uint8_t *ssid,unsigned ssid_len,unsigned wpa2) {
++    if(!a)return;
++    if(ssid_len>32u)ssid_len=32u;
++    if(!ssid_len){ssid=(const uint8_t *)"iPhone";ssid_len=6u;}
++    unsigned freq=gwap_chan_to_freq(channel);
++    if(!freq){channel=1u;freq=2412u;}
++    gwq_copy(a->mac,ap_mac,6);
++    a->channel=channel;a->frequency=freq;a->wpa2=wpa2?1u:0u;
++    a->ssid_len=ssid_len;gwq_copy(a->ssid,ssid,ssid_len);
++    a->stop_requested=0;
++    a->requested=1;
++    IOLog("HOUJI AP: start requested ssid='%.*s' ch=%u freq=%u wpa2=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
++        (int)ssid_len,(const char *)ssid,channel,freq,a->wpa2,
++        ap_mac[0],ap_mac[1],ap_mac[2],ap_mac[3],ap_mac[4],ap_mac[5]);
++}
++
++__attribute__((noinline, minsize)) static void gwap_request_stop(struct gwap_state *a) {
++    if(!a)return;
++    a->requested=0;
++    if(a->phase!=GWAP_IDLE)a->stop_requested=1;
++    a->power_ev_pending=1;
++    ((void)0);
++}
++
++__attribute__((noinline, minsize)) static void gwap_set_key(struct gwap_state *a,const uint8_t *data,size_t len) {
++    if(!a || !data || len<0x62u)return;
++    unsigned key_len=gwq_u32(data+4);
++    unsigned cipher=gwq_u32(data+8);
++    unsigned flags=gwq_u16(data+12);
++    unsigned key_idx=gwq_u16(data+14);
++    const uint8_t *key=data+16;
++    const uint8_t *ea=data+0x5c;
++    static const uint8_t bcast[6]={255,255,255,255,255,255};
++    unsigned is_group=(gwd_same(ea,bcast) || (flags&0x10u)!=0u);
++    unsigned wmi_cipher=(cipher==5u && key_len==16u)?4u:0u;
++    ((void)0);
++    if(is_group) {
++        a->gtk_idx=key_idx;a->gtk_len=(key_len<=16u)?key_len:16u;a->gtk_cipher=wmi_cipher;
++        if(a->gtk_len)gwq_copy(a->gtk,key,a->gtk_len);
++        a->gtk_valid=(wmi_cipher!=0u && a->gtk_len==16u);
++        a->gtk_dirty=1;a->gtk_installed=0;
++    } else {
++        struct gwap_sta *sta=gwap_find_sta(a,ea);
++        if(!sta)return;
++        if(wmi_cipher==0u || key_len==0u) {
++            /* Do not send empty PTK delete to firmware before 4-way handshake when no PTK is installed. */
++            if(!sta->ptk_installed) {
++                sta->ptk_dirty=0;sta->ptk_cipher=0;sta->ptk_len=0;
++                return;
++            }
++        }
++        sta->ptk_idx=key_idx;sta->ptk_len=(key_len<=16u)?key_len:16u;sta->ptk_cipher=wmi_cipher;
++        if(sta->ptk_len)gwq_copy(sta->ptk,key,sta->ptk_len);
++        sta->ptk_dirty=1;sta->ptk_confirm=0;sta->ptk_installed=0;
++    }
++}
++
++__attribute__((noinline, minsize)) static void gwap_set_authorize(struct gwap_state *a,const uint8_t *data,size_t len) {
++    if(!a || !data || len<14u)return;
++    unsigned auth=gwq_u32(data+4)?1u:0u;
++    const uint8_t *ea=data+8;
++    ((void)0);
++    struct gwap_sta *sta=gwap_find_sta(a,ea);
++    if(!sta)return;
++    sta->auth_req=auth;sta->auth_dirty=1;
++}
++
++__attribute__((noinline, minsize)) static void gwap_set_deauth(struct gwap_state *a,const uint8_t *data,size_t len) {
++    if(!a || !data || len<14u)return;
++    unsigned reason=gwq_u32(data+4);
++    const uint8_t *ea=data+8;
++    static const uint8_t bcast[6]={255,255,255,255,255,255};
++    ((void)0);
++    if(gwd_same(ea,bcast)) {
++        for(unsigned i=0;i<GWAP_MAX_STAS;i++) {
++            if(a->stas[i].state!=GWAP_STA_FREE && a->stas[i].state!=GWAP_STA_DELETING) {
++                a->stas[i].deauth_tx_pending=1;a->stas[i].deauth_reason=reason?reason:3u;
++                a->stas[i].leave_pending=1;
++            }
++        }
++        return;
++    }
++    struct gwap_sta *sta=gwap_find_sta(a,ea);
++    if(sta && sta->state!=GWAP_STA_DELETING) {
++        sta->deauth_tx_pending=1;sta->deauth_reason=reason?reason:3u;
++        sta->leave_pending=1;
++    }
++}
++
++__attribute__((noinline, minsize)) static void gwap_set_ap_ie(struct gwap_state *a,const uint8_t *data,size_t len) {
++    if(!a || !data || len<20u)return;
++
++    for(size_t pos=0;pos+20u<=len;pos++) {
++        if(data[pos]==0x30u) {
++            unsigned ilen=data[pos+1u];
++            if(ilen>=18u && ilen<=62u && pos+2u+ilen<=len &&
++               data[pos+2u]==1u && data[pos+3u]==0u &&
++               data[pos+4u]==0x00u && data[pos+5u]==0x0fu && data[pos+6u]==0xacu) {
++                a->ap_rsn_len=2u+ilen;
++                gwq_copy(a->ap_rsn,data+pos,a->ap_rsn_len);
++                a->ap_rsnxe_len=0;
++                size_t p2=pos+2u+ilen;
++                if(p2+3u<=len && data[p2]==244u && data[p2+1u]>=1u && data[p2+1u]<=16u && p2+2u+data[p2+1u]<=len) {
++                    a->ap_rsnxe_len=2u+data[p2+1u];
++                    gwq_copy(a->ap_rsnxe,data+p2,a->ap_rsnxe_len);
++                }
++                if(a->phase==GWAP_RUNNING)a->bcn_dirty=1;
++                ((void)0);
++                return;
++            }
++        }
++    }
++    ((void)0);
++}
++
++__attribute__((noinline, minsize)) static int gwap_get_sta_ie(const struct gwap_state *a,const uint8_t *in,size_t in_len,uint8_t *out,size_t out_cap,size_t *used) {
++    if(!a || !in || in_len<16u || !out || out_cap<0x410u)return GWI_ARGUMENT;
++    uint8_t ea[6];gwq_copy(ea,in+4,6);
++    const struct gwap_sta *sta=NULL;
++    for(unsigned i=0;i<GWAP_MAX_STAS;i++)
++        if(a->stas[i].state!=GWAP_STA_FREE && gwd_same(a->stas[i].mac,ea)){sta=&a->stas[i];break;}
++    if(!sta || !sta->rsn_len)return GWI_NOT_READY;
++    for(size_t i=0;i<0x410u;i++)out[i]=0;
++    gwq_w32(out,1u);
++    gwq_copy(out+4,ea,6);
++    gwq_w32(out+12,sta->rsn_len);
++    gwq_copy(out+16,sta->rsn,sta->rsn_len);
++    *used=0x410u;
++    ((void)0);
++    return GWI_OK;
++}
++
++__attribute__((noinline, minsize)) static void gwap_tick(struct gwap_state *a,struct gww_state *wmi,const struct gww_io *wio,
++    struct gwd_state *dp,const struct gwd_io *dio,struct gwt_state *sta_ctl,
++    unsigned *disconnect_pending,unsigned *reclaim_pending,struct gwn_queue *ap_tx_q,unsigned *net_token) {
++    if(!a || !wmi || !wio || !dp || !dio || !sta_ctl)return;
++    uint64_t now=wio->now_ms(wio->context);
++
++    if(a->stop_requested && a->phase!=GWAP_IDLE && a->phase!=GWAP_STOPPING) {
++        a->phase=GWAP_STOPPING;a->stop_stage=0;a->stop_confirm=0;a->self_del_confirm=0;
++        a->phase_deadline_ms=now+5000ULL;
++        gwn_clear(ap_tx_q,sizeof(*ap_tx_q));
++    }
++
++    if(a->phase==GWAP_IDLE) {
++        if(!a->requested)return;
++        a->phase=GWAP_WAIT_STA_IDLE;
++        a->phase_deadline_ms=now+8000ULL;
++        if(sta_ctl->phase!=GWT_IDLE || wmi->scanning) {
++            if(!*disconnect_pending)*disconnect_pending=3u;
++        }
++    }
++
++    if(a->phase==GWAP_WAIT_STA_IDLE) {
++        if(!a->requested){a->phase=GWAP_IDLE;return;}
++        if(sta_ctl->phase!=GWT_IDLE || wmi->scanning || dp->peer_mapped || dp->queues || *reclaim_pending) {
++            if(now>=a->phase_deadline_ms) {
++                ((void)0);
++                a->requested=0;a->phase=GWAP_IDLE;
++            }
++            return;
++        }
++        a->vdev_del_confirm=0;
++        if(gwap_wmi_vdev_cmd(wmi,wio,0x5002u,87u)) {
++            ((void)0);
++            a->requested=0;a->phase=GWAP_IDLE;return;
++        }
++        a->sta_vdev_deleted=1;
++        a->phase=GWAP_DEL_STA_WAIT;
++        a->phase_deadline_ms=now+1200ULL;
++        ((void)0);
++        return;
++    }
++
++    if(a->phase==GWAP_DEL_STA_WAIT) {
++        if(!a->vdev_del_confirm && now<a->phase_deadline_ms)return;
++        if(!a->vdev_del_confirm)((void)0);
++        struct gwt_channel ch_chk;
++        static const unsigned pref_ch[5]={149u,36u,1u,6u,11u};
++        for(unsigned k=0;k<5;k++) {
++            unsigned f=gwap_chan_to_freq(pref_ch[k]);
++            if(f && !gwt_channel_allowed(wmi,f,&ch_chk)){a->channel=pref_ch[k];a->frequency=f;break;}
++        }
++        gwd_ap_begin(dp,GWAP_VDEV_ID,wmi->pmac,wmi->pdev,a->wpa2);
++        if(gwd_ap_register_peer(dp,a->mac,1u,&a->self_dp_slot)) {
++            ((void)0);
++            a->stop_requested=1;return;
++        }
++        if(gwap_wmi_vdev_create(wmi,wio,a->mac)) {
++            ((void)0);
++            a->stop_requested=1;return;
++        }
++        a->vdev_created=1;
++        unsigned nss=(wmi->chains>=2u)?2u:1u;
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x22u,nss); /* WMI_VDEV_PARAM_NSS */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x30u,2u);  /* TX_ENCAP_TYPE=ETHERNET */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x5bu,2u);  /* RX_DECAP_TYPE=ETHERNET */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x20u,1u);  /* INTRA_BSS_FWD=1 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x21u,1u);  /* DEF_KEYID=1 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x2fu,0u);  /* DROP_UNENCRY=0 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x25u,0u);  /* MCAST_INDICATE=0 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x26u,0u);  /* DHCP_INDICATE=0 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x27u,0u);  /* UNKNOWN_DEST_INDICATE=0 */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x01u,2347u); /* RTS_THRESHOLD */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x03u,100u);
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x0du,1u);
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x28u,60u);   /* AP_KEEPALIVE_MIN_IDLE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x29u,300u);  /* AP_KEEPALIVE_MAX_IDLE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x2au,390u);  /* AP_KEEPALIVE_MAX_UNRESP */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x60u,100u);  /* STA_KICKOUT */
++        (void)gwap_wmi_pdev_set_param(wmi,wio,0x03u,40u); /* TXPOWER_LIMIT2G = 20 dBm */
++        (void)gwap_wmi_pdev_set_param(wmi,wio,0x04u,40u); /* TXPOWER_LIMIT5G = 20 dBm */
++        if(gwap_wmi_peer_create(wmi,wio,a->mac)) {
++            ((void)0);
++            a->stop_requested=1;return;
++        }
++        a->self_peer_created=1;a->self_peer_mapped=0;
++        a->phase=GWAP_SELF_PEER_WAIT;
++        a->phase_deadline_ms=now+5000ULL;
++        ((void)0);
++        return;
++    }
++
++    if(a->phase==GWAP_SELF_PEER_WAIT) {
++        if(now>=a->phase_deadline_ms){((void)0);a->stop_requested=1;return;}
++        if(!a->self_peer_mapped)return;
++        a->start_confirm=0;
++        if(gwap_wmi_vdev_start(a,wmi,wio)) {
++            ((void)0);a->stop_requested=1;return;
++        }
++        a->phase=GWAP_START_WAIT;a->phase_deadline_ms=now+5000ULL;
++        ((void)0);
++        return;
++    }
++
++    if(a->phase==GWAP_START_WAIT) {
++        if(now>=a->phase_deadline_ms){((void)0);a->stop_requested=1;return;}
++        if(!a->start_confirm)return;
++        a->vdev_started=1;
++        dp->pmac=a->ap_mac_id&3u;
++        gwd_ap_setup_tcl(dp,dio);
++        unsigned hw_rate=(a->frequency<3000u)?0x10000103u:0x10000003u;
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x03u,100u);    /* BEACON_INTERVAL */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x0du,1u);      /* DTIM_PERIOD */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x19u,hw_rate); /* MGMT_RATE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x5eu,hw_rate); /* BEACON_RATE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x23u,hw_rate); /* BCAST_DATA_RATE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x24u,hw_rate); /* MCAST_DATA_RATE */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x07u,2u);      /* SLOT_TIME=SHORT(9us) */
++        (void)gwap_wmi_vdev_set_param(wmi,wio,0x08u,2u);      /* PREAMBLE=SHORT */
++        (void)gwap_wmi_pdev_set_param(wmi,wio,0x07u,1u);      /* BEACON_TX_MODE=BURST */
++        a->bcn_tx_status_count=0;a->mgmt_rx_count=0;a->probe_rx_count=0;a->last_stat_ms=now;
++        if(gwap_wmi_bcn_tmpl(a,wmi,wio)) {
++            ((void)0);a->stop_requested=1;return;
++        }
++        if(gwap_wmi_vdev_up(a,wmi,wio)) {
++            ((void)0);a->stop_requested=1;return;
++        }
++        a->vdev_up=1;
++        a->phase=GWAP_RUNNING;
++        a->link_pending=1;a->link_up=1;
++        IOLog("HOUJI AP: RUNNING! Beaconing ssid='%.*s' ch=%u freq=%u wpa2=%u\n",
++            (int)a->ssid_len,(const char *)a->ssid,a->channel,a->frequency,a->wpa2);
++        return;
++    }
++
++    if(a->phase==GWAP_RUNNING) {
++        if(a->bcn_dirty && wmi->credits>=2u) {
++            a->bcn_dirty=0;
++            int be=gwap_wmi_bcn_tmpl(a,wmi,wio);
++            ((void)0);
++        }
++        for(unsigned mi=0;mi<4u && a->mgmt_txq_count && wmi->credits>=2u;mi++) {
++            struct gwap_mgmt_tx_item *it=&a->mgmt_txq[a->mgmt_txq_head];
++            int me=gwap_mgmt_send(a,wmi,wio,dp,dio,it->frame,it->len);
++            if(me==GWW_BUSY)break;
++            a->mgmt_txq_head=(a->mgmt_txq_head+1u)%GWAP_MGMT_TXQ;
++            a->mgmt_txq_count--;
++        }
++        if(now>=a->last_stat_ms+5000ULL) {
++            a->last_stat_ms=now;
++            ((void)0);
++        }
++        if(a->gtk_dirty) {
++            a->gtk_dirty=0;
++            a->gtk_installed=a->gtk_valid?1u:0u;
++        }
++
++        for(unsigned i=0;i<GWAP_MAX_STAS;i++) {
++            struct gwap_sta *sta=&a->stas[i];
++            if(sta->state==GWAP_STA_FREE)continue;
++
++            if(sta->leave_pending && sta->state!=GWAP_STA_DELETING) {
++                sta->leave_pending=0;
++                if(sta->deauth_tx_pending) {
++                    sta->deauth_tx_pending=0;
++                    gwap_send_deauth(a,wmi,wio,dp,dio,sta->mac,(uint16_t)sta->deauth_reason);
++                }
++                struct gwd_ap_peer *dp_p=gwd_ap_find_mac(dp,sta->mac);
++                if(dp_p){dp_p->authorized=0;dp_p->ptk_valid=0;}
++                if(sta->state==GWAP_STA_ASSOC) {
++                    uint8_t evb[20]={0};gwq_copy(evb,sta->mac,6);
++                    evb[8]=(uint8_t)gwap_assoc_count(a,sta);
++                    gwap_push_ev(a,13u,evb,sizeof(evb));
++                }
++                sta->del_conf=0;
++                if(sta->peer_created) {
++                    (void)gwap_wmi_peer_delete(wmi,wio,sta->mac);
++                    if(!gww_service(wmi,92))sta->del_conf=1;
++                    sta->state=GWAP_STA_DELETING;
++                    sta->deadline_ms=now+3000ULL;
++                } else {
++                    gwd_ap_unregister_peer(dp,sta->mac);
++                    gwd_zero(sta,sizeof(*sta));
++                }
++                continue;
++            }
++
++            if(sta->state==GWAP_STA_NEED_CREATE) {
++                if(gwd_ap_register_peer(dp,sta->mac,0u,&sta->dp_slot)) {
++                    gwd_zero(sta,sizeof(*sta));continue;
++                }
++                if(gwap_wmi_peer_create(wmi,wio,sta->mac)) {
++                    gwd_ap_unregister_peer(dp,sta->mac);gwd_zero(sta,sizeof(*sta));continue;
++                }
++                sta->peer_created=1;sta->peer_mapped=0;sta->assoc_conf=0;
++                sta->state=GWAP_STA_MAP_WAIT;sta->deadline_ms=now+5000ULL;
++            } else if(sta->state==GWAP_STA_MAP_WAIT) {
++                if(now>=sta->deadline_ms){sta->leave_pending=1;continue;}
++                if(!sta->peer_mapped)continue;
++                (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,19u,3u);
++                for(unsigned tid=0;tid<17u;tid++) {
++                    uint64_t iova=0;
++                    if(!gwd_ap_reo_queue(dp,dio,sta->dp_slot,tid,&iova))
++                        (void)gwap_wmi_peer_reo(wmi,wio,sta->mac,tid,iova);
++                }
++                IOLog("HOUJI AP: STA %02x:%02x:%02x:%02x:%02x:%02x REO bank=%u\n",
++                    sta->mac[0],sta->mac[1],sta->mac[2],sta->mac[3],sta->mac[4],sta->mac[5],
++                    dp->ap_peers[sta->dp_slot].reo_bank);
++                if(gwap_wmi_peer_assoc(a,wmi,wio,sta)) { sta->leave_pending=1;continue; }
++                (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,1u,0u); /* WMI_PEER_MIMO_PS_STATE=NONE */
++                (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,4u,0u); /* WMI_PEER_CHWIDTH=20MHz */
++                (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,5u,sta->ht?(sta->nss?sta->nss:1u):1u); /* WMI_PEER_NSS */
++                sta->state=GWAP_STA_ASSOC_WAIT;sta->deadline_ms=now+5000ULL;
++            } else if(sta->state==GWAP_STA_ASSOC_WAIT) {
++                if(now>=sta->deadline_ms){sta->leave_pending=1;continue;}
++                if(!sta->assoc_conf)continue;
++                sta->state=GWAP_STA_ASSOC;
++                if(!a->wpa2) {
++                    (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,3u,1u);
++                    struct gwd_ap_peer *dp_p=gwd_ap_find_mac(dp,sta->mac);
++                    if(dp_p)dp_p->authorized=1;
++                    sta->authorized=1;
++                } else {
++                    uint8_t evb[20]={0};gwq_copy(evb,sta->mac,6);
++                    evb[8]=(uint8_t)gwap_assoc_count(a,NULL);
++                    gwap_push_ev(a,12u,evb,sizeof(evb));
++                    ((void)0);
++                }
++            } else if(sta->state==GWAP_STA_ASSOC) {
++                if(sta->ptk_dirty && !sta->ptk_pending) {
++                    sta->ptk_dirty=0;
++                    if(sta->ptk_len==0u && !sta->ptk_installed) {
++                        /* Skip redundant initial PTK delete when no PTK is installed */
++                    } else if(!gwap_wmi_install_key(wmi,wio,sta->mac,sta->ptk_idx,1u,sta->ptk_cipher,sta->ptk,sta->ptk_len)) {
++                        sta->ptk_pending=1;sta->ptk_sent_ms=now;
++                    }
++                }
++                if(sta->ptk_pending && now>=sta->ptk_sent_ms+200ULL) {
++                    sta->ptk_pending=0;sta->ptk_installed=(sta->ptk_cipher!=0u);
++                }
++                {
++                    struct gwd_ap_peer *dp_p=gwd_ap_find_mac(dp,sta->mac);
++                    if(dp_p)dp_p->ptk_valid=sta->ptk_installed?1u:0u;
++                }
++                if(sta->auth_dirty && !sta->ptk_dirty && !sta->ptk_pending) {
++                    sta->auth_dirty=0;
++                    if(sta->auth_req) {
++                        (void)gwap_wmi_peer_set_param(wmi,wio,sta->mac,3u,1u);
++                    }
++                    struct gwd_ap_peer *dp_p=gwd_ap_find_mac(dp,sta->mac);
++                    if(dp_p)dp_p->authorized=sta->auth_req;
++                    sta->authorized=sta->auth_req;
++                    if(sta->authorized)gwd_ap_setup_tcl(dp,dio);
++                    IOLog("HOUJI AP: STA %02x:%02x:%02x:%02x:%02x:%02x PORT %s (ptk=%u ast=%u/%u)\n",
++                        sta->mac[0],sta->mac[1],sta->mac[2],sta->mac[3],sta->mac[4],sta->mac[5],
++                        sta->authorized?"OPEN":"CLOSED",sta->ptk_installed,
++                        dp_p?dp_p->ast_index:0u,dp_p?dp_p->ast_hash:0u);
++                }
++            } else if(sta->state==GWAP_STA_DELETING) {
++                if((sta->del_conf && !sta->peer_mapped) || now>=sta->deadline_ms) {
++                    gwd_ap_unregister_peer(dp,sta->mac);
++                    gwd_zero(sta,sizeof(*sta));
++                }
++            }
++        }
++
++
++        for(unsigned i=0;i<64u && ap_tx_q->count;i++) {
++            const struct gwn_packet *pkt=gwn_front(ap_tx_q);
++            unsigned et=(pkt->bytes>=14u)?(((unsigned)pkt->data[12]<<8)|pkt->data[13]):0u;
++            int eapol=(et==0x888eu);
++            int bcast=(pkt->bytes>=1u && (pkt->data[0]&1u)!=0u);
++            int err=0;
++            struct gwap_sta *tsta=(!bcast && pkt->bytes>=6u)?gwap_find_sta(a,pkt->data):NULL;
++            if(eapol && !bcast && (!tsta || !tsta->ptk_installed)) {
++                /* Send unencrypted 4-way handshake EAPOL (M1/M3) as 802.11 Data over WMI_MGMT_TX_SEND_CMDID (0x7008). */
++                uint8_t ef[256]={0};
++                if(pkt->bytes>=14u && pkt->bytes+18u<=sizeof(ef)) {
++                    ef[0]=0x08u; ef[1]=0x02u; /* Data, FromDS */
++                    gwq_copy(ef+4,pkt->data,6);
++                    gwq_copy(ef+10,a->mac,6);
++                    gwq_copy(ef+16,pkt->data+6,6);
++                    gwq_w16(ef+22,(uint16_t)((a->seq++&0xfffu)<<4));
++                    ef[24]=0xaa;ef[25]=0xaa;ef[26]=0x03;ef[27]=0;ef[28]=0;ef[29]=0;
++                    ef[30]=0x88;ef[31]=0x8e;
++                    gwq_copy(ef+32,pkt->data+14,pkt->bytes-14u);
++                    int we=gwap_mgmt_send(a,wmi,wio,dp,dio,ef,pkt->bytes+18u);
++                    if(we==GWW_BUSY){err=GWD_FULL;}
++                    else ((void)0);
++                }
++            } else {
++                err=gwd_ap_send(dp,dio,pkt->data,pkt->bytes,++(*net_token));
++            }
++            if(err==GWD_FULL)break;
++            if(!err && (eapol || a->data_tx_logged<32u)) {
++                a->data_tx_logged++;
++                ((void)0);
++            }
++            gwn_pop(ap_tx_q);
++        }
++        return;
++    }
++
++    if(a->phase==GWAP_STOPPING) {
++        if(a->stop_stage==0) {
++            for(unsigned i=0;i<GWAP_MAX_STAS;i++) {
++                struct gwap_sta *sta=&a->stas[i];
++                if(sta->state==GWAP_STA_FREE)continue;
++                if(a->vdev_up)gwap_send_deauth(a,wmi,wio,dp,dio,sta->mac,3u);
++                if(sta->state==GWAP_STA_ASSOC){uint8_t evb[20]={0};gwq_copy(evb,sta->mac,6);evb[8]=0;gwap_push_ev(a,13u,evb,sizeof(evb));}
++                if(sta->peer_created && sta->state!=GWAP_STA_DELETING) {
++                    (void)gwap_wmi_peer_delete(wmi,wio,sta->mac);
++                    sta->state=GWAP_STA_DELETING;
++                }
++            }
++            if(a->vdev_up){(void)gwap_wmi_vdev_cmd(wmi,wio,0x5007u,94u);a->vdev_up=0;}
++            a->stop_stage=1;
++            if(a->vdev_started){(void)gwap_wmi_vdev_cmd(wmi,wio,0x5006u,93u);}
++            else a->stop_confirm=1;
++            return;
++        }
++        if(a->stop_stage==1) {
++            if(!a->stop_confirm && now<a->phase_deadline_ms)return;
++            a->vdev_started=0;a->stop_stage=2;
++            if(a->self_peer_created) {
++                (void)gwap_wmi_peer_delete(wmi,wio,a->mac);
++                if(!gww_service(wmi,92))a->self_del_confirm=1;
++            } else a->self_del_confirm=1;
++            return;
++        }
++        if(a->stop_stage==2) {
++            if((!a->self_del_confirm || a->self_peer_mapped) && now<a->phase_deadline_ms)return;
++            a->self_peer_created=0;
++            a->vdev_del_confirm=0;
++            if(a->vdev_created){(void)gwap_wmi_vdev_cmd(wmi,wio,0x5002u,87u);a->vdev_created=0;}
++            else a->vdev_del_confirm=1;
++            dp->ap_flush_head=dp->ap_flush_tail=0;
++            a->stop_stage=3;
++            a->phase_deadline_ms=now+2500ULL;
++            return;
++        }
++        if(a->stop_stage==3) {
++            if((!a->vdev_del_confirm || dp->reclaim_phase!=GWD_RECLAIM_IDLE || dp->reo_pending) && now<a->phase_deadline_ms)return;
++            dp->reclaim_phase=GWD_RECLAIM_IDLE;dp->reo_pending=0;dp->reo_ack=0;
++            if(a->sta_vdev_deleted) {
++                int re=gwap_wmi_recreate_sta_vdev(wmi,wio);
++                IOLog("HOUJI AP: recreated STA vdev=0 err=%d\n",re);
++                a->sta_vdev_deleted=0;
++            }
++            gwd_ap_restore_tcl(dp,dio);
++            gwd_ap_reset(dp);
++            gwd_zero(a->stas,sizeof(a->stas));
++            gwd_zero(a->mgmt_slots,sizeof(a->mgmt_slots));
++            a->mgmt_txq_head=a->mgmt_txq_count=0;
++            a->gtk_valid=a->gtk_dirty=a->gtk_pending=a->gtk_installed=0;
++            a->bcn_dirty=0;a->ap_rsn_len=0;a->ap_rsnxe_len=0;
++            a->stop_requested=0;a->phase=GWAP_IDLE;
++            a->link_pending=1;a->link_up=0;
++            IOLog("HOUJI AP: stopped cleanly, STA vdev=0 restored\n");
++        }
++    }
++}
++#endif
++
++#pragma clang attribute pop
+diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
+index dda97e5..0f9a321 100644
+--- a/iokit/Kernel/arm/houji_wifi_apple.h
++++ b/iokit/Kernel/arm/houji_wifi_apple.h
+@@ -31,8 +31,12 @@ enum gwi_type {
+     GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
+     GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,
+     GWI_WOW_ENABLED=70,GWI_SCAN_REQUEST_MULTIPLE=86,GWI_SCANCACHE_CLEAR=90,
++    GWI_HOST_AP_MODE=25,GWI_AP_MODE=26,
++    GWI_STA_IE_LIST=73,GWI_STA_AUTHORIZE=74,GWI_STA_DISASSOCIATE=75,GWI_STA_DEAUTH=76,GWI_AP_IE_LIST=77,GWI_KEY_SEQ=78,GWI_STA_STATS=79,GWI_IE=85,
++    GWI_VIRTUAL_IF_CREATE=94,GWI_VIRTUAL_IF_DELETE=95,
+     GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,GWI_RSSI_BOUNDS=106,
+-    GWI_CHANNELINFO=207,GWI_HW_SUPPORTED_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
++    GWI_CHANNELINFO=207,GWI_HW_SUPPORTED_CHANNELS=254,GWI_HOST_AP_MODE_HIDDEN=335,
++    GWI_SOFTAP_PARAMS=346,GWI_SOFTAP_STATS=349,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
+ };
+ enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
+ struct gwi_cursor { unsigned index;uint32_t generation; };
+@@ -40,7 +44,7 @@ struct gwi_cursor { unsigned index;uint32_t generation; };
+  * Only powered/scan_pending are writable; received BSS storage stays owned
+  * by the WMI worker. A cursor is private to each IOUserClient. */
+ struct gwi_state { unsigned ready,powered,scan_pending;const struct gww_state *wmi; };
+-struct gwi_request {unsigned set,type,value;const uint8_t *data;size_t bytes;};
++struct gwi_request {unsigned set,type,value;const uint8_t *data;size_t bytes;uint8_t is_ap;};
+ static inline int gwi_decode(const void *v,size_t n,struct gwi_request *r) {
+     if(!v || !r || (n!=GWI_GET_BYTES && n!=GWI_SET_BYTES))return 0;
+     /* 20H392 IO80211 sends both GET and SET through selector 0 (0x3c30)
+@@ -50,8 +54,11 @@ static inline int gwi_decode(const void *v,size_t n,struct gwi_request *r) {
+     size_t cap=n==GWI_GET_BYTES?GWI_GET_CAPACITY:GWI_SET_CAPACITY;
+     size_t z=gwq_u32(p+4);if(z>cap)return 0;
+     const uint8_t *tail=p+8+cap;
+-    if(tail[0]!='e' || tail[1]!='n' || tail[2]!='0' || tail[3])return 0;
+-    r->set=command==GWI_SET;r->type=gwq_u32(tail+16);r->value=gwq_u32(tail+20);r->data=p+8;r->bytes=z;
++    uint8_t is_ap=0;
++    if(tail[0]=='e' && tail[1]=='n' && tail[2]=='0' && !tail[3])is_ap=0;
++    else if(tail[0]=='a' && tail[1]=='p' && tail[2]=='1' && !tail[3])is_ap=1;
++    else return 0;
++    r->set=command==GWI_SET;r->type=gwq_u32(tail+16);r->value=gwq_u32(tail+20);r->data=p+8;r->bytes=z;r->is_ap=is_ap;
+     return 1;
+ }
+ static inline int gwi_scan_request(const struct gwi_request *r) {
+@@ -126,6 +133,8 @@ static inline int gwi_result(void *out,size_t bytes,const struct gww_bss *b,uint
+ static inline size_t gwi_get_bytes(unsigned type) {
+     switch(type) {
+     case GWI_SSID:return 32;
++    case GWI_STA_IE_LIST:return 0x410;
++    case GWI_KEY_SEQ:return 0x94;
+     case GWI_CHANNEL:return 16;
+     case GWI_BSSID:return 6;
+     case GWI_SCAN_RESULT:case GWI_CURRENT_NETWORK:return GWI_SCAN_RESULT_BYTES;
+diff --git a/iokit/Kernel/arm/houji_wifi_ce.h b/iokit/Kernel/arm/houji_wifi_ce.h
+index 12fc39f..7d72091 100644
+--- a/iokit/Kernel/arm/houji_wifi_ce.h
++++ b/iokit/Kernel/arm/houji_wifi_ce.h
+@@ -119,7 +119,7 @@ static inline int gwc_poll(struct gwc_state *s,const struct gwc_io *io) {
+         for(unsigned budget=0;status->tail!=head && budget<r->count-1;budget++) {
+             unsigned slot=r->rx_buffer;size_t descriptor=status->desc+status->tail*16;
+             io->sync(io->context,descriptor,16,0);uint32_t flags=gwq_u32(io->memory+descriptor);unsigned n=flags>>16;
+-            if(!n || n>GWC_BUFFER || (flags&0xe00u))return gwc_fail(s,GWC_LENGTH);
++            if(!n || n>GWC_BUFFER || (flags&0xe00u)){IOLog("HOUJI CE-LEN: desc pipe=%u n=%u flags=0x%x\n",r->pipe,n,(unsigned)flags);return gwc_fail(s,GWC_LENGTH);}
+             unsigned next=(r->head+1)&(r->count-1);uint32_t consumed;
+             if(gwc_remote(s,io,r,&consumed))return (int)s->error;
+             /* The status head can be visible before the destination tail.
+@@ -131,7 +131,7 @@ static inline int gwc_poll(struct gwc_state *s,const struct gwc_io *io) {
+             /* Completion implies this posted buffer was consumed. Never
+              * derive a CPU pointer from a firmware descriptor address. */
+             size_t buffer=r->buffers+slot*GWC_BUFFER;io->sync(io->context,buffer,n,0);
+-            if(io->receive(io->context,r->pipe,io->memory+buffer,n))return gwc_fail(s,GWC_LENGTH);
++            {int _rc=io->receive(io->context,r->pipe,io->memory+buffer,n);if(_rc){IOLog("HOUJI CE-LEN: rx pipe=%u n=%u rc=%d\n",r->pipe,n,_rc);return gwc_fail(s,GWC_LENGTH);}}
+             gwq_w32(io->memory+descriptor,0);io->sync(io->context,descriptor,16,1);
+             status->tail=(status->tail+1)&(status->count-1);io->write(io->context,status->ptr+4,status->tail*4);
+             /* The recycled buffer moves to the formerly empty ring slot;
+diff --git a/iokit/Kernel/arm/houji_wifi_dp.h b/iokit/Kernel/arm/houji_wifi_dp.h
+index a29d418..de42bd1 100644
+--- a/iokit/Kernel/arm/houji_wifi_dp.h
++++ b/iokit/Kernel/arm/houji_wifi_dp.h
+@@ -36,6 +36,12 @@ extern void HoujiWifiStage(unsigned stage, unsigned detail);
+ #define GWD_QUEUES 0x1070000u
+ #define GWD_MGMT 0x1074400u
+ #define GWD_MGMT_BYTES 0x10000u
++#define GWD_AP_MAX_PEERS 8u
++#define GWD_AP_REO_BANKS 64u
++#define GWD_AP_QUEUES 0x10D0000u
++#define GWD_AP_MGMT 0x10C0000u
++#define GWD_AP_MGMT_SLOTS 8u
++#define GWD_AP_MGMT_SLOT_BYTES 1024u
+ #define GWD_QUEUE_BANK_BYTES (17u*1024u)
+ #define GWD_QUEUE_BANKS 1u
+ #define GWD_REO_TIMEOUT_MS 3000u
+@@ -70,6 +76,11 @@ struct gwd_saved {uint32_t address,value,mask;};
+  * raw is TX rate_stats.info0 or RX MSDU_END.info12 respectively. kbps is
+  * known only for the legacy 20 MHz modes this station negotiates. */
+ struct gwd_rate_sample {uint64_t observed_ms;uint32_t raw,kbps;unsigned valid;};
++struct gwd_ap_peer {
++    unsigned used,mapped,is_self,peer_id,ast_index,ast_hash,authorized,ptk_valid,queues,reo_bank;
++    uint8_t mac[6];
++    uint64_t pn[17];
++};
+ struct gwd_state {
+     unsigned prepared,active,quarantine,error,stage,endpoint,max_message,connecting,version,seq;
+     unsigned peer_selected,peer_mapped,peer_id,vdev,pmac,pdev,ast_index,ast_hash,encrypted,authorized,queues;
+@@ -97,6 +108,12 @@ struct gwd_state {
+     uint8_t key_valid[5];uint64_t pn[5][17];
+     struct gwd_rate_sample tx_rate,rx_rate;
+     struct gwd_ring ring[GWD_RINGS],reo_ring[8];struct gwd_saved saved[512];
++    unsigned ap_mode,ap_vdev,ap_encrypted,ap_bank_configured;
++    unsigned ap_tx_comp_logged,ap_gen_ctrl_saved;
++    uint32_t ap_saved_gen_ctrl,ap_reo_next;
++    unsigned ap_flush_head,ap_flush_tail,ap_flush_bank;
++    uint8_t ap_flush_q[16];
++    struct gwd_ap_peer ap_peers[GWD_AP_MAX_PEERS];
+ };
+ static inline int gwd_fail(struct gwd_state *s,unsigned e) {
+     if(!s->error)s->error=e;s->active=0;if(s->prepared)s->quarantine=1;
+@@ -169,7 +186,7 @@ static inline void gwd_ring_publish(const struct gwd_io *io,struct gwd_ring *r)
+     if(r->lmac){__atomic_store_n((volatile uint32_t *)(void *)(io->memory+r->host),value,__ATOMIC_RELEASE);io->sync(io->context,r->host,4,1);}
+     else io->write(io->context,r->ptr+(r->dst?4:0),value);
+ }
+-static inline void gwd_layout(struct gwd_state *s) {
++__attribute__((noinline, minsize)) static void gwd_layout(struct gwd_state *s) {
+     /* Addresses, depths and widths are hal.c's WCN7850 SRNG map. A ring whose
+      * host entry count differs from firmware's makes both sides disagree on
+      * every wrapped index, so these values are not tuning knobs. */
+@@ -209,7 +226,7 @@ static inline void gwd_rmw(struct gwd_state *s,const struct gwd_io *io,uint32_t
+  * is enabled. These words carry read-only live status beside the control bits,
+  * so a write-back comparison cannot decide success; Linux reads the control
+  * word once only to flush the posted write. */
+-static inline void gwd_ring_init(struct gwd_state *s,const struct gwd_io *io,struct gwd_ring *r,unsigned kind) {
++__attribute__((noinline, minsize)) static void gwd_ring_init(struct gwd_state *s,const struct gwd_io *io,struct gwd_ring *r,unsigned kind) {
+     uint64_t base=io->dma+r->desc,shadow=io->dma+r->remote;uint32_t a=r->reg;
+     uint32_t mode=r->dst?0x40:(r->id==120?0x43:0x42);
+     io->write(io->context,a+0x10,0);
+@@ -229,7 +246,7 @@ static inline void gwd_ring_init(struct gwd_state *s,const struct gwd_io *io,str
+     if(!s->misc_fail && (misc==UINT32_MAX || (misc&0x7f)!=mode))s->misc_fail=(kind<<8)|r->id;
+     r->active=1;
+ }
+-static inline int gwd_prepare(struct gwd_state *s,const struct gwd_io *io) {
++__attribute__((noinline, minsize)) static int gwd_prepare(struct gwd_state *s,const struct gwd_io *io) {
+     GWD_REPORT_STAGE(420,0);
+     if(!s || !gwd_valid(io) || s->prepared || s->saved_count || s->quarantine || s->error)return GWD_ARGUMENT;
+     GWD_REPORT_STAGE(421,0);
+@@ -309,28 +326,55 @@ static inline int gwd_select_peer(struct gwd_state *s,unsigned vdev,unsigned pma
+     gwd_zero(s->key_valid,sizeof(s->key_valid));gwd_zero(s->pn,sizeof(s->pn));gwq_copy(s->bssid,mac,6);
+     s->peer_selected=1;return 0;
+ }
+-static inline int gwd_receive_htt(struct gwd_state *s,const struct gwd_io *io,unsigned endpoint,const void *v,size_t n) {
++__attribute__((noinline, minsize)) static int gwd_receive_htt(struct gwd_state *s,const struct gwd_io *io,unsigned endpoint,const void *v,size_t n) {
+     const uint8_t *p=(const uint8_t *)v;if(!s || !io || !p || n<4 || endpoint!=s->endpoint)return GWD_ARGUMENT;
+     uint32_t word=gwq_u32(p);unsigned type=word&255;
+     s->last_htt_type=type;
+     if(type==0) {
++        IOLog("HOUJI HTT VER-CONF: n=%zu w0=0x%08x w1=0x%08x w2=0x%08x\n",
++            n,word,n>=8u?gwq_u32(p+4):0u,n>=12u?gwq_u32(p+8):0u);
+         if(((word>>16)&255)!=3)return gwd_fail(s,GWD_FIRMWARE);s->version=word;return 0;
+     }
+     if(type==3 || type==0x1e || type==0x2b) {
+         if(n<(type==3?12u:16u))return gwd_fail(s,GWD_FRAME);
+         unsigned vdev=(word>>8)&255,peer=word>>16;uint8_t mac[6];gwq_copy(mac,p+4,4);gwq_copy(mac+4,p+8,2);
++        unsigned ast_idx=(type==0x2b)?gwq_u16(p+12):gwq_u16(p+10);
++        unsigned ast_hsh=(type==0x2b)?gwq_u16(p+14):gwq_u16(p+12);
++        if(s->ap_mode && vdev==s->ap_vdev) {
++            for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++                if(s->ap_peers[i].used && gwd_same(s->ap_peers[i].mac,mac)) {
++                    s->ap_peers[i].peer_id=peer;s->ap_peers[i].mapped=1;
++                    s->ap_peers[i].ast_index=ast_idx;s->ap_peers[i].ast_hash=ast_hsh;
++                    s->peer_maps++;
++                                        if(io->peer)io->peer(io->context,vdev,mac,peer,1);
++                    return 0;
++                }
++            }
++            return 0;
++        }
+         if(!s->peer_selected || vdev!=s->vdev || !gwd_same(mac,s->bssid))return 0;
+         if(s->peer_mapped && s->peer_id!=peer)return gwd_fail(s,GWD_FIRMWARE);
+         s->peer_id=peer;s->peer_mapped=1;
+         /* AST identity as the firmware reports it: PEER_MAP variants differ in
+          * where index and hash live, and a wrong pair makes TQM drop every TX. */
+-        if(type==0x2b) { s->ast_index=gwq_u16(p+12);s->ast_hash=gwq_u16(p+14); }
+-        else { s->ast_index=gwq_u16(p+10);s->ast_hash=gwq_u16(p+12); }
++        s->ast_index=ast_idx;s->ast_hash=ast_hsh;
+         s->peer_maps++;
+-        if(io->peer)io->peer(io->context,vdev,mac,peer,1);return 0;
++                if(io->peer)io->peer(io->context,vdev,mac,peer,1);return 0;
+     }
+     if(type==4 || type==0x1f) {
+-        if(s->peer_mapped && s->peer_id==word>>16) {
++        unsigned peer=word>>16;
++        if(s->ap_mode) {
++            for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++                if(s->ap_peers[i].used && s->ap_peers[i].mapped && s->ap_peers[i].peer_id==peer) {
++                    uint8_t umac[6];gwq_copy(umac,s->ap_peers[i].mac,6);
++                    s->peer_unmaps++;
++                    s->ap_peers[i].mapped=0;s->ap_peers[i].authorized=0;s->ap_peers[i].ptk_valid=0;
++                    if(io->peer)io->peer(io->context,s->ap_vdev,umac,peer,0);
++                    return 0;
++                }
++            }
++        }
++        if(s->peer_mapped && s->peer_id==peer) {
+             s->peer_unmaps++;
+             s->peer_mapped=s->peer_selected=s->authorized=0;
+             gwd_rate_reset(s);
+@@ -361,7 +405,7 @@ static inline int gwd_replenish_ex(struct gwd_state *s,const struct gwd_io *io,u
+ static inline int gwd_replenish(struct gwd_state *s,const struct gwd_io *io,unsigned slot) {
+     return gwd_replenish_ex(s,io,slot,1);
+ }
+-static inline int gwd_start(struct gwd_state *s,const struct gwd_io *io) {
++__attribute__((noinline, minsize)) static int gwd_start(struct gwd_state *s,const struct gwd_io *io) {
+     GWD_REPORT_STAGE(440,0);
+     if(!s || !gwd_valid(io) || !s->prepared || !s->endpoint || s->error || s->active)return GWD_ARGUMENT;
+     uint8_t message[68]={0};s->stage=2;gwq_w32(message+4,5|(4u<<8)|(2u<<16));
+@@ -405,7 +449,7 @@ static inline int gwd_start(struct gwd_state *s,const struct gwd_io *io) {
+     GWD_REPORT_STAGE(446,0);
+     s->active=1;s->stage=4;GWD_REPORT_STAGE(445,0);return 0;
+ }
+-static inline int gwd_reo_queue(struct gwd_state *s,const struct gwd_io *io,unsigned tid,uint64_t *dma) {
++__attribute__((noinline, minsize)) static int gwd_reo_queue(struct gwd_state *s,const struct gwd_io *io,unsigned tid,uint64_t *dma) {
+     if(!s || !gwd_valid(io) || !dma || !s->active || !s->peer_mapped || tid>16)return GWD_ARGUMENT;
+     if(!s->queues) {
+         if(s->next_queue_bank>=GWD_QUEUE_BANKS)return GWD_NOT_READY;
+@@ -472,9 +516,169 @@ static inline int gwd_send(struct gwd_state *s,const struct gwd_io *io,const voi
+     io->write(io->context,0xa4408c,(2u<<1)|(1u<<11)|(1u<<14));
+     io->sync(io->context,buffer,bytes,1);io->sync(io->context,descriptor,32,1);r->head=next;gwd_ring_publish(io,r);return 0;
+ }
++__attribute__((noinline, minsize)) static void gwd_ap_reset(struct gwd_state *s) {
++    if(!s)return;
++    s->ap_mode=0;s->ap_vdev=0;s->pmac=0;s->pdev=0;s->ap_encrypted=0;s->ap_bank_configured=0;s->amsdu_valid=0;
++    s->ap_tx_comp_logged=0;s->ap_gen_ctrl_saved=0;s->ap_saved_gen_ctrl=0;s->ap_flush_head=s->ap_flush_tail=0;
++    gwd_zero(s->ap_peers,sizeof(s->ap_peers));
++}
++__attribute__((noinline, minsize)) static void gwd_ap_begin(struct gwd_state *s,unsigned vdev,unsigned pmac,unsigned pdev,unsigned encrypted) {
++    if(!s)return;
++    gwd_ap_reset(s);
++    s->ap_mode=1;s->ap_vdev=vdev;s->pmac=pmac;s->pdev=pdev;s->ap_encrypted=encrypted?1u:0u;
++}
++__attribute__((noinline, minsize)) static int gwd_ap_register_peer(struct gwd_state *s,const uint8_t mac[6],unsigned is_self,unsigned *out_slot) {
++    if(!s || !mac || !s->ap_mode)return GWD_ARGUMENT;
++    for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++        if(s->ap_peers[i].used && gwd_same(s->ap_peers[i].mac,mac)) {
++            s->ap_peers[i].is_self=is_self?1u:0u;
++            if(out_slot)*out_slot=i;
++            return 0;
++        }
++    }
++    for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++        if(!s->ap_peers[i].used) {
++            gwd_zero(&s->ap_peers[i],sizeof(s->ap_peers[i]));
++            s->ap_peers[i].used=1;s->ap_peers[i].is_self=is_self?1u:0u;
++            if(!is_self)s->ap_peers[i].reo_bank=(s->ap_reo_next++)%GWD_AP_REO_BANKS;
++            gwq_copy(s->ap_peers[i].mac,mac,6);
++            if(out_slot)*out_slot=i;
++            return 0;
++        }
++    }
++    return GWD_FULL;
++}
++__attribute__((noinline, minsize)) static void gwd_ap_unregister_peer(struct gwd_state *s,const uint8_t mac[6]) {
++    if(!s || !mac)return;
++    for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++        if(s->ap_peers[i].used && gwd_same(s->ap_peers[i].mac,mac)) {
++            if(!s->ap_peers[i].is_self && s->ap_peers[i].queues && ((s->ap_flush_tail-s->ap_flush_head)&15u)<15u) {
++                s->ap_flush_q[s->ap_flush_tail&15u]=(uint8_t)s->ap_peers[i].reo_bank;
++                s->ap_flush_tail++;
++            }
++            gwd_zero(&s->ap_peers[i],sizeof(s->ap_peers[i]));
++            return;
++        }
++    }
++}
++static inline struct gwd_ap_peer *gwd_ap_find_mac(struct gwd_state *s,const uint8_t mac[6]) {
++    if(!s || !mac || !s->ap_mode)return NULL;
++    for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++)
++        if(s->ap_peers[i].used && gwd_same(s->ap_peers[i].mac,mac))return &s->ap_peers[i];
++    return NULL;
++}
++static inline struct gwd_ap_peer *gwd_ap_find_peer_id(struct gwd_state *s,unsigned peer_id) {
++    if(!s || !s->ap_mode)return NULL;
++    for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++)
++        if(s->ap_peers[i].used && s->ap_peers[i].mapped && !s->ap_peers[i].is_self && s->ap_peers[i].peer_id==peer_id)
++            return &s->ap_peers[i];
++    return NULL;
++}
++__attribute__((noinline, minsize)) static int gwd_ap_reo_queue(struct gwd_state *s,const struct gwd_io *io,unsigned slot,unsigned tid,uint64_t *dma) {
++    if(!s || !gwd_valid(io) || !dma || !s->active || !s->ap_mode || slot>=GWD_AP_MAX_PEERS || tid>16)return GWD_ARGUMENT;
++    struct gwd_ap_peer *ap=&s->ap_peers[slot];
++    if(!ap->used || !ap->mapped)return GWD_NOT_READY;
++    size_t offset=GWD_AP_QUEUES+(size_t)(ap->reo_bank%GWD_AP_REO_BANKS)*GWD_QUEUE_BANK_BYTES+(size_t)tid*1024u;
++    uint8_t *p=io->memory+offset;
++    unsigned ac=tid==1||tid==2?0:tid==4||tid==5?2:tid==6||tid==7?3:1;
++    gwd_zero(p,1024);gwq_w32(p,0xddbeef84);gwq_w32(p+4,tid);
++    gwq_w32(p+8,3|(ac<<5)|(tid==16?1u<<8:1u<<11)|(1u<<27));
++    if(tid!=16)for(unsigned i=0;i<3;i++)gwq_w32(p+128+i*128,((0xadbeefu+(i<<20))<<8)|0x94);
++    io->sync(io->context,offset,1024,1);ap->queues|=1u<<tid;
++    *dma=io->dma+offset;return 0;
++}
++__attribute__((noinline, minsize)) static void gwd_ap_setup_tcl(struct gwd_state *s,const struct gwd_io *io) {
++    if(!s || !gwd_valid(io))return;
++    unsigned pmac=s->pmac&3u;
++    uint32_t b0=0x0404u|(pmac<<15); /* Bank 0: ETHERNET + ADDRX_EN + pmac_id */
++    io->write(io->context,0xa4408c,b0);
++    /* Clear TCL_R0_GEN_CTRL.CCE_EN (bit 3 at 0xa4403c) during SoftAP so hardware
++     * CCE rules do not divert DHCP (UDP 67/68) or ARP (0x0806) to TCL2FW. */
++    uint32_t gen=io->read(io->context,0xa4403c);
++    if(gen!=UINT32_MAX) {
++        if(!s->ap_gen_ctrl_saved){s->ap_saved_gen_ctrl=gen;s->ap_gen_ctrl_saved=1;}
++        if(gen&0x8u)io->write(io->context,0xa4403c,gen&~0x8u);
++    }
++    uint32_t rb=io->read(io->context,0xa4403c);
++    s->ap_bank_configured=1;
++    IOLog("HOUJI AP: TCL ready pmac=%u b0=0x%x gen=0x%x->0x%x\n",pmac,b0,gen,rb);
++}
++__attribute__((noinline, minsize)) static void gwd_ap_restore_tcl(struct gwd_state *s,const struct gwd_io *io) {
++    if(!s || !gwd_valid(io))return;
++    if(s->ap_gen_ctrl_saved) {
++        io->write(io->context,0xa4403c,s->ap_saved_gen_ctrl);
++        s->ap_gen_ctrl_saved=0;
++    }
++    io->write(io->context,0xa4408c,0x4804u);
++    io->write(io->context,0xa44090,0x4802u);
++}
++__attribute__((noinline, minsize)) static int gwd_ap_tx_one(struct gwd_state *s,const struct gwd_io *io,
++    const uint8_t *dst,const uint8_t *frame,size_t n,uint32_t token) {
++    struct gwd_ring *r=&s->ring[GWD_TCL];
++    unsigned next=(r->head+1)&(r->count-1);
++    if(next==r->tail)return GWD_FULL;
++    unsigned slot;for(slot=0;slot<GWD_TX_COUNT;slot++)if(!s->tx_owned[slot])break;
++    if(slot==GWD_TX_COUNT)return GWD_FULL;
++    uint32_t cookie=(s->tx_cookie[slot]?s->tx_cookie[slot]+GWD_TX_COUNT:GWD_TX_COUNT+slot)&0xfffff;
++    size_t buffer=GWD_TX_BUFFERS+slot*GWD_BUFFER,descriptor=r->desc+r->head*32;
++    uint8_t *p=io->memory+buffer;
++    gwq_copy(p,frame,n);
++    gwq_copy(p,dst,6);
++    uint32_t i3=1u|((s->ap_vdev&0xffu)<<24)|((s->pmac&3u)<<9);
++    uint8_t *d=io->memory+descriptor;gwd_zero(d,32);
++    gwd_address(d,io->dma+buffer,5,cookie);
++    gwq_w32(d+8,0u);             /* Bank 0 */
++    gwq_w32(d+12,0x0401u<<16);   /* Safe meta (ignored by TQM, prevents TCL2FW crash) */
++    gwq_w32(d+16,(uint32_t)n);
++    gwq_w32(d+20,i3);
++    gwq_w32(d+24,0u);
++    s->tx_cookie[slot]=cookie;s->tx_token[slot]=token;s->tx_owned[slot]=1;s->tx_pending++;
++    io->sync(io->context,buffer,n,1);io->sync(io->context,descriptor,32,1);
++    r->head=next;
++    return 0;
++}
++__attribute__((noinline, minsize)) static int gwd_ap_send(struct gwd_state *s,const struct gwd_io *io,const void *v,size_t n,uint32_t token) {
++    const uint8_t *frame=(const uint8_t *)v;
++    if(!s || !gwd_valid(io) || !frame || n<14 || n>1518)return GWD_ARGUMENT;
++    if(!s->active || s->error || !s->ap_mode)return GWD_NOT_READY;
++    if(!s->ap_bank_configured)gwd_ap_setup_tcl(s,io);
++    /* Guard against FW re-enabling CCE_EN on DHCP/ARP frames */
++    unsigned et=((unsigned)frame[12]<<8)|frame[13];
++    if(et==0x0806u || (et==0x0800u && n>=42u && frame[23]==17u && (frame[35]==67u || frame[35]==68u || frame[37]==67u || frame[37]==68u))) {
++        uint32_t g=io->read(io->context,0xa4403c);
++        if(g!=UINT32_MAX && (g&0x8u))io->write(io->context,0xa4403c,g&~0x8u);
++    }
++    int eapol=(et==0x888eu), bcast=(frame[0]&1)!=0;
++    struct gwd_ring *r=&s->ring[GWD_TCL];unsigned tail=0;if(gwd_ring_remote(s,io,r,&tail))return (int)s->error;
++    unsigned consumed=(tail-r->tail)&(r->count-1),pending=(r->head-r->tail)&(r->count-1);
++    if(consumed>pending){gwd_note_ptr(s,r,3,tail);return gwd_fail(s,GWD_POINTER);}r->tail=tail;
++    unsigned rfree=(tail-r->head-1u)&(r->count-1), sfree=0;
++    for(unsigned i=0;i<GWD_TX_COUNT;i++)if(!s->tx_owned[i])sfree++;
++    if(bcast) {
++        /* MCAST-to-UCAST: deliver PTK-encrypted unicast copy to each authorized STA via HW TQM */
++        unsigned na=0;
++        for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++)
++            if(s->ap_peers[i].used && !s->ap_peers[i].is_self && s->ap_peers[i].mapped && s->ap_peers[i].authorized)na++;
++        if(!na)return 0;
++        if(rfree<na || sfree<na)return GWD_FULL;
++        for(unsigned i=0;i<GWD_AP_MAX_PEERS;i++) {
++            struct gwd_ap_peer *t=&s->ap_peers[i];
++            if(!t->used || t->is_self || !t->mapped || !t->authorized)continue;
++            (void)gwd_ap_tx_one(s,io,t->mac,frame,n,token);
++        }
++        gwd_ring_publish(io,r);return 0;
++    }
++    struct gwd_ap_peer *t=gwd_ap_find_mac(s,frame);
++    if(!t || t->is_self || !t->mapped)return GWD_NOT_READY;
++    if(!eapol && !t->authorized)return GWD_NOT_READY;
++    if(!rfree || !sfree)return GWD_FULL;
++    int err=gwd_ap_tx_one(s,io,t->mac,frame,n,token);
++    if(!err)gwd_ring_publish(io,r);
++    return err;
++}
+ /* One MSDU inside an MSDU link descriptor. rx_msdu_desc.info0 carries the
+  * length and the drop/continuation/last flags written by RXDMA. */
+-static inline int gwd_rx_msdu(struct gwd_state *s,const struct gwd_io *io,unsigned slot,uint32_t msdu) {
++__attribute__((noinline, minsize)) static int gwd_rx_msdu(struct gwd_state *s,const struct gwd_io *io,unsigned slot,uint32_t msdu) {
+     /* WCN7850 A-MSDU handling: hardware writes HAL_RX_MSDU_END (tag 197 at p+0)
+      * on every MSDU, but writes HAL_RX_MPDU_START (tag 194 at p+144, carrying
+      * peer_id/BSSID/CCMP/PN) ONLY on FIRST_MSDU_IN_MPDU (msdu & 1). Non-first
+@@ -512,6 +716,48 @@ static inline int gwd_rx_msdu(struct gwd_state *s,const struct gwd_io *io,unsign
+         s->rx_drop_mask|=1u<<8;s->drop_other++;return 0;
+     }
+     const uint8_t *frame=p+GWD_RX_DESC_BYTES+pad;int eapol=frame[12]==0x88 && frame[13]==0x8e;
++    if(s->ap_mode) {
++        if(first_msdu) {
++            unsigned pid=gwq_u16(p+194);
++            struct gwd_ap_peer *ap=gwd_ap_find_peer_id(s,pid);
++            if(!ap || (mpdu&9)!=9 || (mpdu&0x7c00) || !gwd_same(p+218,ap->mac)) {
++                s->amsdu_valid=0;s->rx_drop_mask|=1u<<12;s->drop_other++;
++                if(eapol || s->drop_other<=16u)((void)0);
++                return 0;
++            }
++            if(!eapol && !ap->authorized) {
++                s->amsdu_valid=0;s->rx_drop_mask|=1u<<14;s->drop_other++;
++                if(s->drop_other<=16u)((void)0);
++                return 0;
++            }
++            if(s->ap_encrypted && !eapol) {
++                if(!(mpdu&(1u<<18))) {
++                    s->amsdu_valid=0;s->rx_drop_mask|=1u<<9;s->drop_other++;
++                    if(s->drop_other<=16u)((void)0);
++                    return 0;
++                }
++                unsigned tid=(gwq_u32(p+180)>>15)&15;
++                if(!(mpdu&(1u<<7)))tid=16;
++                uint64_t pn=(uint64_t)gwq_u32(p+164)|((uint64_t)(gwq_u32(p+168)&0xffff)<<32);
++                if(!(mpdu&(1u<<9)) || ((gwq_u32(p+180)>>2)&15)!=6 || ((done>>10)&7) ||
++                   !ap->ptk_valid || (pn+64ULL<ap->pn[tid])) {
++                    s->amsdu_valid=0;s->rx_drop_mask|=1u<<15;s->drop_crypto++;
++                    if(s->drop_crypto<=16u)((void)0);
++                    return 0;
++                }
++                if(pn>ap->pn[tid])ap->pn[tid]=pn;
++            }
++            s->amsdu_valid=(!last_msdu && !eapol)?1u:0u;
++        } else {
++            if(!s->amsdu_valid){s->rx_drop_mask|=1u<<14;s->drop_other++;return 0;}
++            if(last_msdu)s->amsdu_valid=0;
++        }
++        uint32_t rate=gwq_u32(p+96);
++        if(s->rx_packets<16u || eapol)((void)0);
++        if(io->receive(io->context,frame,length))return 0;
++        gwd_rate_observe(&s->rx_rate,io,rate,(rate>>8)&15,(rate>>14)&15,(rate>>18)&7);
++        return 1;
++    }
+     if(first_msdu) {
+         if(!eapol) {
+             s->rx_data_seen++;
+@@ -549,7 +795,7 @@ static inline int gwd_rx_msdu(struct gwd_state *s,const struct gwd_io *io,unsign
+ /* A REO destination entry points at an MSDU link descriptor in the WBM idle
+  * link pool, not at a receive buffer (hal_reo_dest_ring.buf_addr_info). The
+  * link holds six 16-byte MSDU details: address info, rx_msdu_desc, extension. */
+-static inline int gwd_rx_link(struct gwd_state *s,const struct gwd_io *io,uint64_t address) {
++__attribute__((noinline, minsize)) static int gwd_rx_link(struct gwd_state *s,const struct gwd_io *io,uint64_t address) {
+     uint64_t first=io->dma+GWD_LINK_DESC,limit=first+(uint64_t)GWD_LINK_ENTRIES*128;
+     s->rx_fail_off=(uint32_t)(address-io->dma);
+     if(address<first || address+128>limit || (address&127)){s->diag=1;return gwd_fail(s,GWD_COOKIE);}
+@@ -591,7 +837,7 @@ static inline int gwd_rx_slot(struct gwd_state *s,const struct gwd_io *io,const
+ /* Error frames do not stop the interface. Validate the entire bounded link
+  * chain before releasing any member. Firmware addresses are used only as
+  * checked offsets into the driver-owned pool. Unknown ownership is fatal. */
+-static inline int gwd_drop_link(struct gwd_state *s,const struct gwd_io *io,const uint8_t *address) {
++__attribute__((noinline, minsize)) static int gwd_drop_link(struct gwd_state *s,const struct gwd_io *io,const uint8_t *address) {
+     uint8_t links[16][8];unsigned slots[16*6],nlinks=0,nslots=0;
+     uint8_t next[8];gwq_copy(next,address,8);
+     do {
+@@ -644,7 +890,7 @@ static inline int gwd_reo_command(struct gwd_state *s,const struct gwd_io *io,un
+     s->reo_consumed=next;s->reo_ack=0;s->reo_since=io->now_ms(io->context);
+     io->sync(io->context,at,r->entry*4,1);r->head=next;gwd_ring_publish(io,r);return 0;
+ }
+-static inline int gwd_reo_progress(struct gwd_state *s,const struct gwd_io *io) {
++__attribute__((noinline, minsize)) static int gwd_reo_progress(struct gwd_state *s,const struct gwd_io *io) {
+     struct gwd_ring *r=&s->ring[GWD_REO_STATUS];unsigned head;
+     if(gwd_ring_remote(s,io,r,&head))return (int)s->error;
+     while(r->tail!=head) {
+@@ -684,13 +930,20 @@ static inline int gwd_reo_progress(struct gwd_state *s,const struct gwd_io *io)
+         }
+         s->reclaim_phase=GWD_RECLAIM_INVALIDATE;s->reclaim_tid=0;s->reclaim_since=now;
+     }
++    if(s->ap_mode && s->reclaim_phase==GWD_RECLAIM_IDLE && !s->reo_pending && s->ap_flush_head!=s->ap_flush_tail) {
++        s->ap_flush_bank=s->ap_flush_q[s->ap_flush_head&15u]%GWD_AP_REO_BANKS;
++        s->ap_flush_head++;
++        s->reclaim_phase=GWD_RECLAIM_INVALIDATE;s->reclaim_tid=0;s->reclaim_part=3;s->reclaim_since=now;
++    }
+     if(s->reclaim_phase==GWD_RECLAIM_INVALIDATE || s->reclaim_phase==GWD_RECLAIM_FLUSH) {
+-        while(s->reclaim_tid<17 && !(s->queues&(1u<<s->reclaim_tid))) {
++        unsigned qmask=s->ap_mode?0x1ffffu:s->queues;
++        while(s->reclaim_tid<17 && !(qmask&(1u<<s->reclaim_tid))) {
+             s->reclaim_tid++;s->reclaim_part=s->reclaim_tid<16?3:0;
+         }
+         if(s->reclaim_tid<17) {
+             unsigned tag=s->reclaim_phase==GWD_RECLAIM_INVALIDATE?339:283;
+-            uint64_t address=io->dma+GWD_QUEUES+s->reclaim_tid*1024+
++            size_t qbase=s->ap_mode?(GWD_AP_QUEUES+(size_t)s->ap_flush_bank*GWD_QUEUE_BANK_BYTES):GWD_QUEUES;
++            uint64_t address=io->dma+qbase+s->reclaim_tid*1024+
+                 (tag==283?s->reclaim_part*128:0);
+             int error=gwd_reo_command(s,io,tag,address);
+             if(error==GWD_FULL) {
+@@ -699,7 +952,11 @@ static inline int gwd_reo_progress(struct gwd_state *s,const struct gwd_io *io)
+             }
+             return error;
+         }
+-        s->reclaim_phase=s->reclaim_phase==GWD_RECLAIM_INVALIDATE?GWD_RECLAIM_AGE:GWD_RECLAIM_DRAIN;
++        if(s->ap_mode && s->reclaim_phase==GWD_RECLAIM_FLUSH) {
++            s->reclaim_phase=GWD_RECLAIM_IDLE;
++        } else {
++            s->reclaim_phase=s->reclaim_phase==GWD_RECLAIM_INVALIDATE?GWD_RECLAIM_AGE:GWD_RECLAIM_DRAIN;
++        }
+         s->reclaim_since=now;
+     }
+     if(s->reclaim_phase==GWD_RECLAIM_AGE && now-s->reclaim_since>=GWD_REO_AGE_MS) {
+@@ -729,7 +986,7 @@ static inline int gwd_reo_progress(struct gwd_state *s,const struct gwd_io *io)
+ /* Call only after WMI peer-delete response AND HTT unmap were both observed.
+  * peer_deleted is the station state machine's explicit confirmation, not a
+  * timeout substitute. Continue gwd_poll while this returns GWD_NOT_READY. */
+-static inline int gwd_reo_reclaim(struct gwd_state *s,const struct gwd_io *io,unsigned peer_deleted) {
++__attribute__((noinline, minsize)) static int gwd_reo_reclaim(struct gwd_state *s,const struct gwd_io *io,unsigned peer_deleted) {
+     if(!s || !gwd_valid(io) || peer_deleted>1)return GWD_ARGUMENT;
+     if(s->error)return (int)s->error;
+     if(!s->active || !peer_deleted || s->peer_mapped || s->authorized)return GWD_NOT_READY;
+@@ -762,6 +1019,11 @@ static inline int gwd_poll(struct gwd_state *s,const struct gwd_io *io,unsigned
+                 if(!s->tx_owned[slot]) { r->tail=(r->tail+1)&(r->count-1);moved++;continue; }
+                 unsigned source=info&7, status=(info>>13)&15;
+                 if((source!=0 && source!=3) || status!=0) s->tx_bad++;
++                if(s->ap_mode && (s->ap_tx_comp_logged<16u || (status!=0 && s->ap_tx_comp_logged<40u))) {
++                    s->ap_tx_comp_logged++;
++                                    }
++                if(!s->ap_mode && s->tx_packets<2u) {
++                                    }
+                 if(!s->tx_packets) { s->tx_info_first=info; s->tx_info_second=gwq_u32(d+12); }
+                 s->tx_info_last=info; s->tx_info_last2=gwq_u32(d+12);
+                 if (s->tx_packets < sizeof(s->tx_trace) / sizeof(s->tx_trace[0])) {
+@@ -840,7 +1102,7 @@ static inline int gwd_poll(struct gwd_state *s,const struct gwd_io *io,unsigned
+     }
+     return gwd_reo_progress(s,io);
+ }
+-static inline int gwd_stop(struct gwd_state *s,const struct gwd_io *io) {
++__attribute__((noinline, minsize)) static int gwd_stop(struct gwd_state *s,const struct gwd_io *io) {
+     if(!s || !gwd_valid(io))return 0;s->active=s->authorized=0;
+     gwd_rate_reset(s);
+     for(unsigned i=GWD_RINGS;i>0;i--) {
+diff --git a/iokit/Kernel/arm/houji_wifi_mhi.h b/iokit/Kernel/arm/houji_wifi_mhi.h
+index 1357ea3..6a8ab69 100644
+--- a/iokit/Kernel/arm/houji_wifi_mhi.h
++++ b/iokit/Kernel/arm/houji_wifi_mhi.h
+@@ -49,7 +49,7 @@ struct gwm_io {
+ };
+ struct gwm_state {
+     uint32_t stage,error,soc,major,bhi,bhie,chdb,erdb,ee,bhi_status,bhie_status;
+-    uint32_t last_register,last_value,sequence;
++    uint32_t last_register,last_value,sequence,mhi_status,err_ee,err_code,err_dbg1,err_dbg2,err_dbg3;
+     unsigned bus_master,quarantined,running;
+     unsigned ev_cons[2],ev_free[2],cmd_wp,cmd_pending,cmd_slot,cmd_channel,cmd_result;
+     unsigned tx_wp,tx_rp,rx_wp,rx_rp;
+@@ -241,7 +241,17 @@ static inline int gwm_poll(const struct gwm_io *b,struct gwm_state *s,unsigned b
+     if(!s->bus_master || !budget) return GWM_ARGUMENT;
+     if(!s->in_m2 && !s->allow_m2) {
+         uint32_t status=gwm_read(b,s,0x48);
+-        if(status==0xffffffffu || (status&4)) return gwm_fail(b,s,GWM_REGISTER);
++        if(status==0xffffffffu || (status&4)) {
++            s->mhi_status=status;
++            if(status!=0xffffffffu && s->bhi) {
++                s->err_ee=gwm_read(b,s,s->bhi+0x28);
++                s->err_code=gwm_read(b,s,s->bhi+0x30);
++                s->err_dbg1=gwm_read(b,s,s->bhi+0x34);
++                s->err_dbg2=gwm_read(b,s,s->bhi+0x38);
++                s->err_dbg3=gwm_read(b,s,s->bhi+0x3c);
++            }
++            return gwm_fail(b,s,GWM_REGISTER);
++        }
+     }
+     unsigned enter_m2=0;
+     for(unsigned ring=0;ring<2;ring++) {
+@@ -293,7 +303,17 @@ static inline int gwm_poll(const struct gwm_io *b,struct gwm_state *s,unsigned b
+                     gwm_write64(b,s->chdb+21*8,b->dma_base+GWM_RX_RING+s->rx_wp*16);
+                 } else return gwm_fail(b,s,GWM_EVENT_CORRUPT);
+             } else if(type==0x40) {
+-                if(ring || code>2) return gwm_fail(b,s,GWM_STATE_TIMEOUT);
++                if(ring || code>2) {
++                    s->err_ee=code;
++                    if(s->bhi) {
++                        s->mhi_status=gwm_read(b,s,0x48);
++                        s->err_code=gwm_read(b,s,s->bhi+0x30);
++                        s->err_dbg1=gwm_read(b,s,s->bhi+0x34);
++                        s->err_dbg2=gwm_read(b,s,s->bhi+0x38);
++                        s->err_dbg3=gwm_read(b,s,s->bhi+0x3c);
++                    }
++                    return gwm_fail(b,s,GWM_STATE_TIMEOUT);
++                }
+                 s->ee=code;
+             } else if(type==0x20) {
+                 if(ring || code==0xff || code==0) return gwm_fail(b,s,GWM_STATE_TIMEOUT);
+diff --git a/iokit/Kernel/arm/houji_wifi_network.h b/iokit/Kernel/arm/houji_wifi_network.h
+index 7f09ce1..124219f 100644
+--- a/iokit/Kernel/arm/houji_wifi_network.h
++++ b/iokit/Kernel/arm/houji_wifi_network.h
+@@ -301,7 +301,7 @@ static inline int gwn_get(const struct gwn_view *s,const struct gwi_request *q,v
+         /* 20H392 checks bit 22 (cap[2] bit 6) before multi-SSID scans,
+          * bit 46 (cap[5] bit 6) for event-driven scan/join completion,
+          * and bit 75 (cap[9] bit 3) before emitting SAE auth 0x1000. */
+-        p[0]=(1u<<2)|(1u<<3)|(1u<<6);
++        p[0]=(1u<<2)|(1u<<3)|(1u<<6)|(1u<<7); /* AES, AES_CCM, PMGT, HOSTAP */
+         p[1]=(1u<<1)|(1u<<2)|(1u<<6);
+         p[2]=(1u<<1)|(1u<<3)|(1u<<6);
+         p[5]=(1u<<6);
+diff --git a/iokit/Kernel/arm/houji_wifi_network_impl.h b/iokit/Kernel/arm/houji_wifi_network_impl.h
+index 7dccbd0..34dd761 100644
+--- a/iokit/Kernel/arm/houji_wifi_network_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_network_impl.h
+@@ -12,8 +12,13 @@ static void gd_sync(void *v,size_t offset,size_t bytes,int) {
+ }
+ static int gd_receive(void *v,const void *data,size_t bytes) {
+     houji_wifi_runtime *r=(houji_wifi_runtime *)v;const uint8_t *p=(const uint8_t *)data;
+-    if(!p || bytes<14 || bytes>GWN_FRAME_BYTES || !r->powered || r->disconnect_pending ||
++    if(!p || bytes<14 || bytes>GWN_FRAME_BYTES || !r->powered ||
+        __atomic_load_n(&r->stopping,__ATOMIC_ACQUIRE))return 1;
++    if(r->dp.ap_mode) {
++        if(r->ap.phase==GWAP_RUNNING && r->ap_interface && gwn_enqueue(&r->rx_queue,p,bytes))return 0;
++        r->net_rx_drops++;return 1;
++    }
++    if(r->disconnect_pending)return 1;
+     if(p[12]==0x88 && p[13]==0x8e) {
+         IOLog("HOUJI WIFI EAPOL-RX: bytes=%zu mac_ok=%u bssid_ok=%u sec=%u mapped=%u phase=%u q=%u info=0x%04x\n",
+             bytes,(unsigned)gwd_same(p,r->mac),(unsigned)gwd_same(p+6,r->station.request.bss.bssid),
+@@ -40,6 +45,7 @@ static void gd_complete(void *v,uint32_t token,unsigned status) {
+ }
+ static void gd_peer(void *v,unsigned vdev,const uint8_t *mac,unsigned peer,int mapped) {
+     houji_wifi_runtime *r=(houji_wifi_runtime *)v;
++    if(r->ap.phase>GWAP_WAIT_STA_IDLE && vdev==GWAP_VDEV_ID){gwap_peer_map(&r->ap,vdev,mac,peer,(unsigned)mapped);return;}
+     gwt_peer_map(&r->station,vdev,mac,peer,(unsigned)mapped);
+ }
+ static int gd_connect(void *v) {houji_wifi_runtime *r=(houji_wifi_runtime *)v;return gwd_connect(&r->dp,&r->dio);}
+@@ -187,6 +193,12 @@ static int gn_prepare(houji_wifi_runtime *r) {
+     int error=gwt_init(&r->station,&r->wmi,&r->wio,&ops);if(error)return error;
+     struct gwt_security_ops security={r,gns_auth_start,gns_auth_rx,gns_mgmt_rx,gns_mgmt_tx,gns_protected_ready};
+     error=gwt_set_security_ops(&r->station,&security);if(error)return error;
++    r->wmi.event_context=r;
++    r->wmi.event=[](void *ctx,unsigned ev,const uint8_t *pkt,size_t len) {
++        houji_wifi_runtime *rt=(houji_wifi_runtime *)ctx;
++        if(rt->ap.phase<=GWAP_WAIT_STA_IDLE)gwt_event(&rt->station,ev,pkt,len);
++        else gwap_event(&rt->ap,&rt->wmi,&rt->wio,&rt->dp,&rt->dio,ev,pkt,len);
++    };
+     r->wmi.service_context=r;r->wmi.connect_services=gd_connect;r->wmi.htc_control=gd_control;r->wmi.htc_data=gd_htt;
+     return gwd_prepare(&r->dp,&r->dio);
+ }
+@@ -210,6 +222,7 @@ static void gn_disable(houji_wifi_runtime *r) {
+     r->retry_at=r->next_roam_scan=r->join_deadline=0;
+     gwn_clear(&r->tx_queue,sizeof(r->tx_queue));gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
+     gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
++    r->ap_active=0;r->ap.requested=0;r->ap.phase=GWAP_IDLE;gwd_ap_reset(&r->dp);
+ }
+ static int gn_begin_rsn(houji_wifi_runtime *r) {
+     uint8_t association[192];size_t association_bytes=gwt_assoc_frame(&r->station,association);
+@@ -249,6 +262,8 @@ static void gn_work(houji_wifi_runtime *r) {
+     gn_session_tick(r);
+     gns_tick(r);
+     gwt_tick(&r->station);
++    gwap_tick(&r->ap,&r->wmi,&r->wio,&r->dp,&r->dio,&r->station,
++        &r->disconnect_pending,&r->reclaim_pending,&r->tx_queue,&r->net_token);
+     if(r->station.phase==GWT_KEY_WAIT && !r->rsn_started && r->join.has_pmk) {
+         if(gn_begin_rsn(r)){r->net_result=GWN_RESULT_RSN_TIMEOUT;(void)gwt_disconnect(&r->station,15);}
+     }
+@@ -273,8 +288,11 @@ static void gn_work(houji_wifi_runtime *r) {
+     if(r->station.phase==GWT_STOPPING || r->station.phase==GWT_FAILED || r->station.phase==GWT_IDLE) {
+         if(!r->join_pending){gwr_clear(&r->rsn);gwn_clear(&r->join,sizeof(r->join));r->rsn_started=0;}
+         if(!r->join_pending && (!r->profile_connected || r->retry_count>=3 || r->station.phase==GWT_FAILED))gn_forget_profile(r);
+-        gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
+-        gwn_clear(&r->rx_queue,sizeof(r->rx_queue));gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
++        if(r->ap.phase==GWAP_IDLE) {
++            gwn_clear(&r->tx_queue,sizeof(r->tx_queue));
++            gwn_clear(&r->rx_queue,sizeof(r->rx_queue));
++        }
++        gwn_clear(&r->eapol_queue,sizeof(r->eapol_queue));
+     }
+     for(unsigned i=0;i<64 && r->tx_queue.count && r->dp.authorized && !r->wmi.scanning;i++) {
+         const struct gwn_packet *p=gwn_front(&r->tx_queue);
+@@ -283,12 +301,16 @@ static void gn_work(houji_wifi_runtime *r) {
+         if(error)break;
+     }
+ }
+-static void gn_event(unsigned code,const void *body,size_t bytes) {
+-    uint8_t data[16+540]={0};if(bytes>540 || (bytes && !body))return;
+-    gwq_copy(data,"en0",4);if(bytes)gwq_copy(data+16,body,bytes);
++static void gn_event_if(const char *ifname,unsigned code,const void *body,size_t bytes) {
++    uint8_t data[16+540]={0};if(!ifname || bytes>540 || (bytes && !body))return;
++    size_t nlen=strlen(ifname);if(nlen>15u)nlen=15u;
++    gwq_copy(data,ifname,nlen);if(bytes)gwq_copy(data+16,body,bytes);
+     struct kev_msg event;bzero(&event,sizeof(event));event.vendor_code=1;event.kev_class=6;event.kev_subclass=1;event.event_code=code;
+     event.dv[0].data_ptr=data;event.dv[0].data_length=16+bytes;(void)kev_post_msg(&event);
+ }
++static void gn_event(unsigned code,const void *body,size_t bytes) {
++    gn_event_if("en0",code,body,bytes);
++}
+ /* Called without the runtime lock: the network stack may synchronously
+  * call output/ioctl back into this driver while consuming an input packet. */
+ static void gn_deliver(houji_wifi_runtime *r) {
+@@ -327,9 +349,11 @@ static void gn_deliver(houji_wifi_runtime *r) {
+         }
+         if(result==GWN_RESULT_SUCCESS && security){uint32_t status=0;gn_event(20,&status,sizeof(status));}
+     }
++    struct gwn_packet packet;
+     for(unsigned budget=0;budget<512;budget++) {
+-        struct gwn_packet packet;
+-        IOLockLock(r->lock);const struct gwn_packet *p=gwn_front(&r->rx_queue);
++        IOLockLock(r->lock);
++        if(r->dp.ap_mode){IOLockUnlock(r->lock);break;}
++        const struct gwn_packet *p=gwn_front(&r->rx_queue);
+         if(!p){IOLockUnlock(r->lock);break;}
+         if(!r->powered || !r->dp.authorized || r->disconnect_pending){gwn_clear(&r->rx_queue,sizeof(r->rx_queue));IOLockUnlock(r->lock);break;}
+         packet=*p;gwn_pop(&r->rx_queue);IOLockUnlock(r->lock);
+@@ -352,6 +376,59 @@ static void gn_deliver(houji_wifi_runtime *r) {
+         bpf_tap_in(r->interface,HOUJI_DLT_EN10MB,m,NULL,0);
+         mbuf_adj(m,14);(void)ifnet_input(r->interface,m,NULL);
+     }
++    /* Deliver AP kern_events and ap1 link changes outside r->lock */
++    unsigned ap_link=0,ap_up=0,ap_pwr=0;
++    struct gwap_ev ap_evs[GWAP_EV_CAP];unsigned ap_ev_n=0;
++    IOLockLock(r->lock);
++    ap_link=r->ap.link_pending;r->ap.link_pending=0;ap_up=r->ap.link_up;
++    ap_pwr=r->ap.power_ev_pending;r->ap.power_ev_pending=0;
++    while(ap_ev_n<GWAP_EV_CAP && gwap_pop_ev(&r->ap,&ap_evs[ap_ev_n]))ap_ev_n++;
++    IOLockUnlock(r->lock);
++    if(ap_pwr)gn_event_if("ap1",1u,NULL,0u);
++    if(ap_link && r->ap_interface) {
++        (void)ifnet_set_flags(r->ap_interface,ap_up?IFF_RUNNING:0,IFF_RUNNING);
++        struct net_event_data adata;bzero(&adata,sizeof(adata));
++        adata.if_family=IFNET_FAMILY_ETHERNET;adata.if_unit=1;strlcpy(adata.if_name,"ap",sizeof(adata.if_name));
++        struct kev_msg aev;bzero(&aev,sizeof(aev));aev.vendor_code=KEV_VENDOR_APPLE;
++        aev.kev_class=KEV_NETWORK_CLASS;aev.kev_subclass=KEV_DL_SUBCLASS;
++        aev.event_code=ap_up?KEV_DL_LINK_ON:KEV_DL_LINK_OFF;
++        aev.dv[0].data_ptr=&adata;aev.dv[0].data_length=sizeof(adata);(void)kev_post_msg(&aev);
++        gn_event_if("ap1",8u,NULL,0u);
++        if(ap_up)gn_event(30u,NULL,0u); /* APPLE80211_M_WIFI_DIRECT_GROUP_STARTED on en0 for wifid */
++        IOLog("HOUJI AP: delivered ap1 link=%u events (en0_ev30=%u)\n",ap_up,ap_up?1u:0u);
++    }
++    for(unsigned i=0;i<ap_ev_n;i++) {
++        gn_event_if("ap1",ap_evs[i].code,ap_evs[i].len?ap_evs[i].body:NULL,ap_evs[i].len);
++        if(ap_evs[i].code==12u || ap_evs[i].code==13u) {
++            gn_event(ap_evs[i].code,ap_evs[i].len?ap_evs[i].body:NULL,ap_evs[i].len);
++        }
++    }
++    for(unsigned budget=0;budget<512;budget++) {
++        IOLockLock(r->lock);
++        if(!r->dp.ap_mode){IOLockUnlock(r->lock);break;}
++        const struct gwn_packet *p=gwn_front(&r->rx_queue);
++        if(!p){IOLockUnlock(r->lock);break;}
++        if(!r->powered || r->ap.phase!=GWAP_RUNNING){gwn_clear(&r->rx_queue,sizeof(r->rx_queue));IOLockUnlock(r->lock);break;}
++        packet=*p;gwn_pop(&r->rx_queue);IOLockUnlock(r->lock);
++        if(!r->ap_interface)continue;
++        mbuf_t m=NULL;unsigned chunks=1;
++        if(mbuf_allocpacket(MBUF_DONTWAIT,packet.bytes,&chunks,&m))continue;
++        if(mbuf_copyback(m,0,packet.bytes,packet.data,MBUF_DONTWAIT)){mbuf_freem(m);continue;}
++        (void)mbuf_pkthdr_setrcvif(m,r->ap_interface);mbuf_pkthdr_setheader(m,mbuf_data(m));
++        if(packet.data[0]==255 && packet.data[1]==255 && packet.data[2]==255 &&
++           packet.data[3]==255 && packet.data[4]==255 && packet.data[5]==255)(void)mbuf_setflags_mask(m,MBUF_BCAST,MBUF_BCAST);
++        else if(packet.data[0]&1)(void)mbuf_setflags_mask(m,MBUF_MCAST,MBUF_MCAST);
++        if(r->ap.data_rx_logged<32u) {
++            unsigned n=++r->ap.data_rx_logged;
++            unsigned et=((unsigned)packet.data[12]<<8)|packet.data[13];
++            IOLog("HOUJI AP DATA-RX #%u: bytes=%zu src=%02x:%02x:%02x:%02x:%02x:%02x et=0x%04x\n",
++                n,packet.bytes,packet.data[6],packet.data[7],packet.data[8],
++                packet.data[9],packet.data[10],packet.data[11],et);
++        }
++        (void)ifnet_stat_increment_in(r->ap_interface,1u,(u_int32_t)packet.bytes,0u);
++        bpf_tap_in(r->ap_interface,HOUJI_DLT_EN10MB,m,NULL,0);
++        mbuf_adj(m,14);(void)ifnet_input(r->ap_interface,m,NULL);
++    }
+ }
+ static int gn_query(houji_wifi_runtime *r,const struct gwi_request &q,void *output,size_t *bytes,struct gwi_cursor *cursor,int *handled) {
+     *handled=0;
+@@ -436,6 +513,7 @@ static int gn_query(houji_wifi_runtime *r,const struct gwi_request &q,void *outp
+             if(capacity){gwq_copy(output,q.data,q.bytes);*bytes=q.bytes;}
+             return GWI_OK;
+         }
++        if(r->ap.phase!=GWAP_IDLE || r->ap.requested)return GWI_BUSY;
+         if(r->join_pending || r->disconnect_pending || r->scan_pending || r->wmi.scanning ||
+            (r->station.phase!=GWT_IDLE && r->station.phase!=GWT_RUN && r->station.phase!=GWT_STOPPING))return GWI_BUSY;
+         r->scan_request=scan;r->scan_pending=1;
+diff --git a/iokit/Kernel/arm/houji_wifi_session_impl.h b/iokit/Kernel/arm/houji_wifi_session_impl.h
+index c4e59f8..85bf6b7 100644
+--- a/iokit/Kernel/arm/houji_wifi_session_impl.h
++++ b/iokit/Kernel/arm/houji_wifi_session_impl.h
+@@ -81,6 +81,16 @@ static void gn_session_tick(houji_wifi_runtime *r) {
+         r->reclaim_pending=r->dp.queues!=0;(void)gwt_disconnect(&r->station,reason);
+     }
+     if(!r->powered)return;
++    if(r->ap.requested || r->ap.phase!=GWAP_IDLE) {
++        if(r->station.phase==GWT_IDLE && !r->station.peer_created && !r->station.peer_mapped &&
++           !r->station.tx_pending && !r->wmi.scanning && (r->reclaim_pending || r->dp.queues)) {
++            int error=gwd_reo_reclaim(&r->dp,&r->dio,1);
++            if(error==GWD_NOT_READY){r->reclaim_pending=1;return;}
++            if(error && r->dp.error)r->dp.queues=0;
++            r->reclaim_pending=0;
++        }
++        return;
++    }
+     if(r->scan_wait && !r->wmi.scanning) {
+         unsigned kind=r->scan_kind;r->scan_wait=r->scan_kind=0;
+         if(r->wmi.scan_id!=r->join_scan_id || r->wmi.scan_status) {
+@@ -169,7 +179,7 @@ static void gn_session_tick(houji_wifi_runtime *r) {
+         }
+         r->reclaim_pending=0;
+     }
+-    if(r->join_pending==GWN_JOIN_LEAVE && r->station.phase==GWT_IDLE && !r->wmi.scanning && !r->reclaim_pending) {
++    if(r->join_pending==GWN_JOIN_LEAVE && r->station.phase==GWT_IDLE && !r->wmi.scanning && !r->reclaim_pending && r->ap.phase==GWAP_IDLE && !r->ap.requested) {
+         r->net_result=GWN_RESULT_PENDING;r->net_status=0;
+         int error=gwd_select_peer(&r->dp,0,r->wmi.pmac,r->wmi.pdev,r->join_request.bss.bssid,r->join_request.security!=GWT_OPEN);
+         if(error==GWD_NOT_READY || (error==GWD_ARGUMENT && r->dp.tx_pending))return;
+@@ -193,7 +203,7 @@ static void gn_session_tick(houji_wifi_runtime *r) {
+         if(!r->join_request.security)gwn_clear(&r->join,sizeof(r->join));
+         if(error){gwr_clear(&r->rsn);r->rsn_started=0;gn_join_failed(r,GWN_RESULT_FAILURE,(unsigned)error);}
+     }
+-    if(!r->join_pending && !r->wmi.scanning && (r->station.phase==GWT_IDLE || r->station.phase==GWT_RUN)) {
++    if(!r->join_pending && !r->wmi.scanning && r->ap.phase==GWAP_IDLE && !r->ap.requested && (r->station.phase==GWT_IDLE || r->station.phase==GWT_RUN)) {
+         if(r->scan_pending) {
+             r->scan_pending=0;int error=gn_begin_scan(r,GWN_SCAN_USER,&r->scan_request);
+             if(error && r->wio.scan_done)r->wio.scan_done(r->wio.context,(unsigned)error,r->wmi.scan_id);

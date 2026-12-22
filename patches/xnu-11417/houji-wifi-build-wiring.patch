@@ -1,0 +1,111 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 0481294..d1475d1 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -35,6 +35,12 @@
+ const char * gIOKernelConfigTables =
+     "("
+     "   {"
++    "     'IOClass'         = IO80211Controller;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = IO80211Controller;"
++    "   },"
++    "   {"
+     "     'IOClass'         = ArmCpu;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IOProbeScore'    = 2000:32;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index ac071ba..1a25e57 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -8,3 +8,8 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ # tightbeamc generated implementation files
+ ./Exclaves/IOService.tightbeam.c		optional iokitcpp config_exclaves
++
++# HOUJI Wi-Fi native driver
++iokit/Kernel/arm/HoujiWiFi.cpp optional iokitcpp
++iokit/Kernel/arm/HoujiPlatformResources.cpp optional iokitcpp
++iokit/Kernel/arm/HoujiPlatformQmp.cpp optional iokitcpp
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+index c382184..8c94cdc 100644
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -178,3 +178,46 @@ do_build_all:: do_all
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
++
++# HOUJI Wi-Fi BearSSL rules
++HOUJI_WIFI_BEARSSL = $(SRCROOT)/libkern/crypto/houji_wifi_bearssl
++houji_wifi_sae_crypto.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_ec_p256_m31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_ec_p256_m31.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_sha2small.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_sha2small.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_ccopy.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_ccopy.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_add.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_add.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_sub.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_sub.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_bitlen.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_bitlen.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decmod.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_decmod.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_decode.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decred.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_decred.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_encode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_encode.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_ninv31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_ninv31.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_montmul.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_montmul.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_muladd.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_muladd.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_tmont.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_tmont.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_modpow.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_modpow.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_rshift.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i31_rshift.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i32_div32.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_i32_div32.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_dec32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_dec32be.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_enc32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
++houji_wifi_sae_enc32be.o_CFLAGS_ADD += -mgeneral-regs-only
+diff --git a/libkern/conf/files b/libkern/conf/files
+index c4684c2..b1362b4 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -137,3 +137,25 @@ libkern/libclosure/runtime.cpp      optional config_blocks
+ libkern/libclosure/libclosuredata.c optional config_blocks
+ 
+ libkern/compression/compression.c	standard
++
++# HOUJI Wi-Fi native driver
++libkern/crypto/houji_wifi_sae_crypto.c optional crypto
++libkern/crypto/houji_wifi_sae_ec_p256_m31.c optional crypto
++libkern/crypto/houji_wifi_sae_sha2small.c optional crypto
++libkern/crypto/houji_wifi_sae_ccopy.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_add.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_sub.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_bitlen.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_decmod.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_decode.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_decred.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_encode.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_ninv31.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_montmul.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_muladd.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_tmont.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_modpow.c optional crypto
++libkern/crypto/houji_wifi_sae_i31_rshift.c optional crypto
++libkern/crypto/houji_wifi_sae_i32_div32.c optional crypto
++libkern/crypto/houji_wifi_sae_dec32be.c optional crypto
++libkern/crypto/houji_wifi_sae_enc32be.c optional crypto

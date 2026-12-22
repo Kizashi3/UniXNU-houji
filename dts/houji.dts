@@ -1,0 +1,34 @@
+/dts-v1/;
+/include/ "sm8650.dtsi"
+
+/ {
+    model = "Xiaomi 14 (houji)";
+    compatible = "xiaomi,houji", "qcom,sm8650", "qcom,pineapple";
+
+    // Export /arm-io/wlan before launchd evaluates com.apple.wifid's
+    // _LimitLoadToDeviceTree: ['wlan', 'marconi-wifi'] condition.
+    wlan {
+        compatible = "qcom,wcn7850";
+        device_type = "wlan";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x2 0x0>;
+    };
+
+    // SM8650 heterogeneous topology for XNU __ARM_AMP__ / CONFIG_SCHED_EDGE:
+    // CPU 0..1 = Cortex-A520 (E-cluster), CPU 2..6 = Cortex-A720 + CPU 7 = Cortex-X4 (P-cluster).
+    cpus {
+        cpu@0   { compatible = "arm,cortex-a520"; unixnu,cluster-type = "E"; status = "okay"; };
+        cpu@100 { compatible = "arm,cortex-a520"; unixnu,cluster-type = "E"; status = "okay"; };
+        cpu@200 { compatible = "arm,cortex-a720"; unixnu,cluster-type = "P"; status = "okay"; };
+        cpu@300 { compatible = "arm,cortex-a720"; unixnu,cluster-type = "P"; status = "okay"; };
+        cpu@400 { compatible = "arm,cortex-a720"; unixnu,cluster-type = "P"; status = "okay"; };
+        cpu@500 { compatible = "arm,cortex-a720"; unixnu,cluster-type = "P"; status = "okay"; };
+        cpu@600 { compatible = "arm,cortex-a720"; unixnu,cluster-type = "P"; status = "okay"; };
+        cpu@700 { compatible = "arm,cortex-x4";   unixnu,cluster-type = "P"; status = "okay"; };
+    };
+};

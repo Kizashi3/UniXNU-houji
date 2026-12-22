@@ -1,0 +1,794 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 1cbabe7..2c63c02 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -606,10 +606,19 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
+                                                     NmAirInspectedArgBuf *out_argbuf);
+ void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+ 
++/* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
++ * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while
++ * ir3_compiler->shader_count is atomic and glsl_type singleton tables are mutex-guarded).
++ * Callers must keep `compiler` alive until all in-flight nm_air_compile() calls have returned. */
+ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                            const NmAirCompileRequest *req,
+                            NmAirCompiledShader *out_shader);
+ 
++/* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
++ * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
++                                NmAirCompiledShader *dst);
++
+ void        nm_air_shader_free(NmAirCompiledShader *shader);
+ 
+ /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 2145d7d..716e402 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2700,6 +2700,83 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     return NM_AIR_OK;
+ }
+ 
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
++                                NmAirCompiledShader *dst) {
++    if (!src || !dst) return NM_AIR_ERR_INVALID_ARGUMENT;
++    if (src == dst) return NM_AIR_OK;
++    std::memset(dst, 0, sizeof(*dst));
++
++    auto dup_raw_array = [](const void *ptr, size_t elem_size, size_t count, bool &oom) -> void * {
++        if (!ptr || count == 0) return nullptr;
++        void *p = std::malloc(elem_size * count);
++        if (!p) {
++            oom = true;
++            return nullptr;
++        }
++        std::memcpy(p, ptr, elem_size * count);
++        return p;
++    };
++    auto dup_cstr = [](const char *s, size_t len, bool &oom) -> char * {
++        if (!s) return nullptr;
++        const size_t n = (len > 0) ? len : std::strlen(s);
++        char *p = static_cast<char *>(std::malloc(n + 1));
++        if (!p) {
++            oom = true;
++            return nullptr;
++        }
++        if (n > 0) std::memcpy(p, s, n);
++        p[n] = '\0';
++        return p;
++    };
++
++    bool oom = false;
++    if (src->ir3_bytes && src->ir3_byte_count > 0) {
++        dst->ir3_bytes = static_cast<uint8_t *>(dup_raw_array(src->ir3_bytes, 1, src->ir3_byte_count, oom));
++        dst->ir3_byte_count = dst->ir3_bytes ? src->ir3_byte_count : 0;
++    }
++    if (src->disasm_utf8) {
++        dst->disasm_utf8 = dup_cstr(src->disasm_utf8, src->disasm_bytes, oom);
++        dst->disasm_bytes = dst->disasm_utf8 ? src->disasm_bytes : 0;
++    }
++    if (src->nir_utf8) {
++        dst->nir_utf8 = dup_cstr(src->nir_utf8, src->nir_bytes, oom);
++        dst->nir_bytes = dst->nir_utf8 ? src->nir_bytes : 0;
++    }
++    if (src->error_detail_utf8) {
++        dst->error_detail_utf8 = dup_cstr(src->error_detail_utf8, 0, oom);
++    }
++
++    dst->reflection = src->reflection;
++    dst->reflection.bindings = nullptr;
++    dst->reflection.inputs = nullptr;
++    dst->reflection.outputs = nullptr;
++    dst->reflection.func_constants = nullptr;
++    dst->reflection.ubo_ranges = nullptr;
++    dst->reflection.inline_samplers = nullptr;
++    dst->reflection.imm_words = nullptr;
++
++    dst->reflection.bindings = static_cast<NmAirBinding *>(
++        dup_raw_array(src->reflection.bindings, sizeof(NmAirBinding), src->reflection.binding_count, oom));
++    dst->reflection.inputs = static_cast<NmAirIoSlot *>(
++        dup_raw_array(src->reflection.inputs, sizeof(NmAirIoSlot), src->reflection.input_count, oom));
++    dst->reflection.outputs = static_cast<NmAirIoSlot *>(
++        dup_raw_array(src->reflection.outputs, sizeof(NmAirIoSlot), src->reflection.output_count, oom));
++    dst->reflection.func_constants = static_cast<NmAirFuncConstInfo *>(
++        dup_raw_array(src->reflection.func_constants, sizeof(NmAirFuncConstInfo), src->reflection.func_constant_count, oom));
++    dst->reflection.ubo_ranges = static_cast<NmAirUboRange *>(
++        dup_raw_array(src->reflection.ubo_ranges, sizeof(NmAirUboRange), src->reflection.ubo_range_count, oom));
++    dst->reflection.inline_samplers = static_cast<NmAirInlineSamplerInfo *>(
++        dup_raw_array(src->reflection.inline_samplers, sizeof(NmAirInlineSamplerInfo), src->reflection.inline_sampler_count, oom));
++    dst->reflection.imm_words = static_cast<uint32_t *>(
++        dup_raw_array(src->reflection.imm_words, sizeof(uint32_t), src->reflection.imm_word_count, oom));
++
++    if (oom) {
++        nm_air_shader_free(dst);
++        return NM_AIR_ERR_OUT_OF_MEMORY;
++    }
++    return NM_AIR_OK;
++}
++
+ void nm_air_shader_free(NmAirCompiledShader *shader) {
+     if (!shader) return;
+     std::free(shader->ir3_bytes);
+diff --git a/cpp/air-to-nir/tests/test_air_cache.cpp b/cpp/air-to-nir/tests/test_air_cache.cpp
+index 054fbbb..b8c9a4d 100644
+--- a/cpp/air-to-nir/tests/test_air_cache.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "air_to_nir/air_cache_cabi.h"
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -8,6 +9,7 @@
+ #include <fstream>
+ #include <string>
+ #include <sys/stat.h>
++#include <thread>
+ #include <vector>
+ 
+ namespace {
+@@ -650,6 +652,97 @@ int main(int argc, char **argv) {
+         std::printf("[PASS] NMAIRPK1 read-only mmap pack loader (hit, miss, bad_magic, bad_offset, bad_sha) verified\n");
+     }
+ 
++    // 10. Deep-copy nm_air_shader_clone() + 8-thread concurrent nm_air_compile() & cache store/load
++    //     sharing the single NmAirCompiler* (Mesa Turnip immutable ir3_compiler contract).
++    {
++        NmAirCompileRequest creq{};
++        creq.metallib_bytes = mtlb.data();
++        creq.metallib_size = mtlb.size();
++        creq.function_name = fn_name;
++        creq.flags = 0u;
++
++        NmAirCompiledShader ref_sh{};
++        if (nm_air_compile(comp, &creq, &ref_sh) != NM_AIR_OK || ref_sh.ir3_byte_count == 0) {
++            std::fprintf(stderr, "FAIL: reference compile for concurrent test failed\n");
++            return 1;
++        }
++        // Deep-copy independence check.
++        NmAirCompiledShader cloned{};
++        if (nm_air_shader_clone(&ref_sh, &cloned) != NM_AIR_OK) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone failed\n");
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        if (!compare_shaders_exact(ref_sh, cloned, "shader_clone")) {
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        if (nm_air_shader_clone(nullptr, &cloned) != NM_AIR_ERR_INVALID_ARGUMENT ||
++            nm_air_shader_clone(&ref_sh, nullptr) != NM_AIR_ERR_INVALID_ARGUMENT) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone null guard failed\n");
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        // Mutating a clone must not alias ref_sh.
++        cloned.ir3_bytes[0] ^= 0xFFu;
++        if (cloned.ir3_bytes[0] == ref_sh.ir3_bytes[0]) {
++            std::fprintf(stderr, "FAIL: nm_air_shader_clone aliased ir3_bytes\n");
++            nm_air_shader_free(&cloned);
++            nm_air_shader_free(&ref_sh);
++            return 1;
++        }
++        nm_air_shader_free(&cloned);
++
++        // Concurrent 8-thread compile + atomic cache store/load sharing `comp`.
++        constexpr int kThreads = 8;
++        const std::string par_dir = cache_dir + "/parallel_8t";
++        std::atomic<int> failures{0};
++        std::vector<std::thread> threads;
++        threads.reserve(kThreads);
++        for (int t = 0; t < kThreads; ++t) {
++            threads.emplace_back([&, t]() {
++                for (int iter = 0; iter < 3; ++iter) {
++                    NmAirCompiledShader out{};
++                    const NmAirStatus st = nm_air_compile(comp, &creq, &out);
++                    if (st != NM_AIR_OK || !compare_shaders_exact(ref_sh, out, "concurrent_compile")) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    NmAirCacheKey k{};
++                    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &creq, &k) != NM_AIR_OK) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    const NmAirCacheStatus cst = nm_air_cache_store(par_dir.c_str(), &k, &out);
++                    if (cst != NM_AIR_CACHE_STORED && cst != NM_AIR_CACHE_HIT) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                        nm_air_shader_free(&out);
++                        return;
++                    }
++                    NmAirCompiledShader loaded{};
++                    if (nm_air_cache_load(par_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &k, &loaded) != NM_AIR_CACHE_HIT ||
++                        !compare_shaders_exact(ref_sh, loaded, "concurrent_cache_load")) {
++                        failures.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    nm_air_shader_free(&loaded);
++                    nm_air_shader_free(&out);
++                }
++                (void)t;
++            });
++        }
++        for (auto &th : threads) th.join();
++        nm_air_shader_free(&ref_sh);
++        if (failures.load() != 0) {
++            std::fprintf(stderr, "FAIL: concurrent 8-thread compile/cache had %d failures\n", failures.load());
++            return 1;
++        }
++        std::printf("[PASS] nm_air_shader_clone + 8-thread concurrent nm_air_compile & atomic cache I/O verified\n");
++    }
++
+     nm_air_compiler_destroy(comp);
+     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
+     return 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3868a90..a2e0ced 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -129,6 +129,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
+ #include <pthread/qos.h>
+ #include <pwd.h>
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
+ #include <deque>
+@@ -3712,6 +3713,28 @@ @implementation NMV2ShadowSyncEntry
+     __weak NMV2Buffer *owner;
+ };
+ 
++#if NM_V2_HAS_AIR_COMPILER
++struct NMV2AirCacheKeyHash {
++    size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
++        size_t h = 0;
++        std::memcpy(&h, k.data(), sizeof(h));
++        return h;
++    }
++};
++
++struct NMV2AirInFlightCompile {
++    std::mutex mu;
++    std::condition_variable cv;
++    uint32_t waiters = 0u; // guarded by NMV2DeviceState::_airInFlightMu
++    bool done = false;     // guarded by `mu`
++    NmAirStatus status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++    NmAirCompiledShader result{}; // valid when done && status == NM_AIR_OK; error_detail_utf8 may be set on error
++    ~NMV2AirInFlightCompile() {
++        nm_air_shader_free(&result);
++    }
++};
++#endif
++
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -3875,16 +3898,24 @@ @interface NMV2DeviceState : NSObject {
+     // submissions referencing their gpuResourceID may still be executing.
+     std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
+     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
+-    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
++    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: guards O(1) compiler lifecycle only (never held across nm_air_compile)
+     os_unfair_lock _bufVaMapLock;
+     std::multimap<uint64_t, NMV2BufVaEntry> _bufVaMap; // live CPU-mapped NMV2Buffer GPU VA ranges (for unaligned argbuf UBO staging)
+ #if NM_V2_HAS_AIR_COMPILER
+-    NmAirCompiler *_airCompiler;
++    std::shared_ptr<NmAirCompiler> _airCompiler; // immutable after create (Mesa Turnip ir3_compiler contract); shared lock-free across compiles
++    uint32_t _airCompilerActiveCompiles;  // guarded by NMV2_AIR_COMPILER_LOCK
+     uint64_t _airCompilerLastUseNs;       // guarded by NMV2_AIR_COMPILER_LOCK
+     BOOL _airCompilerTeardownPending;     // guarded by NMV2_AIR_COMPILER_LOCK
++    std::mutex _airInFlightMu;            // guards _airInFlight single-flight coalescing table (never held while compiling/waiting)
++    std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<NMV2AirInFlightCompile>,
++                       NMV2AirCacheKeyHash> _airInFlight;
+ #endif
+ }
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port;
++#if NM_V2_HAS_AIR_COMPILER
++- (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler;
++- (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp;
++#endif
+ - (void)_dispatchCompletion:(dispatch_block_t)block;
+ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
+ - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
+@@ -4099,9 +4130,9 @@ - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV
+ - (void)_unregisterBufferVa:(uint64_t)gpuVa tokenId:(uint64_t)tokenId;
+ @end
+ 
+-// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
+-// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
+-// submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
++// Guards O(1) NmAirCompiler lifecycle transitions (lazy creation, refcounted lease acquire/release,
++// and idle teardown). Never held across nm_air_compile() or with the device-state lock (`NMV2_LOCK(st)`),
++// matching Mesa Turnip's immutable shared `ir3_compiler` model so concurrent threads compile in parallel.
+ #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
+ 
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+@@ -4302,6 +4333,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefPending.store(false, std::memory_order_relaxed);
+ #if NM_V2_HAS_AIR_COMPILER
++    _airCompilerActiveCompiles = 0u;
+     _airCompilerLastUseNs = 0ULL;
+     _airCompilerTeardownPending = NO;
+ #endif
+@@ -6892,6 +6924,44 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+     return 10000ULL * 1000ULL * 1000ULL;
+ }
+ 
++- (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler {
++    std::shared_ptr<NmAirCompiler> comp;
++    NMV2_AIR_COMPILER_LOCK(self) {
++        if (!_airCompiler) {
++            const uint32_t airChipId = _devInfo.chip_id ? _devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
++            NmAirCompiler *raw = nullptr;
++            if (nm_air_compiler_create(airChipId, &raw) == NM_AIR_OK && raw) {
++                _airCompiler = std::shared_ptr<NmAirCompiler>(raw, nm_air_compiler_destroy);
++            }
++        }
++        if (_airCompiler) {
++            comp = _airCompiler;
++            _airCompilerActiveCompiles += 1u;
++            _airCompilerLastUseNs = nm_v2_uptime_ns();
++        }
++    }
++    return comp;
++}
++
++- (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp {
++    if (!comp) return;
++    BOOL needArmTeardown = NO;
++    NMV2_AIR_COMPILER_LOCK(self) {
++        _airCompilerLastUseNs = nm_v2_uptime_ns();
++        if (_airCompilerActiveCompiles > 0u) {
++            _airCompilerActiveCompiles -= 1u;
++        }
++        if (_airCompiler && !_airCompilerTeardownPending) {
++            _airCompilerTeardownPending = YES;
++            needArmTeardown = YES;
++        }
++    }
++    comp.reset();
++    if (needArmTeardown) {
++        [self _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
++    }
++}
++
+ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+     __weak NMV2DeviceState *weakSelf = self;
+@@ -6899,18 +6969,18 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+         NMV2DeviceState *strongSelf = weakSelf;
+         if (!strongSelf) return;
+         const uint64_t idleNs = nm_v2_air_compiler_idle_teardown_ns();
+-        BOOL destroyed = NO;
++        std::shared_ptr<NmAirCompiler> toDestroy;
+         uint64_t rearmDelayNs = 0ULL;
+         NMV2_AIR_COMPILER_LOCK(strongSelf) {
+             const uint64_t curNs = nm_v2_uptime_ns();
+             const uint64_t lastNs = strongSelf->_airCompilerLastUseNs;
+-            if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
++            if (strongSelf->_airCompiler && strongSelf->_airCompilerActiveCompiles > 0u) {
++                rearmDelayNs = idleNs;
++            } else if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
+                 rearmDelayNs = idleNs - (curNs - lastNs);
+             } else {
+                 if (strongSelf->_airCompiler) {
+-                    nm_air_compiler_destroy(strongSelf->_airCompiler);
+-                    strongSelf->_airCompiler = nullptr;
+-                    destroyed = YES;
++                    toDestroy = std::move(strongSelf->_airCompiler);
+                 }
+                 strongSelf->_airCompilerTeardownPending = NO;
+             }
+@@ -6919,7 +6989,8 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+             [strongSelf _armAirCompilerTeardownWithDelayNs:rearmDelayNs];
+             return;
+         }
+-        if (destroyed) {
++        if (toDestroy) {
++            toDestroy.reset();
+             malloc_zone_pressure_relief(nullptr, 0);
+         }
+     });
+@@ -9826,10 +9897,7 @@ - (void)dealloc {
+         }
+     }
+ #if NM_V2_HAS_AIR_COMPILER
+-    if (_airCompiler) {
+-        nm_air_compiler_destroy(_airCompiler);
+-        _airCompiler = nullptr;
+-    }
++    _airCompiler.reset();
+ #endif
+     for (int i = 0; i < 8; ++i) {
+         _wavePvtMemBOs[i] = nil;
+@@ -10517,22 +10585,13 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
+     return dispatch_get_global_queue(qos, 0);
+ }
+ 
+-// NS-inspired (ios-on-switch-lmao 32d576be) bounded async shader/PSO compile dispatcher at caller QoS
+-// (capped at USER_INITIATED): caps concurrent background compilations to 3 so cold-start / streaming
+-// compile storms never starve foreground render/dispatch threads or NativeAdrenoMetalV2.submit.
++// Dispatch asynchronous shader/PSO compile work onto the global concurrent GCD queue at caller QoS
++// (capped at USER_INITIATED), matching Apple Metal's async completionHandler scheduling without an
++// ad-hoc semaphore throttle (which both under-utilizes CPU cores and causes libdispatch worker
++// overcommit when >N async compiles are queued).
+ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     if (!block) return;
+-    static dispatch_semaphore_t sCompileSem = nil;
+-    static dispatch_once_t sOnce;
+-    dispatch_once(&sOnce, ^{
+-        sCompileSem = dispatch_semaphore_create(3);
+-    });
+-    dispatch_block_t copied = [block copy];
+-    dispatch_async(nm_v2_async_compile_queue(), ^{
+-        dispatch_semaphore_wait(sCompileSem, DISPATCH_TIME_FOREVER);
+-        copied();
+-        dispatch_semaphore_signal(sCompileSem);
+-    });
++    dispatch_async(nm_v2_async_compile_queue(), [block copy]);
+ }
+ 
+ static inline uint64_t nm_v2_next_trace_id(void) {
+@@ -20413,33 +20472,78 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                                 req.function_name ? req.function_name : "?");
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+             } else {
+-                BOOL needArmTeardown = NO;
+-                NMV2_AIR_COMPILER_LOCK(st) {
+-                    if (!st->_airCompiler) {
+-                        const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-                        (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
++                // Single-flight coalescing per NmAirCacheKey (matches Apple MTLCompilerService /
++                // Mesa pipeline cache deduplication) while allowing distinct shaders to compile
++                // concurrently across all threads via the shared immutable NmAirCompiler.
++                std::shared_ptr<NMV2AirInFlightCompile> inFlight;
++                std::array<uint8_t, 32> keyArr{};
++                BOOL isWaiter = NO;
++                if (haveKey) {
++                    std::memcpy(keyArr.data(), cacheKey.bytes, sizeof(keyArr));
++                    std::lock_guard<std::mutex> lk(st->_airInFlightMu);
++                    auto it = st->_airInFlight.find(keyArr);
++                    if (it != st->_airInFlight.end()) {
++                        inFlight = it->second;
++                        inFlight->waiters += 1u;
++                        isWaiter = YES;
++                    } else {
++                        inFlight = std::make_shared<NMV2AirInFlightCompile>();
++                        st->_airInFlight.emplace(keyArr, inFlight);
+                     }
+-                    if (st->_airCompiler) {
+-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                        ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+-                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                        if (!st->_airCompilerTeardownPending) {
+-                            st->_airCompilerTeardownPending = YES;
+-                            needArmTeardown = YES;
+-                        }
++                }
++
++                if (isWaiter && inFlight) {
++                    std::unique_lock<std::mutex> wlk(inFlight->mu);
++                    inFlight->cv.wait(wlk, [&]() { return inFlight->done; });
++                    ast = inFlight->status;
++                    if (ast == NM_AIR_OK) {
++                        ast = nm_air_shader_clone(&inFlight->result, &compiled);
++                    } else if (inFlight->result.error_detail_utf8) {
++                        compiled.error_detail_utf8 = strdup(inFlight->result.error_detail_utf8);
++                    }
++                } else {
++                    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
++                    if (comp) {
++                        ast = nm_air_compile(comp.get(), &req, &compiled);
++                        [st _releaseAirCompiler:std::move(comp)];
+                     } else {
+                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+-                }
+-                if (ast == NM_AIR_OK && haveKey && cacheDir) {
+-                    // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+-                }
+-                if (ast == NM_AIR_OK) {
+-                    [st _scheduleDebouncedMallocRelief];
+-                }
+-                if (needArmTeardown) {
+-                    [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
++                    if (ast == NM_AIR_OK && haveKey && cacheDir) {
++                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
++                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    }
++                    if (inFlight) {
++                        bool hasWaiters = false;
++                        {
++                            std::lock_guard<std::mutex> lk(st->_airInFlightMu);
++                            auto it = st->_airInFlight.find(keyArr);
++                            if (it != st->_airInFlight.end() && it->second == inFlight) {
++                                st->_airInFlight.erase(it);
++                            }
++                            hasWaiters = (inFlight->waiters > 0u);
++                        }
++                        NmAirStatus publishStatus = ast;
++                        if (hasWaiters) {
++                            if (ast == NM_AIR_OK) {
++                                const NmAirStatus clSt = nm_air_shader_clone(&compiled, &inFlight->result);
++                                if (clSt != NM_AIR_OK) {
++                                    publishStatus = clSt;
++                                }
++                            } else if (compiled.error_detail_utf8) {
++                                inFlight->result.error_detail_utf8 = strdup(compiled.error_detail_utf8);
++                            }
++                        }
++                        {
++                            std::lock_guard<std::mutex> wlk(inFlight->mu);
++                            inFlight->status = publishStatus;
++                            inFlight->done = true;
++                        }
++                        inFlight->cv.notify_all();
++                    }
++                    if (ast == NM_AIR_OK) {
++                        [st _scheduleDebouncedMallocRelief];
++                    }
+                 }
+             }
+         }
+@@ -20450,30 +20554,16 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                             req.function_name ? req.function_name : "?");
+             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+         } else {
+-            BOOL needArmTeardown = NO;
+-            NMV2_AIR_COMPILER_LOCK(st) {
+-                if (!st->_airCompiler) {
+-                    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-                    (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+-                }
+-                if (st->_airCompiler) {
+-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                    ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+-                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-                    if (!st->_airCompilerTeardownPending) {
+-                        st->_airCompilerTeardownPending = YES;
+-                        needArmTeardown = YES;
+-                    }
+-                } else {
+-                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+-                }
++            std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
++            if (comp) {
++                ast = nm_air_compile(comp.get(), &req, &compiled);
++                [st _releaseAirCompiler:std::move(comp)];
++            } else {
++                ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+             }
+             if (ast == NM_AIR_OK) {
+                 [st _scheduleDebouncedMallocRelief];
+             }
+-            if (needArmTeardown) {
+-                [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+-            }
+         }
+ #endif
+         if (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && allowDeferOnMissingLinked &&
+@@ -48401,27 +48491,44 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     NMV2DeviceState *st = nm_v2_state(device);
+     if (!st) return NO;
+ #if NM_V2_HAS_AIR_COMPILER
+-    BOOL alive = NO;
+-    BOOL needArmTeardown = NO;
++    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
++    if (!comp) return NO;
++    [st _releaseAirCompiler:std::move(comp)];
++    return YES;
++#else
++    return NO;
++#endif
++}
++
++extern "C" void nm_v2_host_test_dispatch_async_compile(dispatch_block_t block) {
++    nm_v2_dispatch_async_compile(block);
++}
++
++extern "C" uint32_t nm_v2_host_test_air_compiler_active_count(id<MTLDevice> device) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return 0u;
++#if NM_V2_HAS_AIR_COMPILER
++    uint32_t cnt = 0u;
+     NMV2_AIR_COMPILER_LOCK(st) {
+-        if (!st->_airCompiler) {
+-            const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-            (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+-        }
+-        if (st->_airCompiler) {
+-            st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+-            if (!st->_airCompilerTeardownPending) {
+-                st->_airCompilerTeardownPending = YES;
+-                needArmTeardown = YES;
+-            }
+-            alive = YES;
+-        }
++        cnt = st->_airCompilerActiveCompiles;
+     }
+-    if (needArmTeardown) {
+-        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+-    }
+-    return alive;
++    return cnt;
++#else
++    return 0u;
++#endif
++}
++
++extern "C" BOOL nm_v2_host_test_with_air_compiler_lease(id<MTLDevice> device, void (^body)(void)) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return NO;
++#if NM_V2_HAS_AIR_COMPILER
++    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
++    if (!comp) return NO;
++    if (body) body();
++    [st _releaseAirCompiler:std::move(comp)];
++    return YES;
+ #else
++    (void)body;
+     return NO;
+ #endif
+ }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 1389167..a8fa74e 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -66,6 +66,9 @@
+ extern "C" uint32_t nm_v2_host_test_texture_iosurface_root_access_mask(id<MTLTexture> tex);
+ extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
+ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
++extern "C" void nm_v2_host_test_dispatch_async_compile(dispatch_block_t block);
++extern "C" uint32_t nm_v2_host_test_air_compiler_active_count(id<MTLDevice> device);
++extern "C" BOOL nm_v2_host_test_with_air_compiler_lease(id<MTLDevice> device, void (^body)(void));
+ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
+ #include <CommonCrypto/CommonDigest.h>
+ extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+@@ -1897,6 +1900,46 @@ static void test_async_compile_runs_at_caller_qos(id<MTLDevice> dev) {
+     printf("PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED\n");
+ }
+ 
++// Asynchronous shader/PSO compilation dispatches directly onto GCD without an ad-hoc semaphore cap,
++// so concurrent compiles scale naturally across active CPU cores (aligned with Apple Metal).
++static void test_async_compile_runs_concurrently_without_hardcoded_cap(id<MTLDevice> dev) {
++    (void)dev;
++    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++    const uint32_t workers = (ncpu >= 6) ? 6u : (ncpu >= 4 ? 4u : 2u);
++    struct AsyncBarrier {
++        std::mutex mu;
++        std::condition_variable cv;
++        uint32_t arrived = 0u;
++        uint32_t peak = 0u;
++        bool timedOut = false;
++    };
++    auto state = std::make_shared<AsyncBarrier>();
++    dispatch_group_t grp = dispatch_group_create();
++    for (uint32_t i = 0; i < workers; ++i) {
++        dispatch_group_enter(grp);
++        nm_v2_host_test_dispatch_async_compile(^{
++            {
++                std::unique_lock<std::mutex> lk(state->mu);
++                state->arrived += 1u;
++                if (state->arrived > state->peak) state->peak = state->arrived;
++                if (state->arrived == workers) {
++                    state->cv.notify_all();
++                } else {
++                    if (!state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->arrived == workers; })) {
++                        state->timedOut = true;
++                    }
++                }
++            }
++            dispatch_group_leave(grp);
++        });
++    }
++    const long waitRc = dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10ULL * NSEC_PER_SEC)));
++    assert(waitRc == 0);
++    assert(!state->timedOut);
++    assert(state->peak == workers);
++    printf("PASS: async compiles execute concurrently across %u workers (ncpu=%ld)\n", workers, ncpu);
++}
++
+ 
+ // A device whose submit, completion and handler work runs on real-time executor threads, as in WindowServer.
+ static id<MTLDevice> realtime_executor_device(void) {
+@@ -3575,6 +3618,76 @@ static void test_r9_air_compiler_idle_teardown(void) {
+     else unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+     printf("PASS: test_r9_air_compiler_idle_teardown\n");
+ }
++
++static void test_concurrent_air_compiler_leases_and_teardown_deferral(void) {
++    const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
++    std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
++    const bool hadOrigEnv = (origEnv != nullptr);
++    setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", "40", 1);
++    @autoreleasepool {
++        id<MTLDevice> isoDev = nm_v2_create_host_test_device();
++        assert(isoDev != nil);
++        constexpr uint32_t kWorkers = 6u;
++        struct LeaseBarrier {
++            std::mutex mu;
++            std::condition_variable cv;
++            uint32_t inLease = 0u;
++            bool releaseNow = false;
++            bool timedOut = false;
++        };
++        auto state = std::make_shared<LeaseBarrier>();
++        dispatch_group_t grp = dispatch_group_create();
++        for (uint32_t i = 0; i < kWorkers; ++i) {
++            dispatch_group_enter(grp);
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++                const BOOL ok = nm_v2_host_test_with_air_compiler_lease(isoDev, ^{
++                    std::unique_lock<std::mutex> lk(state->mu);
++                    state->inLease += 1u;
++                    if (state->inLease == kWorkers) state->cv.notify_all();
++                    if (!state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->releaseNow; })) {
++                        state->timedOut = true;
++                    }
++                });
++                assert(ok);
++                dispatch_group_leave(grp);
++            });
++        }
++        // Wait until all 6 worker threads concurrently hold compiler leases (zero serialization).
++        {
++            std::unique_lock<std::mutex> lk(state->mu);
++            const bool allEntered = state->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return state->inLease == kWorkers; });
++            assert(allEntered);
++        }
++        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == kWorkers);
++        // Arm the 40 ms idle teardown timer via a quick 7th acquire+release while 6 leases remain active.
++        assert(nm_v2_host_test_touch_air_compiler(isoDev));
++        // Hold active leases for 120 ms (> 3x idle timeout); teardown must defer and keep compiler alive.
++        usleep(120000);
++        assert(nm_v2_host_test_has_air_compiler(isoDev));
++        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == kWorkers);
++        {
++            std::lock_guard<std::mutex> lk(state->mu);
++            state->releaseNow = true;
++        }
++        state->cv.notify_all();
++        assert(dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10ULL * NSEC_PER_SEC))) == 0);
++        assert(!state->timedOut);
++        assert(nm_v2_host_test_air_compiler_active_count(isoDev) == 0u);
++        // Once all active leases drain, idle teardown must reclaim the compiler cleanly.
++        BOOL tornDown = NO;
++        for (int i = 0; i < 40; ++i) {
++            usleep(20000);
++            if (!nm_v2_host_test_has_air_compiler(isoDev)) {
++                tornDown = YES;
++                break;
++            }
++        }
++        assert(tornDown);
++    }
++    if (hadOrigEnv) setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", savedEnv.c_str(), 1);
++    else unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
++    printf("PASS: test_concurrent_air_compiler_leases_and_teardown_deferral\n");
++}
+ #endif
+ 
+ 
+@@ -5816,6 +5929,7 @@ int main() {
+         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
+         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
+         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
++        NMV2_RUN_TEST(test_async_compile_runs_concurrently_without_hardcoded_cap, dev);
+         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
+         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
+         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+@@ -5827,6 +5941,7 @@ int main() {
+         NMV2_RUN_TEST(test_chip_aware_single_sample_and_air_flags, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
++        NMV2_RUN_TEST(test_concurrent_air_compiler_leases_and_teardown_deferral);
+ #endif
+         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);

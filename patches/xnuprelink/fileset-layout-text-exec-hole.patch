@@ -1,0 +1,22 @@
+diff --git a/fileset_layout.py b/fileset_layout.py
+index 1111111..2222222 100644
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -105,10 +105,15 @@ class Layout:
+         code = self.roots['__TEXT_EXEC']
+         end_kept = max([code['va']] + [end for begin, end in self.occupied
+                                       if code['va'] <= begin < code['va'] + code['size']])
+-        self.reserve('__TEXT_EXEC', align(end_kept))
++        code_need = align(self.segment('__TEXT_EXEC')['size']) + align(self.segment('__KLD')['size'])
++        if align(end_kept) + code_need <= self.roots['__DATA']['va']:
++            code_base = align(end_kept)
++        else:
++            code_base = self.hole('__TEXT_EXEC', code_need)
++        self.reserve('__TEXT_EXEC', code_base)
+         self.reserve('__KLD', align(self.end('__TEXT_EXEC')))
+         self.reserve('__LAST', self.end('__KLD'))
+-        code_end = self.end('__KLD')
++        code_end = align(max(end_kept, self.end('__KLD')))
+         # The old kernel boot segment and prelink XML are replaceable, provided
+         # no retained kext uses them. Move XML into its own mapping below.
+         if code_end > self.roots['__DATA']['va']:

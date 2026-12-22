@@ -1,0 +1,46 @@
+diff --git a/iokit/Kernel/arm/houji_wifi_apple.h b/iokit/Kernel/arm/houji_wifi_apple.h
+--- a/iokit/Kernel/arm/houji_wifi_apple.h	2026-12-15 19:21:10
++++ b/iokit/Kernel/arm/houji_wifi_apple.h	2026-12-15 19:21:10
+@@ -31,7 +31,7 @@
+     GWI_DRIVER_VERSION=43,GWI_HARDWARE_VERSION=44,
+     GWI_ASSOCIATION_STATUS=50,GWI_COUNTRY=51,GWI_RADIO_INFO=54,GWI_MCS=57,
+     GWI_WOW_ENABLED=70,GWI_SCAN_REQUEST_MULTIPLE=86,GWI_SCANCACHE_CLEAR=90,
+-    GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,
++    GWI_VIRTUAL_IF_ROLE=96,GWI_VIRTUAL_IF_PARENT=97,GWI_CURRENT_NETWORK=103,GWI_RSSI_BOUNDS=106,
+     GWI_CHANNELINFO=207,GWI_HW_SUPPORTED_CHANNELS=254,GWI_ASSOCIATE_RESULT_EXTENDED=371,GWI_ABORT_SCAN=382
+ };
+ enum gwi_status { GWI_OK,GWI_ARGUMENT,GWI_UNSUPPORTED,GWI_NOT_READY,GWI_BUSY,GWI_END };
+@@ -141,7 +141,7 @@
+     case GWI_COUNTRY:return 3;
+     case GWI_RADIO_INFO:return 8;
+     case GWI_WOW_ENABLED:case GWI_VIRTUAL_IF_ROLE:return 4;
+-    case GWI_VIRTUAL_IF_PARENT:return 16;
++    case GWI_VIRTUAL_IF_PARENT:case GWI_RSSI_BOUNDS:return 16;
+     default:return 0;
+     }
+ }
+@@ -212,6 +212,7 @@
+     if(q->type==GWI_PHY_MODE && q->bytes>=12u && q->bytes<=64u)required=q->bytes;
+     if((q->type==GWI_RSSI || q->type==GWI_NOISE) && q->bytes>=52u && q->bytes<=128u)required=q->bytes;
+     if(q->type==GWI_VIRTUAL_IF_PARENT && q->bytes>=4u && q->bytes<=64u)required=q->bytes;
++    if(q->type==GWI_RSSI_BOUNDS && q->bytes>=16u && q->bytes<=32u)required=q->bytes;
+     if(!required)return GWI_UNSUPPORTED;
+     /* Apple80211Bind builds its first DRIVER_VERSION GET directly with an
+      * empty payload and 256-byte output (20H392 0x1d3ed4ef8..0x1d3ed4f7c).
+@@ -260,6 +261,16 @@
+      * parent tells IO80211 there is no virtual interface to enumerate. */
+     case GWI_VIRTUAL_IF_ROLE:break;
+     case GWI_VIRTUAL_IF_PARENT:break;
++    /* 22G100 IO80211 Apple80211CopyValue(106 / APPLE80211_IOC_RSSI_BOUNDS)
++     * sends a 16-byte {u32 version, s32 rssi_min, s32 rssi_max, s32 rssi_threshold}
++     * buffer. Without this, wifid retains its legacy +7 dBm default threshold and
++     * rejects every auto-join candidate as Below minimum RSSI threshold. */
++    case GWI_RSSI_BOUNDS:
++        gwq_w32(out,1);
++        gwq_w32(out+4,(uint32_t)(int32_t)-100);
++        gwq_w32(out+8,(uint32_t)(int32_t)-20);
++        gwq_w32(out+12,(uint32_t)(int32_t)-80);
++        break;
+     default:return GWI_UNSUPPORTED;
+     }
+     *bytes=required;return GWI_OK;

@@ -1,0 +1,23 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1016,7 +1016,7 @@
+ }
+ extern "C" { volatile uint32_t native_adreno_scanout_waits[7]; }
+ static native_adreno_scanout::RecoveryDrain gScanoutRecoveryDrain{};
+-static native_adreno_scanout::PageIndex gScanoutWriterPages{};
++static native_adreno_scanout::PageIndex *gScanoutWriterPages=nullptr;
+ 
+ extern "C" void native_adreno_scanout_released(void)
+ {
+@@ -1044,8 +1044,9 @@
+         const uint64_t *ptes=native_adreno_scanout_leaves(k.iova);
+         const auto proof=g.submit->auditScanoutPages(k,ptes);
+         if(proof==NativeAdrenoScanoutDisjoint || proof==NativeAdrenoScanoutCached)continue;
+-        if(gScanoutWriterPages.build(k,ptes) &&
+-           !gScanoutWriterPages.overlaps(memory.spans(),memory.spanCount(),offset,bytes))continue;
++        if(!gScanoutWriterPages)gScanoutWriterPages=static_cast<native_adreno_scanout::PageIndex *>(IOMallocZero(sizeof(*gScanoutWriterPages)));
++        if(gScanoutWriterPages && gScanoutWriterPages->build(k,ptes) &&
++           !gScanoutWriterPages->overlaps(memory.spans(),memory.spanCount(),offset,bytes))continue;
+         if(native_adreno_scanout_busy(k.first))return k.first;
+     }
+     return 0;

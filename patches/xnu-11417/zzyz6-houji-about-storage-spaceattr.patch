@@ -1,0 +1,275 @@
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -1077,6 +1077,31 @@
+ 
+ void houji_record_data_vol_space(uint64_t total_bytes, uint64_t free_bytes, uint64_t avail_bytes);
+ int houji_adjust_statfs_blocks(mount_t mp, uint64_t bsize, uint64_t *blocks_p, uint64_t *bfree_p, uint64_t *bavail_p);
++uint64_t houji_get_reported_disk_bytes(void);
++
++uint64_t
++houji_get_reported_disk_bytes(void)
++{
++	uint64_t sz = __atomic_load_n(&houji_cached_vol_size, __ATOMIC_ACQUIRE);
++	if (sz >= HOUJI_MIN_DATA_VOL_BYTES) {
++		return sz;
++	}
++	if (rootvnode != NULL && rootvnode->v_mount != NULL) {
++		struct houji_data_vol_info info = {
++			.root_mnt = rootvnode->v_mount,
++			.size_bytes = 0,
++			.free_bytes = 0,
++			.avail_bytes = 0,
++			.found = 0,
++		};
++		vfs_iterate(0, houji_find_data_vol_cb, &info);
++		if (info.found) {
++			houji_record_data_vol_space(info.size_bytes, info.free_bytes, info.avail_bytes);
++			return info.size_bytes;
++		}
++	}
++	return HOUJI_REPORTED_128G_BYTES;
++}
+ 
+ void
+ houji_record_data_vol_space(uint64_t total_bytes, uint64_t free_bytes, uint64_t avail_bytes)
+@@ -1803,6 +1828,17 @@
+ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 
++		/* Houji: SHNGDATA APFS volume lacks on-disk clone-mapping feature bit,
++		 * causing spaceattributiond +[SAHelper isSAFSupported] to fail & exit-loop.
++		 * Advertise VOL_CAP_FMT_CLONE_MAPPING on /private/var (and submounts)
++		 * while fsctl_internal converts clone-map ENOTSUP into 0 clones. */
++		if (mnt != NULL &&
++		    (strcmp(mnt->mnt_vfsstat.f_mntonname, "/private/var") == 0 ||
++		     strncmp(mnt->mnt_vfsstat.f_mntonname, "/private/var/", 13) == 0)) {
++			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
++			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
++		}
++
+ 		ATTR_PACK(&ab, vs.f_capabilities);
+ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
+ 	}
+
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -13218,8 +13218,84 @@
+ 			error = EINVAL;
+ 			goto outdrop;
+ 		}
++		bool houji_is_var_vol = (vp != NULL && vp->v_mount != NULL &&
++		    strcmp(vp->v_mount->mnt_vfsstat.f_mntonname, "/private/var") == 0);
++		uint32_t houji_ds_ver = 0, houji_ds_op = 0;
++		uint64_t houji_ds_in_flags = 0;
++		uint32_t houji_sd_op = 0;
++		if (houji_is_var_vol) {
++			if (cmd == 0xc1104a71U && size == 0x110) {
++				memcpy(&houji_ds_ver, (uint8_t *)data + 0x00, sizeof(houji_ds_ver));
++				memcpy(&houji_ds_op, (uint8_t *)data + 0x04, sizeof(houji_ds_op));
++				memcpy(&houji_ds_in_flags, (uint8_t *)data + 0x08, sizeof(houji_ds_in_flags));
++			} else if (cmd == 0xc0f84a7eU && size == 0xf8) {
++				memcpy(&houji_sd_op, (uint8_t *)data + 0x00, sizeof(houji_sd_op));
++			}
++		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		if (error == ENOTSUP && cmd == 0xc0384a74U && size == 0x38) {
++			/* Houji: APFS volume lacks on-disk clone-mapping tree; report 0 clones to SpaceAttribution. */
++			static uint32_t houji_clonemap_cnt = 0;
++			uint32_t zero_sz = 0;
++			memcpy((uint8_t *)data + 0x2c, &zero_sz, sizeof(zero_sz));
++			error = 0;
++			if (++houji_clonemap_cnt <= 3) {
++				printf("HOUJI-SAF: clone-map fsctl ENOTSUP -> 0 clones\n");
++			}
++		} else if (houji_is_var_vol && cmd == 0x40024a6cU && size == 2 && error == 0) {
++			/* Houji: SHNGDATA was formatted with APFS role 0; report APFS_VOL_ROLE_DATA (0x40)
++			 * so SpaceAttribution recognizes /private/var in SAVolumesInfo and allowedVolumes. */
++			uint16_t role = 0;
++			memcpy(&role, data, sizeof(role));
++			if (role == 0) {
++				static uint32_t houji_volrole_cnt = 0;
++				role = 0x0040U;
++				memcpy(data, &role, sizeof(role));
++				if (++houji_volrole_cnt <= 3) {
++					printf("HOUJI-SAF: APFSIOC_GET_VOLUME_ROLE(/private/var) 0 -> 0x40\n");
++				}
++			}
++		} else if (houji_is_var_vol && cmd == 0xc1104a71U && size == 0x110 &&
++		    houji_ds_ver == 1 && houji_ds_op == 0) {
++			/* Houji: APFSIOC_DIR_STATS_OP GET on /private/var.
++			 * Volume lacks on-disk SAF feature bits so DIR_STATS_OP_SET(SAF) fails with ENOTSUP.
++			 * If GET with flags==1 (no-walk) returns ENOTSUP on a subdir, retry with flags==0 so
++			 * apfs.kext computes real total_size & num_children via in-kernel B-tree walk, then
++			 * advertise SAF/valid flags so SpaceAttribution accepts the real byte counts. */
++			if (error == ENOTSUP && houji_ds_in_flags == 1ULL &&
++			    vnode_isdir(vp) && !vnode_isvroot(vp)) {
++				bzero(data, size);
++				uint32_t ver1 = 1;
++				memcpy((uint8_t *)data + 0x00, &ver1, sizeof(ver1));
++				error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++			}
++			if (error == 0) {
++				uint64_t out_flags = 0, valid_fields = 0;
++				memcpy(&out_flags, (uint8_t *)data + 0x08, sizeof(out_flags));
++				memcpy(&valid_fields, (uint8_t *)data + 0x10, sizeof(valid_fields));
++				if ((out_flags & 0x4ULL) == 0) {
++					static uint32_t houji_dirstat_cnt = 0;
++					out_flags = (out_flags | 0x4ULL) & ~0x10ULL;
++					valid_fields |= 0x3ULL;
++					memcpy((uint8_t *)data + 0x08, &out_flags, sizeof(out_flags));
++					memcpy((uint8_t *)data + 0x10, &valid_fields, sizeof(valid_fields));
++					if (++houji_dirstat_cnt <= 5) {
++						uint64_t nchild = 0, totsize = 0;
++						memcpy(&nchild, (uint8_t *)data + 0x38, sizeof(nchild));
++						memcpy(&totsize, (uint8_t *)data + 0x40, sizeof(totsize));
++						printf("HOUJI-SAF: DIR_STATS_OP_GET ok total=%llu children=%llu\n",
++						    (unsigned long long)totsize, (unsigned long long)nchild);
++					}
++				}
++			}
++		} else if (houji_is_var_vol && cmd == 0xc0f84a7eU && size == 0xf8 && houji_sd_op == 2) {
++			/* Houji: speculative-download hierarchy check (Photos/Music/Podcasts/iCloudDrive). */
++			if (error == ENOTSUP || (error == 0 && ((uint8_t *)data)[7] == 0)) {
++				((uint8_t *)data)[7] = 1;
++				error = 0;
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+ 
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp	2026-12-13 18:44:41
++++ b/iokit/Kernel/IOPlatformExpert.cpp	2026-12-15 20:28:48
+@@ -2288,7 +2288,45 @@
+ 		gIOPlatformUUIDAndSerialDone = true;
+ 
+ 		string->release();
++	}
++
++	/* Houji: publish About identity defaults when ADT does not supply syscfg values.
++	 * UniqueDeviceID remains unchanged (BluetoothAddress absent -> ffffffff... fallback). */
++	if (!getProperty(kIOPlatformSerialNumberKey)) {
++		OSString *sn = OSString::withCString("Kizashi");
++		if (sn) {
++			setProperty(kIOPlatformSerialNumberKey, sn);
++			sn->release();
++		}
++		if (!getProperty("serial-number")) {
++			OSData *snd = OSData::withBytes("Kizashi", 8);
++			if (snd) {
++				setProperty("serial-number", snd);
++				snd->release();
++			}
++		}
++	}
++	if (!getProperty("model-number")) {
++		OSData *mn = OSData::withBytes("MPXR3", 6);
++		if (mn) {
++			setProperty("model-number", mn);
++			mn->release();
++		}
+ 	}
++	if (!getProperty("region-info")) {
++		OSData *ri = OSData::withBytes("CH/A", 5);
++		if (ri) {
++			setProperty("region-info", ri);
++			ri->release();
++		}
++	}
++	if (!getProperty("regulatory-model-number")) {
++		OSData *rmn = OSData::withBytes("A2892", 6);
++		if (rmn) {
++			setProperty("regulatory-model-number", rmn);
++			rmn->release();
++		}
++	}
+ }
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp	2026-12-13 18:44:41
++++ b/iokit/Kernel/IOUserClient.cpp	2026-12-15 20:28:48
+@@ -3655,7 +3655,9 @@
+ 
+ 	return kIOReturnSuccess;
+ }
++
+ 
++extern "C" uint64_t houji_get_reported_disk_bytes(void);
+ 
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+@@ -3664,6 +3666,27 @@
+ 	OSObject     * compatProperties;
+ 	OSDictionary * props;
+ 
++	/* Houji: MobileGestalt NANDSize() queries IOMedia("disk0") "Size" for TotalDiskCapacity.
++	 * disk0 is the 4 GiB read-only systemos root image; report nominal 128 GB to userspace
++	 * without modifying kernel IOMedia::_size or block-I/O bounds. */
++	if (regEntry != NULL && name != NULL && strcmp(name, "Size") == 0) {
++		OSObject *bsdObj = regEntry->copyProperty("BSD Name");
++		OSString *bsdStr = OSDynamicCast(OSString, bsdObj);
++		if (bsdStr != NULL && bsdStr->isEqualTo("disk0")) {
++			uint64_t reported = houji_get_reported_disk_bytes();
++			if (reported >= 80000000000ULL) {
++				OSNumber *num = OSNumber::withNumber(reported, 64);
++				if (num != NULL) {
++					bsdObj->release();
++					return num;
++				}
++			}
++		}
++		if (bsdObj != NULL) {
++			bsdObj->release();
++		}
++	}
++
+ 	obj = regEntry->copyProperty(name);
+ 	if (obj) {
+ 		return obj;
+
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c	2026-12-15 17:01:29
++++ b/bsd/dev/arm/systemcalls.c	2026-12-15 20:28:48
+@@ -170,7 +170,9 @@
+ 		bool houji_is_net = (proc != NULL &&
+ 		    (strcmp(proc->p_comm, "configd") == 0 || strcmp(proc->p_comm, "wifid") == 0 ||
+ 		     strncmp(proc->p_comm, "CommCenter", 10) == 0 || strcmp(proc->p_comm, "abm-helper") == 0 ||
+-		     strncmp(proc->p_comm, "WirelessRadioMa", 15) == 0));
++		     strncmp(proc->p_comm, "WirelessRadioMa", 15) == 0 ||
++		     strncmp(proc->p_comm, "spaceattributio", 15) == 0 ||
++		     strcmp(proc->p_comm, "storagedatad") == 0 || strcmp(proc->p_comm, "deleted") == 0));
+ 		if (syscode == SYS_openat_nocancel || syscode == SYS_openat ||
+ 		    syscode == SYS_open_dprotected_np || syscode == SYS_openat_dprotected_np) {
+ 			static uint32_t houji_open_exempt = 0;
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8316,7 +8316,8 @@
+ 			    "\t<key>com.apple.CommCenterRootHelper</key><true/>\n"
+ 			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
+ 			    "\t<key>com.apple.wifip2pd</key><true/>\n"
+-			    "\t<key>com.apple.spaceattributiond</key><true/>\n"
++			    "\t<key>com.apple.filesystems.fskitd</key><true/>\n"
++			    "\t<key>com.apple.fskit.fskit_helper</key><true/>\n"
+ 			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+ 			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+ 			    "</dict></plist>\n";
+@@ -8330,7 +8331,8 @@
+ 			    "\t<key>com.apple.bluetoothd</key><true/>\n"
+ 			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
+ 			    "\t<key>com.apple.wifip2pd</key><true/>\n"
+-			    "\t<key>com.apple.spaceattributiond</key><true/>\n"
++			    "\t<key>com.apple.filesystems.fskitd</key><true/>\n"
++			    "\t<key>com.apple.fskit.fskit_helper</key><true/>\n"
+ 			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+ 			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+ 			    "</dict></plist>\n";
