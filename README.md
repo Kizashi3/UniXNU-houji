@@ -21,6 +21,14 @@
 
 ---
 
+## 实机截图
+
+| 主屏幕与第三方应用 | 控制中心 | 系统设置 | 关于本机 | App Store |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/assets/01-homescreen.jpg" width="165" alt="主屏幕与第三方应用" /> | <img src="docs/assets/02-control-center.jpg" width="165" alt="控制中心" /> | <img src="docs/assets/03-settings.jpg" width="165" alt="系统设置" /> | <img src="docs/assets/04-about.jpg" width="165" alt="关于本机" /> | <img src="docs/assets/05-appstore.jpg" width="165" alt="App Store" /> |
+
+---
+
 ## 已验证功能
 
 下表所列各项均已在 Xiaomi 14（`houji`）实机环境下完成端到端功能验证。
@@ -88,13 +96,33 @@
 
 ## 快速构建与文档导航
 
-开始本地构建前，请先阅读以下完整文档：
+### 核心文档（`docs/`）
 
-- **[文档总索引](docs/README.md)** — 全部架构与操作文档入口
-- **[构建与打包指南](docs/build-guide.md)** — 从零拉取上游源码、编译内核与 `NativeMetal` V2、生成本地着色器种子及打包启动镜像的完整流程
-- **[合规与分发规范](docs/compliance-and-redistribution.md)** — 专有固件、Apple 系统资产与个人凭证的严格边界说明
-- **[App Store 与账号配置说明](docs/appstore-fairplay-guide.md)** — Apple ID 首次认证中继、应用自动解密重签与本地种子自恢复说明
-- **[待适配路线图](docs/roadmap.md)** — 后续硬件子系统优先级与验收标准
+| 文档 | 说明 |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | 全部技术文档与模块说明的总索引 |
+| [docs/build-guide.md](docs/build-guide.md) | 从零拉取上游源码、编译内核与 `NativeMetal` V2、离线生成着色器种子及打包启动镜像的完整流程 |
+| [docs/compliance-and-redistribution.md](docs/compliance-and-redistribution.md) | 专有固件、Apple 系统资产与个人凭证的合规边界与非分发红线 |
+| [docs/appstore-fairplay-guide.md](docs/appstore-fairplay-guide.md) | Apple ID / iCloud 首次认证中继、App Store 下载安装、端侧自动解密重签与可选本地种子恢复说明 |
+| [docs/roadmap.md](docs/roadmap.md) | 尚未适配子系统（GPS、传感器、麦克风、蓝牙、VoLTE、锁屏密码、相机、面容 ID）的开发路线图 |
+| [docs/modules/boot-and-uefi.md](docs/modules/boot-and-uefi.md) | DarwinBoot UEFI、SM8650 低地址 MPSS 内存预留、Fastboot 纯内存引导与 SharkyBoot 独立双系统方案 |
+| [docs/modules/kernel-and-prelink.md](docs/modules/kernel-and-prelink.md) | `xnu-11417.140.69` 补丁序列、34-root `XnuPrelink`、4K AMFI 与全面屏边缘手势补丁说明 |
+| [docs/modules/display-and-graphics.md](docs/modules/display-and-graphics.md) | SM8650 DPU 10.0 UBWC 4.0 直扫、Adreno 750 内核栈、`NativeMetal` V2 与 Iris33 硬件视频解码 |
+| [docs/modules/storage-usb-input.md](docs/modules/storage-usb-input.md) | UFS 4.0 32 槽零拷贝 DMA、APFS 持久化存储、DWC3 USB 栈、S3910 触控、实体按键与键盘布局 |
+| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 VHT80 Wi-Fi 与 5 GHz SoftAP 个人热点、MPSS 5G/4G 基带与 IPA v5.5 硬件数据通路 |
+| [docs/modules/audio-haptics-power.md](docs/modules/audio-haptics-power.md) | ADSP AudioReach + 双 CS35L41 立体声外放、PM8550 手电筒、PM8550B 线性马达与 TSENS/DVFS 温控电源 |
+
+### 构建与打包脚本（`scripts/`、`tools/`、`uefi/`）
+
+| 阶段 | 脚本路径 | 功能说明 |
+| :--- | :--- | :--- |
+| **固件获取** | [`scripts/download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`scripts/extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | 按 `board.toml` 固定校验从官方原厂包流式提取本地构建所需 GPU 固件至 `.cache/firmware/` |
+| **内核与驱动构建** | [`scripts/build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`scripts/build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`scripts/build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`scripts/build-houji-usb.py`](scripts/build-houji-usb.py) / [`scripts/build-houji-iris.py`](scripts/build-houji-iris.py) | 编译 UFS/ADSP/基带/音频/手电筒/线性马达、DPU10/显示/触控、Adreno 750 GPU、DWC3 USB 与 Iris33 静态库（自动幂等应用对应子模块补丁） |
+| **图形栈与着色器种子** | [`scripts/build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`scripts/build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | 应用 `NativeMetal` V2 与 Mesa IR3 补丁编译 4 KiB 签名 `NativeAdrenoMetal.bundle`，并可基于本地供体根文件系统离线预编译 `air-cache.nmpack` 着色器种子 |
+| **用户态组件构建** | [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | 编译 CoreAudio 扬声器与线性马达 HAL 插件（`HoujiAudio.driver`）及账号/端侧解密组件 |
+| **插件与 TrustCache 更新** | [`scripts/pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) | 将新编译的 `NativeAdrenoMetal.bundle` 与 `air-cache.nmpack` 封装入 `NGPUADD2` 插件包并同步更新外部 TrustCache Bundle 的 SHA-256 CDHash |
+| **5 阶段镜像打包** | [`scripts/pack-ios18-boot.py`](scripts/pack-ios18-boot.py) | 统一串联并强校验 34-root `XnuPrelink` → [`patch-22G100-4k-amfi.py`](scripts/patch-22G100-4k-amfi.py) → [`patch-22g100-edge-latch.py`](scripts/patch-22g100-edge-latch.py) → [`embed-wifi-firmware.py`](scripts/embed-wifi-firmware.py) / [`embed-iris-firmware.py`](scripts/embed-iris-firmware.py) / 可选 [`embed-fp-seed.py`](scripts/embed-fp-seed.py) → [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py)（含 [`fix-houji-payload-crc.py`](scripts/fix-houji-payload-crc.py) 校验修正） |
+| **双系统 UEFI 打包** | [`uefi/sharkyboot/patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`uefi/sharkyboot/patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | 静默化 UEFI 启动画面并配合 `SharkyBootDxe.c` 封装独立双系统 `boot_a` 镜像 |
 
 ---
 

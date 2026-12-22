@@ -21,6 +21,14 @@ This repository contains **source code, kernel/driver patches, build scripts, an
 
 ---
 
+## Screenshots
+
+| Home Screen & Apps | Control Center | Settings | About | App Store |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/assets/01-homescreen.jpg" width="165" alt="Home Screen & Apps" /> | <img src="docs/assets/02-control-center.jpg" width="165" alt="Control Center" /> | <img src="docs/assets/03-settings.jpg" width="165" alt="Settings" /> | <img src="docs/assets/04-about.jpg" width="165" alt="About" /> | <img src="docs/assets/05-appstore.jpg" width="165" alt="App Store" /> |
+
+---
+
 ## Verified Capabilities
 
 Every item listed below has been verified end-to-end on physical Xiaomi 14 (`houji`) hardware.
@@ -86,13 +94,35 @@ The following hardware and OS features are not yet implemented and are tracked i
 
 ---
 
-## Documentation
+## Documentation & Build Scripts
 
-- **[Documentation Index](docs/README.md)** — Full guide and architecture overview
-- **[Build & Packaging Guide](docs/build-guide.md)** — End-to-end instructions for building XNU, `NativeMetal` V2, shader seed packs, and boot images
-- **[Compliance & Redistribution Policy](docs/compliance-and-redistribution.md)** — Strict boundaries for proprietary firmware, Apple assets, and personal credentials
-- **[App Store & Account Setup Guide](docs/appstore-fairplay-guide.md)** — Initial Apple ID attestation relay, on-device decryption/re-signing, and private seed recovery
-- **[Development Roadmap](docs/roadmap.md)** — Prioritized roadmap for remaining hardware subsystems
+### Documentation (`docs/`)
+
+| Document | Summary |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | Master index for all technical guides and subsystem documents |
+| [docs/build-guide.md](docs/build-guide.md) | End-to-end instructions for fetching upstream sources, building XNU and `NativeMetal` V2, generating offline shader seeds, and packing boot images |
+| [docs/compliance-and-redistribution.md](docs/compliance-and-redistribution.md) | Strict boundaries and non-redistribution rules for proprietary firmware, Apple assets, and personal credentials |
+| [docs/appstore-fairplay-guide.md](docs/appstore-fairplay-guide.md) | Initial Apple ID / iCloud attestation relay, App Store installation, on-device automatic decryption/re-signing, and optional private seed recovery |
+| [docs/roadmap.md](docs/roadmap.md) | Prioritized roadmap for remaining subsystems (GPS, sensors, microphone, Bluetooth, VoLTE, passcode, camera, Face ID) |
+| [docs/modules/boot-and-uefi.md](docs/modules/boot-and-uefi.md) | DarwinBoot UEFI, SM8650 low-address MPSS reservation, RAM-only Fastboot booting, and SharkyBoot standalone dual-boot menu |
+| [docs/modules/kernel-and-prelink.md](docs/modules/kernel-and-prelink.md) | `xnu-11417.140.69` patch series, 34-root `XnuPrelink`, 4 KiB AMFI, and edge-gesture latch patches |
+| [docs/modules/display-and-graphics.md](docs/modules/display-and-graphics.md) | SM8650 DPU 10.0 UBWC 4.0 scanout, Adreno 750 kernel stack, `NativeMetal` V2, and Iris33 hardware video decode |
+| [docs/modules/storage-usb-input.md](docs/modules/storage-usb-input.md) | UFS 4.0 32-slot zero-copy DMA, persistent APFS storage, DWC3 USB stack, S3910 touch, hardware keys, and keyboard layout |
+| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 VHT80 Wi-Fi, 5 GHz SoftAP hotspot, MPSS 5G/4G baseband, and IPA v5.5 hardware data path |
+| [docs/modules/audio-haptics-power.md](docs/modules/audio-haptics-power.md) | ADSP AudioReach + dual CS35L41 stereo speakers, PM8550 flashlight, PM8550B linear haptics, and TSENS/DVFS power management |
+
+### Build & Packaging Scripts (`scripts/`, `tools/`, `uefi/`)
+
+| Stage | Scripts | Description |
+| :--- | :--- | :--- |
+| **Firmware Extraction** | [`scripts/download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`scripts/extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | Streams and verifies stock Xiaomi 14 GPU firmware into git-ignored `.cache/firmware/` per `board.toml` |
+| **Kernel Driver Archives** | [`scripts/build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`scripts/build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`scripts/build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`scripts/build-houji-usb.py`](scripts/build-houji-usb.py) / [`scripts/build-houji-iris.py`](scripts/build-houji-iris.py) | Builds static libraries for UFS/ADSP/Baseband/Audio/Torch/Haptics, DPU10/Display/Touch, Adreno 750 GPU, DWC3 USB, and Iris33 (idempotently applying submodule patches) |
+| **NativeMetal V2 & Shader Seed** | [`scripts/build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`scripts/build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | Applies `NativeMetal` V2 & Mesa IR3 patches to build 4 KiB-signed `NativeAdrenoMetal.bundle`, and optionally precompiles `air-cache.nmpack` from a local donor rootfs |
+| **Userland Components** | [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | Builds the CoreAudio Speaker/Actuator HAL plugin (`HoujiAudio.driver`) and account/decryption services |
+| **Addon & TrustCache Packing** | [`scripts/pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) | Packages `NativeAdrenoMetal.bundle` + `air-cache.nmpack` into an `NGPUADD2` addon and updates external TrustCache SHA-256 CDHashes |
+| **5-Stage Boot Image Packer** | [`scripts/pack-ios18-boot.py`](scripts/pack-ios18-boot.py) | Runs and asserts 34-root `XnuPrelink` → [`patch-22G100-4k-amfi.py`](scripts/patch-22G100-4k-amfi.py) → [`patch-22g100-edge-latch.py`](scripts/patch-22g100-edge-latch.py) → [`embed-wifi-firmware.py`](scripts/embed-wifi-firmware.py) / [`embed-iris-firmware.py`](scripts/embed-iris-firmware.py) / opt-in [`embed-fp-seed.py`](scripts/embed-fp-seed.py) → [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py) (with [`fix-houji-payload-crc.py`](scripts/fix-houji-payload-crc.py)) |
+| **Dual-Boot UEFI Assembly** | [`uefi/sharkyboot/patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`uefi/sharkyboot/patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | Silences UEFI bring-up logs/fills and assembles a standalone dual-boot `boot_a` image with `SharkyBootDxe.c` |
 
 ---
 
