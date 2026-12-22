@@ -170,7 +170,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     ramblock_dir = out / "ramblock"
     shutil.rmtree(ramblock_dir, ignore_errors=True)
     shutil.copytree(ramblock_src, ramblock_dir, ignore=shutil.ignore_patterns(".git"))
-    rb_patch_dir = Path(__file__).resolve().parents[1] / "patches/drivers/RamBlock"
+    rb_patch_dir = device / "patches/drivers/RamBlock"
     if rb_patch_dir.is_dir():
         for pf in sorted(rb_patch_dir.glob("*.patch")):
             rev = subprocess.run(["patch", "-d", str(ramblock_dir), "-p1", "-R", "--dry-run", "--silent", "--force", "-i", str(pf)],

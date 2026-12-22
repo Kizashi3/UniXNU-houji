@@ -139,7 +139,7 @@ def main() -> None:
     audio_out = out_dir / "audio-hal"
     audio_out.mkdir(parents=True, exist_ok=True)
     subprocess.run([
-        sys.executable, str(device / req.get("audio_tool", "tools/audio/build-houji-audio-hal.py")),
+        sys.executable, str(device / req.get("audio_tool", "scripts/build-houji-audio-hal.py")),
         str(audio_out),
     ], check=True)
     audio_driver = audio_out / "HoujiAudio.driver"

@@ -187,7 +187,7 @@ gpu_addon = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 nativemetal_tool = "scripts/build-houji-nativemetal.py"
 air_seed_tool = "scripts/build-houji-air-seed.py"
-audio_tool = "tools/audio/build-houji-audio-hal.py"
+audio_tool = "scripts/build-houji-audio-hal.py"
 kb_source = "userland/HoujiKeyboardGeometry.mm"
 sapd_tool = "tools/sapd/build-macos-ios.sh"
 
