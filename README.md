@@ -23,9 +23,22 @@
 
 ## 实机截图
 
-| 主屏幕与第三方应用 | 控制中心 | 系统设置 | 关于本机 | App Store |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="docs/assets/01-homescreen.jpg" width="165" alt="主屏幕与第三方应用" /> | <img src="docs/assets/02-control-center.jpg" width="165" alt="控制中心" /> | <img src="docs/assets/03-settings.jpg" width="165" alt="系统设置" /> | <img src="docs/assets/04-about.jpg" width="165" alt="关于本机" /> | <img src="docs/assets/05-appstore.jpg" width="165" alt="App Store" /> |
+<table>
+  <tr>
+    <th align="center" width="20%">主屏幕</th>
+    <th align="center" width="20%">控制中心</th>
+    <th align="center" width="20%">系统设置</th>
+    <th align="center" width="20%">关于本机</th>
+    <th align="center" width="20%">App Store</th>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><img src="docs/assets/01-homescreen.jpg" width="100%" alt="主屏幕" /></td>
+    <td align="center" width="20%"><img src="docs/assets/02-control-center.jpg" width="100%" alt="控制中心" /></td>
+    <td align="center" width="20%"><img src="docs/assets/03-settings.jpg" width="100%" alt="系统设置" /></td>
+    <td align="center" width="20%"><img src="docs/assets/04-about.jpg" width="100%" alt="关于本机" /></td>
+    <td align="center" width="20%"><img src="docs/assets/05-appstore.jpg" width="100%" alt="App Store" /></td>
+  </tr>
+</table>
 
 ---
 

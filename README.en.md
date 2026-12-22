@@ -23,9 +23,22 @@ This repository contains **source code, kernel/driver patches, build scripts, an
 
 ## Screenshots
 
-| Home Screen & Apps | Control Center | Settings | About | App Store |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="docs/assets/01-homescreen.jpg" width="165" alt="Home Screen & Apps" /> | <img src="docs/assets/02-control-center.jpg" width="165" alt="Control Center" /> | <img src="docs/assets/03-settings.jpg" width="165" alt="Settings" /> | <img src="docs/assets/04-about.jpg" width="165" alt="About" /> | <img src="docs/assets/05-appstore.jpg" width="165" alt="App Store" /> |
+<table>
+  <tr>
+    <th align="center" width="20%">Home Screen</th>
+    <th align="center" width="20%">Control Center</th>
+    <th align="center" width="20%">Settings</th>
+    <th align="center" width="20%">About</th>
+    <th align="center" width="20%">App Store</th>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><img src="docs/assets/01-homescreen.jpg" width="100%" alt="Home Screen" /></td>
+    <td align="center" width="20%"><img src="docs/assets/02-control-center.jpg" width="100%" alt="Control Center" /></td>
+    <td align="center" width="20%"><img src="docs/assets/03-settings.jpg" width="100%" alt="Settings" /></td>
+    <td align="center" width="20%"><img src="docs/assets/04-about.jpg" width="100%" alt="About" /></td>
+    <td align="center" width="20%"><img src="docs/assets/05-appstore.jpg" width="100%" alt="App Store" /></td>
+  </tr>
+</table>
 
 ---
 
