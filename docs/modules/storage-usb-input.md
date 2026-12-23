@@ -1,26 +1,70 @@
 # 存储、USB 设备栈、触控与输入子系统
 
-## 一、UFS 4.0 与持久化 APFS 存储（`drivers/NativeUfs/` + `patches/drivers/RamBlock/`）
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 的 **UFS 4.0 + 持久化 APFS 存储**、**DWC3 USB 设备栈与远程诊断通道**、**S3910 SPI 多点触控**、**PMIC 实体按键** 以及 **逻辑屏幕键盘几何适配** 的配置、安全规范、实操验证与故障排查。
 
-- **高性能 UFS 4.0 驱动（`NativeUfs.cpp`, `SmmuTakeover.h`, `CompletionWait.h`）**：
-  - SM8650 UFS 4.0 HS-G5 2-Lane，32 槽位并发 SCSI 队列 + GIC SPI 265 中断唤醒；
-  - SMMU Stage-1 一致性映射（WB-IS）与零拷贝 PRDT 直接 DMA；
-  - 配套 `patches/drivers/RamBlock/houji-ramblock-perf.patch` 扩展 `RamBlock` 并发暂存池与块合并读写上限。
-- **分区布局（独立 `sda34` `ios18` 分区）**：
-  - 原厂 HyperOS `userdata`（`sda33`）与出厂底层分区完全隔离只读；
-  - `sda34` 承载 `SHNGROOT`（只读 `SystemOS` + `OS`）、持久化可写 `100 GiB` APFS `SHNGDATA` 用户卷以及尾部 `32 MiB` 内核日志环形窗口。
-  - `HoujiKeyStore.cpp` 衔接 `AppleKeyStore`（当前配合免密启动标志 `aks-sls=3`）。
+---
 
-## 二、SM8650 原生 USB 设备栈与远程诊断（`drivers/HoujiUsb/`）
+## 一、架构与核心源码映射
 
-- **DWC3 控制器与物理层（`HoujiUsbDwc3.cpp`, `HoujiUsbProbe.cpp`, `QcomEusb2Phy.h`, `QcomQmpUsb3.h`）**：
-  - 完整初始化 SM8650 DWC3 控制器、APPS SMMU 独立上下文、RPMh 电源轨、PM8550B eUSB2 中继器及 QMP USB 3.2 Combo PHY；
-  - 精确子类化 22G100 `AppleUSBXDCI` 并联结 `AppleUSBDeviceMux`，标准枚举为 Apple USB 复合设备（`usbmuxd` / `lockdownd` 配对与 syslog 拉取）。
-- **低开销远程诊断服务（`HoujiUsbRemote.c`）**：
-  - 在内核通过 BSD `kpi_socket` 暴露本地回环调试端口，经 USB `usbmuxd` 转发至宿主机，支持无损截屏、低开销实时画面预览与触控事件注入（与物理触控互斥共存）。
+| 子系统 | 关键源码 / 补丁 | 核心职责 |
+| :--- | :--- | :--- |
+| **UFS 4.0 & APFS 存储** | `drivers/NativeUfs/`（`NativeUfs.cpp`、`SmmuTakeover.h`、`CompletionWait.h`、`HoujiKeyStore.cpp`）+ `patches/drivers/RamBlock/houji-ramblock-perf.patch` + `patches/xnu-11417/zzyz6-houji-about-storage-spaceattr.patch` | SM8650 UFS 4.0 HS-G5 2-Lane、32 槽位并发队列 + GIC SPI 265 中断、SMMU Stage-1 一致性映射（WB-IS）零拷贝 PRDT DMA、独立 `sda34` APFS 持久化读写及「关于本机」容量统计闭环 |
+| **DWC3 USB 设备栈** | `drivers/HoujiUsb/`（`HoujiUsbDwc3.cpp`、`HoujiUsbProbe.cpp`、`QcomEusb2Phy.h`、`QcomQmpUsb3.h`、`HoujiUsbRemote.c`） | 初始化 DWC3、APPS SMMU 上下文、RPMh 电源轨、PM8550B eUSB2 中继器与 QMP USB 3.2 Combo PHY；子类化 22G100 `AppleUSBXDCI` 对接 `AppleUSBDeviceMux`（`usbmuxd`/`lockdownd`），并通过内核回环端口暴露低开销远程诊断 |
+| **S3910 多点触控** | `drivers/HoujiDisplayHid/`（`HoujiTouchSpi.cpp`、`HoujiNativeTouch.cpp`）+ `scripts/patch-22g100-edge-latch.py` | 驱动 S3910 SPI 触控控制器，配合打包期 22G100 边缘锁存补丁支持全面屏侧滑返回、底部上滑回桌面与多任务手势 |
+| **实体按键与快速唤醒** | `drivers/HoujiDisplayHid/HoujiPmicButtons.cpp` | 通过全局共享 `houji_spmi_lock()` 串行互斥访问 PMIC SPMI 总线（避免与手电筒/线性马达并发冲突），联动大核早唤醒实现电源键单次点按快速亮屏 |
+| **键盘几何与用户态桥接** | `userland/HoujiKeyboardGeometry.mm` | 针对 Xiaomi 14 逻辑宽度统一校准系统与第三方应用键盘视图居中与边距，并承接手电筒及触觉时钟用户态桥接 |
 
-## 三、S3910 触控、实体按键与键盘布局（`drivers/HoujiDisplayHid/` + `userland/`）
+---
 
-- **原生多点触控（`HoujiTouchSpi.cpp`, `HoujiNativeTouch.cpp`）**：驱动 S3910 SPI 触控控制器，配合 22G100 边缘锁存补丁支持全屏返回、底部回桌面与多任务手势。
-- **实体按键与快速唤醒（`HoujiPmicButtons.cpp`）**：基于共享 `houji_spmi_lock()` 串行互斥访问 PMIC SPMI 总线，避免与手电筒/线性马达并发冲突；缩短息屏轮询周期并联动大核早唤醒提示，实现单次点按电源键快速亮屏。
-- **键盘几何适配（`userland/HoujiKeyboardGeometry.mm`）**：针对 Xiaomi 14 逻辑宽度完成系统与第三方应用键盘视图的统一居中与宽度校准，同时承接手电筒与触觉时钟的用户态桥接。
+## 二、存储分区布局与数据安全红线
+
+| 分区 / 区域 | 用途与访问策略 | 安全注意事项 |
+| :--- | :--- | :--- |
+| **`sda33`（原厂 HyperOS `userdata`）与原厂底层分区** | **完全隔离只读**，XNU 绝不写入 | 保留原厂澎湃系统与数据完好 |
+| **`sda34`（独立 `ios18` 分区）** | 承载只读 `SHNGROOT`（`SystemOS` + `OS`）、持久化可写 `100 GiB` APFS `SHNGDATA` 卷，以及尾部 `32 MiB` 持久内核日志环 | 需提前为 iOS 18.6.2 规划好独立 `sda34` 分区 |
+| **`data-22G100-100g.dbr` + `unique_chip_id`** | 首次安装生成的 APFS Data 种子与 8 位十六进制平台种子 | **已有安装严禁再次运行 `--init-data` 或更换 `unique_chip_id`**，否则 Data Volume UUID 变更会导致现有数据无法挂载 |
+
+---
+
+## 三、关键启动参数与配置项（`board.toml`）
+
+| 参数 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `native-ufs-root=1`、`houji-root-partition=ios18` | 开启 | 从 UFS 独立分区 `ios18`（`sda34`）挂载只读根卷 |
+| `sheng-data-persist=2`、`owner-dataprotect=1`、`aks=1`、`aks-sls=3` | 开启 | 启用持久化 APFS Data 卷、数据保护与当前免密启动模式（`AppleKeyStore`） |
+| `usb=1`、`houji-usb3-off=0` | 开启 | 启用 SM8650 DWC3 + QMP USB 3.2 设备栈 |
+| `houji-native-touch=1`、`houji-touchprobe=1` | 开启 | 启用 S3910 SPI 原生多点触控 |
+| `houji-pmic-buttons=1` | 开启 | 启用 PMIC 电源键与音量键驱动 |
+
+---
+
+## 四、实操启用与实机验收
+
+### 1. 构建集成
+
+上述全部驱动与用户态库均已纳入标准一键出包流程（`scripts/package.sh --no-deps`）：
+- `build-houji-source-storage.py`、`build-houji-display-hid.py`、`build-houji-usb.py` 自动编入内核；
+- `build-houji-runtime.py` 自动将 `userland/HoujiKeyboardGeometry.mm` 编译并打入 `NGPUADD2` 与 TrustCache；
+- `prelink-and-postprocess-houji.py` 强制运行 `patch-22g100-edge-latch.py` 并硬校验 `PASS:`。
+
+### 2. USB 连接与日常诊断实操
+
+1. 启动进入 iOS 18.6.2 后使用支持数据传输的 USB 线连接电脑（Windows 需已安装 Apple Mobile Device Support / `usbmuxd`，macOS 原生自带）。
+2. 首次连接请在手机端解锁并在弹窗点击**「信任此电脑」**，完成后宿主机即可持久复用配对记录（Windows 位于 `C:\ProgramData\Apple\Lockdown\`）。
+3. 常用验收观察项：
+   - **USB 枚举与远程心跳**：`usbmuxd` 枚举到 `iPhone15,2 / D73AP / 18.6.2 (22G100)`，内核状态 `usb_stage: 12`、`usb_irqs` 递增；
+   - **触控与手势**：单指滑动、双指缩放、边缘右滑返回、底部上滑回桌面与上滑停顿多任务均流畅响应；`syslog` 可见 `HOUJI-NATIVEHID: reports=...`；
+   - **实体按键**：息屏下单按电源键立刻亮屏，音量 +/- 键实时联动系统音量条；
+   - **存储统计**：「设置 → 通用 → 关于本机」与「iPhone 储存空间」容量正常显示且重启后应用与设置持久保留。
+
+---
+
+## 五、常见故障与排错
+
+| 现象 / 报错 | 常见原因 | 解决方案 |
+| :--- | :--- | :--- |
+| 开机后电脑完全识别不到 Apple USB 设备 | 若停在白苹果，通常是 `lockdownd` / `SpringBoard` 被阻塞（例如无扩展时开了 `coachz-baseband = 1`），导致 `USBDeviceConfiguration.bundle` 未触发 `XDCI_POWER_ON`；若已进桌面仍无 USB，检查线材或换 USB 2.0/3.0 接口 | 排查 `board.toml` 洁净室默认项（`coachz-baseband = 0`、无 `houji-sapd=1`），确认 `usb=1` 与 `houji-usb3-off=0` 未被覆盖 |
+| 全面屏边缘右滑返回或底部上滑手势无响应 | 打包时未执行 `patch-22g100-edge-latch.py` 或未使用最新一键打包流水线 | 核对 `prelink.log` 中出现 `[houji-prelink 3/4] 22G100 Edge-Latch patch` 且输出 `PASS:` |
+| 物理按键失效或与手电筒/马达互相干扰 | 旧版本驱动并发访问 PMIC SPMI 总线未加锁 | 确认使用包含共享 `houji_spmi_lock()` 的最新 `HoujiPmicButtons.cpp` 与 `HoujiTorch.cpp` |
+| 重启后数据丢失或无法挂载用户分区 | 更换了 `unique_chip_id` 或误用 `--init-data` 覆盖了原有 `data-22G100-100g.dbr` | 恢复原备份的 `data-22G100-100g.dbr` 与最初的 `unique_chip_id` 重新打包 |
+| 内核早期崩溃需提取 UFS 持久化日志 | `houji_log_ms=5000` 每 5 秒将内核日志落盘至 `sda34` 尾部 32 MiB | 进入 TWRP 后通过 `adb` 读取 `sda34` 尾部 32 MiB 原始区段即可查看完整内核启动/崩溃记录 |

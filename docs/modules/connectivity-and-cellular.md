@@ -1,21 +1,114 @@
 # 无线局域网、个人热点与 5G/4G 蜂窝基带
 
-## 一、WCN7850 原生 Wi-Fi 与 5 GHz 个人热点（`patches/xnu-11417/`）
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点** 与 **MPSS 5G/4G 蜂窝基带 / IPA v5.5** 架构、本地固件准备、启用方式、实机验收日志与故障排查。
 
-- **高速无线局域网（`houji-wifi-native.patch`, `zzyz2-houji-wifi-perf-vht.patch`）**：
-  - 原生驱动 Qualcomm WCN7850 PCIe 无线网卡，通过 `__WIFI_FW` 只读段加载本地打包的板级固件；
-  - 支持 2.4 GHz / 5 GHz 频段与 802.11n/ac VHT80 2×2 MIMO，并修复 A-MSDU 非首子帧处理以消除高吞吐丢包。
-- **开机自动回连（`zzyz5-houji-wifi-rssi-bounds.patch`）**：
-  - 实现 `APPLE80211_IOC_RSSI_BOUNDS`，修正 `wifid` 信号阈值判定，使系统冷启后可无人值守自动重连已存 Wi-Fi 网络。
-- **5 GHz SoftAP 个人热点（`zzyz9-houji-wifi-softap.patch`）**：
-  - 实现 `ap1` 5 GHz（信道 149，WPA2-CCMP）软接入点与蜂窝 `pdp_ip0` NAT 共享，支持多台外部设备并发接入互联网，关闭热点后自动恢复 STA 客户端连接。
+---
 
-## 二、SM8650 蜂窝基带（MPSS）与 IPA v5.5（`drivers/NativeUfs/battery/` + `zzyz4-houji-baseband-stageb.patch`）
+## 一、架构与核心源码映射
 
-- **平台通信与加载（`HoujiAdspTransport.cpp`, `QcomGlink.c`, `QcomQrtr.c`, `QcomMdt.c`, `QcomTftp.h`, `QcomRmtfs.h`）**：
-  - 通过 PAS/MDT 完成 MPSS 调制解调器引导，提供只读内存快照 RMTFS 与静态 TFTP 服务，并打通 GLINK / QRTR / QMI 跨核通信；
-  - 实现 QMI `0x423`（QWES Smart Transmit 许可证响应服务），避免基带定时自检复位。
-- **硬件数据通路（`HoujiIpaV55.cpp`）**：
-  - 驱动 SM8650 IPA v5.5 / GSI v5.0 与独立 APPS SMMU 上下文，启用 QMAPv5 硬件聚合收发，承载 5G NR 与 4G LTE 移动数据网络。
-- **`CommCenter` 协议桥接与稳定性（`battery/baseband/` + `zzyz4-houji-baseband-stageb.patch`）**：
-  - 适配 22G100 `Mav22` QMUX 与 `NAS` 客户端池多路复用（`nasmux`），支持设置中 5G / 4G 制式切换、实时信号强度上报、飞行模式恢复以及“信息”应用短信（SMS）收发。
+### 1. WCN7850 原生 Wi-Fi 与 5 GHz 个人热点
+
+| 组件 / 补丁 | 作用说明 |
+| :--- | :--- |
+| `patches/xnu-11417/houji-wifi-native.patch`、`houji-wifi-kern-event-mcl.patch`、`houji-wifi-build-wiring.patch` | SM8650 WCN7850 PCIe/MHI/QMI/WMI 原生驱动，从内核 `__WIFI_FW` 只读段加载经 SHA-256 校验的固件包 |
+| `patches/xnu-11417/zzyz2-houji-wifi-perf-vht.patch` | 启用 2.4 GHz / 5 GHz 802.11n/ac VHT80 2×2 MIMO，并修复 A-MSDU 非首子帧处理以消除高吞吐丢包 |
+| `patches/xnu-11417/zzyz5-houji-wifi-rssi-bounds.patch` | 实现 `APPLE80211_IOC_RSSI_BOUNDS`，修复 `wifid` 信号阈值判定，支持冷启后自动回连已存网络 |
+| `patches/xnu-11417/zzyz9-houji-wifi-softap.patch` | 实现 `ap1` 5 GHz（信道 149，WPA2-CCMP）软接入点与蜂窝 `pdp_ip0` NAT 共享，支持多设备并发接入，关闭热点后自动恢复 STA 客户端 |
+| `patches/uefi/darwinboot-houji-arm64e.patch` | `HoujiWifiBindAdt()` 在 UEFI 引导期向 ADT 写入 WCN7850 PCIe 硬件拓扑与 MAC 地址 |
+| `scripts/embed-wifi-firmware.py` | 打包后处理阶段将本地 `houji-wcn7850.gwfw`（魔数 `GWFWPK1\0`）写入内核 `__WIFI_FW` 只读段并校验摘要 |
+
+### 2. SM8650 MPSS 5G/4G 蜂窝基带与 IPA v5.5
+
+| 组件 / 补丁 | 作用说明 |
+| :--- | :--- |
+| `drivers/NativeUfs/battery/`（`HoujiAdspTransport.cpp`、`QcomGlink.c`、`QcomQrtr.c`、`QcomMdt.c`、`QcomTftp.h`、`QcomRmtfs.h`） | 通过 PAS/MDT 加载原厂只读分区中的 MPSS 调制解调器，提供只读内存快照 RMTFS、静态 TFTP 与 GLINK/QRTR/QMI 通信；内置 QMI `0x423`（QWES Smart Transmit）应答服务防止基带自检复位 |
+| `drivers/NativeUfs/battery/HoujiIpaV55.cpp` | 驱动 SM8650 IPA v5.5 / GSI v5.0 与独立 APPS SMMU 上下文，启用 QMAPv5 硬件聚合收发，承载 5G NR / 4G LTE 数据通路 |
+| `drivers/NativeUfs/battery/baseband/` + `patches/xnu-11417/zzyz4-houji-baseband-stageb.patch` | 适配 22G100 `Mav22` QMUX 与 `NAS` 客户端池多路复用（`nasmux`），支持设置内 5G/4G 切换、信号上报、飞行模式恢复与短信（SMS）收发 |
+| `patches/uefi/darwinboot-houji-mpss-low.patch` | 在低物理地址空间为 MPSS 预留连续内存窗口（`mpss-page=`），满足基带引导与 RMTFS/TFTP 内存约束 |
+
+---
+
+## 二、前置条件与关键配置项
+
+### 1. 所需本地专有输入（仅放 `.cache/firmware/`，严禁入库）
+
+1. **WCN7850 Wi-Fi 固件包**（`.cache/firmware/wifi/houji-wcn7850.gwfw`）
+   - 来源：小米 14 原厂 `/vendor/firmware_mnt/image/kiwi/` 中的 `amss20.bin`、`regdb.bin`（`regdb_xiaomi.bin`）、`bdwlan.e*`（`bd_n3.elf`）、`phy_ucode20.elf`（SHA-256 校验值见 [proprietary-files.txt](../../proprietary-files.txt)）。
+   - 可通过 `scripts/download-houji-firmware.py` 与 `scripts/extract-houji-firmware.py` 从官方线刷包自动提取原始文件。
+2. **MPSS / IPA 底层基带镜像**
+   - 无需拷贝至宿主机或内核镜像，系统运行时由内核驱动直接从设备原厂只读分区按需加载。
+3. **可选 Stage B 蜂窝用户态扩展**（仅启用完整蜂窝数据/短信时需要）
+   - 需在本地目录（通过环境变量 `HOUJI_EXTRA_ADDON_DIR` 指定）提供 `baseband/Mav22/...` 与 `compat/CommCenter`（严禁提交至 Git）。
+
+### 2. 关键内核启动参数与 ADT 配置（`board.toml`）
+
+| 参数 / ADT 项 | 默认值（洁净室） | 作用 |
+| :--- | :--- | :--- |
+| `houji-mpss-probe=3` | 开启 | 探测并初始化 SM8650 MPSS 与 QRTR/QMI 服务 |
+| `houji-mpss-low=1` | 开启 | 使用 UEFI 预留的低物理地址窗口加载 MPSS |
+| `houji-rmtfs=1` | 开启 | 启用内存只读快照 RMTFS 与 TFTP 文件服务供基带读取 `mcfg` / NV 配置 |
+| `[adt.chosen.bytes] mac-address-wifi0` | `"02484f554a49"` | Wi-Fi 接口 `en0` 的固定 MAC 地址 |
+| `[adt.chosen.u32] coachz-baseband` | **`0`**（洁净室默认关闭） | 设为 `1` 时启用 `CommCenter` 联合挂载与 Stage B 蜂窝桥接 |
+| `[adt.chosen.bytes] coachz-cellular-compat-sha256` | **注释（默认不设置）** | `coachz-baseband = 1` 时必填，须等于本地 `compat/CommCenter` 文件的 64 位小写十六进制 SHA-256 |
+
+---
+
+## 三、实操启用步骤
+
+### 场景 A：默认洁净室模式（启用原生 Wi-Fi，关闭未随包分发的 Stage B `CommCenter`）
+
+1. 将封装好的 WCN7850 固件包放至 `UniXNU-houji/.cache/firmware/wifi/houji-wcn7850.gwfw`（或导出环境变量 `HOUJI_WIFI_GWFW=/path/to/houji-wcn7850.gwfw`）。
+2. 按 [一键出包脚本使用指南](../one-click-packaging.md) 运行 `scripts/package.sh --no-deps`。`prelink-and-postprocess-houji.py` 会自动检测 `.gwfw` 并调用 `scripts/embed-wifi-firmware.py` 将其写入 `__WIFI_FW` 只读段。
+3. 此时底层 MPSS/QRTR 仍会正常探测硬件槽位，但 `coachz-baseband = 0` 保证系统不会拉起未签入 TrustCache 的 `compat/CommCenter`，可稳定进入桌面并使用 2.4/5 GHz Wi-Fi。
+
+### 场景 B：启用完整 5G/4G 蜂窝网络、短信与 5 GHz 个人热点共享
+
+> [!WARNING]
+> **必须同时满足三个条件**（本地目录提供 `compat/CommCenter` + 签入合并版 TrustCache + ADT 校验值与开关匹配），切勿只改 `coachz-baseband = 1` 而不打包扩展目录。
+
+1. 在本地工作目录（例如 `~/houji-local-addons/`）按以下结构放齐 Stage B 基带组件：
+   ```text
+   ~/houji-local-addons/
+   └── baseband/Mav22/
+       ├── ...
+       └── compat/CommCenter
+   ```
+2. 计算本地 `compat/CommCenter` 的 SHA-256：
+   ```bash
+   shasum -a 256 ~/houji-local-addons/baseband/Mav22/compat/CommCenter
+   ```
+3. 在本地临时修改 `board.toml`（注意不要把私有哈希提交到公开仓库）：
+   - 将 `[adt.chosen.u32]` 中的 `coachz-baseband = 0` 改为 `coachz-baseband = 1`；
+   - 取消注释 `[adt.chosen.bytes]` 中的 `coachz-cellular-compat-sha256 = "<上面算出的64位hex>"`。
+4. 导出 `HOUJI_EXTRA_ADDON_DIR` 并重新一键打包（`build-houji-runtime.py` 会自动把扩展树打入 `NGPUADD2` 并把所有 Mach-O CDHash 写入合并版 TrustCache）：
+   ```bash
+   HOUJI_EXTRA_ADDON_DIR=~/houji-local-addons bash scripts/package.sh --no-deps
+   ```
+5. 使用 `fastboot boot` 纯内存引导测试，在「设置 → 蜂窝网络」确认 5G/4G 信号与数据连通后，开启「个人热点」即可通过 5 GHz（信道 149）共享移动网络。
+
+---
+
+## 四、实机验收方法与健康日志特征
+
+启动进入 iOS 18.6.2 后，通过 USB 拉取 `syslog` 检查以下关键日志：
+
+| 检查项 | 预期健康日志关键字 | 判定标准 |
+| :--- | :--- | :--- |
+| Wi-Fi 固件与 PCIe 初始化 | `HOUJI WIFI: firmware pack mapped read-only and digest verified`、`HOUJI WIFI: PCIe/MHI/QMI/WMI ready;` | 摘要校验通过且 `en0` 出现 |
+| Wi-Fi 吞吐与 VHT80 | `HOUJI WIFI PERF: phy=10 nss=2 rx=... tx=... rxk=346800 txk=346800` | 5 GHz 2×2 协商速率正常、无连续丢包 |
+| Wi-Fi 扫描与自动回连 | `HOUJI WIFI: scan queued`、`HOUJI WIFI REQ #... (wifid)` | 重启后无需手动点击即可自动回连已知网络 |
+| MPSS / QRTR / SIM 槽位 | `HOUJI CELL: QRTR servers=... dms=1 uim=1 nas=1 wds=1 UIM slots=2 first_slot_state=1` | 核心 QMI 服务全部上线、SIM 卡识别正常 |
+| RMTFS / TFTP 服务 | `HOUJI CELL: TFTP RRQ path=readonly/firmware/image/modem_pr/...` | 基带正常拉取运营商配置文件且无重启循环 |
+| 无 AMFI 查杀 | 检索 `killing com.apple.coretelephony` 命中数 = **0** | `CommCenter` 未被沙盒或 AMFI 强杀 |
+
+---
+
+## 五、常见故障与排错
+
+| 现象 / 报错 | 常见原因 | 解决方案 |
+| :--- | :--- | :--- |
+| `embed-wifi-firmware.py` 报 `Firmware digest mismatch` | 本地 `houji-wcn7850.gwfw` 内部组件版本或打包顺序与内核固定摘要不一致 | 对照 `proprietary-files.txt` 校验 4 份原始 `kiwi/` 固件 SHA-256，重新封装后构建 |
+| 设置中 Wi-Fi 开关灰色或无法扫描 | 未提供 `.cache/firmware/wifi/houji-wcn7850.gwfw`（跳过了 `__WIFI_FW` 嵌入），或未应用 `darwinboot-houji-arm64e.patch` | 补齐 `.gwfw` 并确认 `prelink.log` 出现 `[houji-prelink 4a] Embed WCN7850 firmware` |
+| 卡死在白苹果且电脑完全识别不到 USB | 在未通过 `HOUJI_EXTRA_ADDON_DIR` 打包 `compat/CommCenter` 的情况下启用了 `coachz-baseband = 1` | 洁净室保持 `coachz-baseband = 0`；启用蜂窝时必须通过 `HOUJI_EXTRA_ADDON_DIR` 完整签名打包 |
+| 蜂窝有信号但运行几分钟后断流重启 | 缺少 QMI `0x423` Smart Transmit 应答或 MPSS 内存窗口未对齐 | 确认保留 `houji-mpss-low=1`、`houji-rmtfs=1` 与 `darwinboot-houji-mpss-low.patch` |
+| 热点第一台设备能连但无网，或第二台设备报“密码错误” | 旧版 SoftAP 补丁的 WPA2 密钥安装或 NAT 转发状态异常 | 确认完整合入最新 `zzyz9-houji-wifi-softap.patch` 并开启蜂窝数据（`pdp_ip0` 就绪）后再开热点 |

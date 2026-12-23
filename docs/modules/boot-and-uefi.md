@@ -1,22 +1,84 @@
-# 引导链与双系统 UEFI 架构
+# 引导链、纯内存测试与 SharkyBoot 双系统 UEFI
 
-## 一、DarwinBoot UEFI 适配（`patches/uefi/`）
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 的 `arm64e` DarwinBoot UEFI 引导链、`boot.img` 物理内存布局、开发期纯内存 `fastboot boot` 调试，以及脱离电脑的 **SharkyBoot 独立双系统冷启** 配置与排错。
 
-Xiaomi 14（SM8650）采用 64 位 `arm64e` UEFI 引导链加载 XNU 内核、ADT、TrustCache、Data Ramdisk 与 `NGPUADD2` 用户态插件包：
+---
 
-- **`darwinboot-houji-arm64e.patch`**：适配 SM8650 `arm64e` 入口、`HoujiWifiBindAdt()` PCIe/MAC 信息注入及 `HOUJIXNU` 卷引导。
-- **`darwinboot-houji-mpss-low.patch`**：在低物理地址空间为 SM8650 调制解调器（MPSS）预留内存窗口（`mpss-page=`），满足基带引导与 RMTFS/TFTP 内存约束。
-- **`scripts/make-houji-ios18-bootimg.py` + `scripts/fix-houji-payload-crc.py`**：封装 178 MiB 启动镜像并写入 3 项标准 UEFI 菜单（`iOS 18.6.2` / `Reboot` / `Shutdown`）及合规校验和。
+## 一、架构与核心文件映射
 
-## 二、两种引导形态
+| 文件 / 补丁 | 作用说明 |
+| :--- | :--- |
+| `patches/uefi/darwinboot-houji-arm64e.patch` | 适配 SM8650 `arm64e` 入口、`HoujiWifiBindAdt()` PCIe/MAC 注入及 `HOUJIXNU` FAT32 卷加载 |
+| `patches/uefi/darwinboot-houji-mpss-low.patch` | 在低物理地址空间为 MPSS 基带预留连续页窗口（`mpss-page=`） |
+| `board.toml`（`[firmware]`、`[bootimg]`、`[payload]`） | 声明 UEFI EDK II 构建参数、Android `boot.img` v0 加载地址、`176 MiB` `HOUJIXNU` 载荷与 `CRC32 = 0x0525501f` 校验锁 |
+| `scripts/make-houji-ios18-bootimg.py` + `scripts/fix-houji-payload-crc.py` | 封装 178 MiB 启动镜像、写入 UEFI 菜单（`iOS 18.6.2` / `Reboot` / `Shutdown`）并锁定整卷 CRC32 |
+| `uefi/sharkyboot/SharkyBootDxe.c` | 原生 1.5× Retina 双系统图形启动菜单 DXE 驱动（支持音量键选择、电源键确认） |
+| `uefi/sharkyboot/patch_silent_uefi.py` | 安全静默化 `SILICIUM_UEFI-arm64e.fd` 中的帧缓冲串口输出与 `GraphicsConsoleDxe`，同时保持 `SimpleFbDxe` GOP 完好 |
+| `uefi/sharkyboot/patch_dualboot_img.py` | 将原厂 96 MiB HyperOS `boot.img`、`BootShim.Dualboot.bin` 与静默化 UEFI FD 合并封装为保留 AVB0+AVBf 结构的双系统 `boot_a` 镜像 |
 
-### 1. Fastboot 纯内存引导（无损开发模式）
+---
 
-通过 `fastboot boot <boot.img>` 直接在内存中启动 iOS 18.6.2，不改写原厂 `boot_a` 分区。可搭配 `houji-bcb=recovery` 实现关机/重启自动返回 TWRP，便于自动化回归测试与内核调试。
+## 二、物理内存与镜像布局（实机验证值）
 
-### 2. SharkyBoot 独立双系统冷启（`uefi/sharkyboot/`）
+`board.toml` `[bootimg.image]` 锁定了小米 14 实机安全加载地址，严禁随意修改：
 
-为实现脱离数据线的日常独立启动，仓库包含完整的 SharkyBoot 双系统 UEFI 组件：
+| 字段 | 数值 | 说明 |
+| :--- | :--- | :--- |
+| `header_version` / `pagesize` | `0` / `2048` | Android Boot Image v0 格式 |
+| `base` / `kernel_offset` | `0x10000000` / `0x8000` | UEFI BootShim + FD 加载基址 `0x10008000` |
+| `ramdisk_offset` | `0x98000000` | `payload.img` 物理地址 `0xa8000000`，避开 UEFI FD（`0xa2d00000`，3 MiB）与 ramoops（`0xa7000000`，4 MiB） |
+| `tags_offset` | `0x100` | 设备树 `houji.dtb` 加载地址 `0x10000100` |
+| `payload` 卷标 / 大小 / CRC32 | `HOUJIXNU` / `176 MiB` / `0x0525501f` | 整卷 FAT32 严格校验，最终 `boot.img` 为 `186,447,872 B`（上限 `201,326,592 B`） |
 
-- **`uefi/sharkyboot/SharkyBootDxe.c`**：原生 1.5× Retina 启动菜单 DXE 驱动，通过音量键选择、电源键确认，支持四项冷启目标：**iOS 18.6.2**、**HyperOS（原厂系统）**、**TWRP Recovery** 与 **Fastboot**；同时内置 `HOUJIXNU` RAM-disk 探测保护，插线执行 `fastboot boot` 时可自动放行。
-- **`uefi/sharkyboot/patch_silent_uefi.py` & `patch_dualboot_img.py`**：消除早期调试背景色块与冗余串口输出，并将独立 ESP 分区（`sda35` / `unixnu_esp`，512 MiB FAT32）中的 `/EFI/UniXNU/` 负载与原厂 `boot_a` 安全合并。
+---
+
+## 三、实操启用方式
+
+### 方式 1：Fastboot 纯内存临时启动（推荐，零风险开发调试）
+
+此方式完全不写入任何原厂分区，重启即可自动返回 HyperOS：
+
+```bash
+# 1. 通过一键出包生成 boot.img（已有预编 UEFI 卷时在 unixnu.local.toml 中配置 fd 跳过 EDK II 编译）
+bash scripts/package.sh --no-deps
+
+# 2. 小米 14 进入 Fastboot 模式后仅 RAM 引导（严禁使用 fastboot flash）
+fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
+```
+
+**自动化回归调试技巧（`houji-bcb=recovery`）**：
+- 若希望 iOS 18.6.2 重启或触发 panic 后自动回到 TWRP（无需手动按组合键再进 Fastboot），可在本地 `unixnu.local.toml` 的 `kernel_args` 中追加 `"houji-bcb=recovery"`；
+- 回到 TWRP 后直接执行 `adb reboot bootloader` 即可再次 `fastboot boot` 下一版测试镜像。
+
+### 方式 2：复用或重编 `SILICIUM_UEFI-arm64e.fd`
+
+- **复用预编 UEFI（推荐提速）**：将已验证的 `SILICIUM_UEFI-arm64e.fd` 置于 `.cache/firmware/uefi/SILICIUM_UEFI-arm64e.fd`，并在 `../UniXNU/unixnu.local.toml` 中设置 `fd = "..."`（或在命令行传 `--fd ...`）。
+- **从源码重编 UEFI**：注释掉 `unixnu.local.toml` 中的 `fd` 字段，确保 `uefi = "../uefi-houji"` 指向 `Kizashi3/uefi-houji` 检出，运行 `scripts/package.sh` 时会自动应用 `patches/uefi/*.patch` 与 `Resources/MuPatches/Houji-MuBasecore.patch` 并通过 EDK II `CLANGPDB` 构建新卷。
+
+### 方式 3：SharkyBoot 独立双系统冷启（进阶，需提前备份原厂分区）
+
+> [!CAUTION]
+> 独立双系统涉及 `sda35`（`unixnu_esp`）与原厂 `boot_a` 分区。操作前**务必在 TWRP 中完整备份原厂 `boot_a`、`boot_b`、`init_boot_a`、`vendor_boot_a` 及 `misc` 分区**并拷贝至电脑保存！
+
+1. **创建独立 ESP 分区**：在设备预留空间创建 `512 MiB` FAT32 分区（`sda35`，分区名 `unixnu_esp`），将构建产出的 `kernel.macho`、ADT、TrustCache、`data.dbr`、`gpuaddon` 与 `unixnu.toml` 放置于 `/EFI/UniXNU/`。
+2. **静默化 UEFI 固件卷**（去除启动画面色块与串口文字涂屏）：
+   ```bash
+   python3 uefi/sharkyboot/patch_silent_uefi.py \
+     .cache/firmware/uefi/SILICIUM_UEFI-arm64e.fd \
+     /tmp/SILICIUM_UEFI-arm64e-silent.fd
+   ```
+3. **封装保留 AVB 结构的双系统 `boot_a` 镜像**：
+   - 使用 `uefi/sharkyboot/patch_dualboot_img.py` 将 96 MiB 原厂 HyperOS `boot.img`、`BootShim.Dualboot.bin` 与 `/tmp/SILICIUM_UEFI-arm64e-silent.fd` 合成 `houji-dualboot-boot_a.img`。
+   - 先使用 `fastboot boot houji-dualboot-boot_a.img` **纯内存测试**四项冷启菜单（**iOS 18.6.2** / **HyperOS** / **TWRP Recovery** / **Fastboot**）均可正常切换，确认无误后再按需刷入 `boot_a`。
+4. **与 `fastboot boot` 共存机制**：`SharkyBootDxe.c` 内置 `HOUJIXNU` RAM-disk 探测，当电脑端执行 `fastboot boot <新镜像>` 时会自动放行进入新镜像而不拦截。
+
+---
+
+## 四、验收与常见故障排查
+
+| 现象 / 报错 | 常见原因 | 解决方案 |
+| :--- | :--- | :--- |
+| `fastboot boot` 传输成功但黑屏/立刻重启进澎湃 | `houji.dtb` 缺失或未合并 DTBO；或 `ramdisk_offset` 与 UEFI FD / `ramoops` 物理区间重叠 | 使用 `extract-houji-firmware.py` 重新生成合并版 `.cache/firmware/uefi/houji.dtb`，并核对 `board.toml` `[bootimg.image]` 未被改动 |
+| UEFI 菜单卡住或报 `HOUJIXNU` 卷校验失败 | 手动修改了 `payload.img` 内容但未重新锁定 FAT32 整卷 CRC32 | 运行 `scripts/fix-houji-payload-crc.py` 修正至 `0x0525501f`（通过 `scripts/package.sh` 打包会自动完成） |
+| `patch_dualboot_img.py` 报 `Expected 96 MiB stock boot.img` | 输入的不是从设备完整提取的 96 MiB（`0x6000000`）原厂 `boot_a` 镜像（含尾部 `AVB0`+`AVBf`） | 在 TWRP 中通过 `dd if=/dev/block/by-name/boot_a` 提取完整 96 MiB 原厂镜像 |
+| 早期内核尚未起 USB 就崩溃，看不到日志 | 早期日志保存在物理内存 `0xA7000000`（4 MiB `ramoops`）与 `sda34` 尾部 32 MiB 持久日志环 | 重启进入 TWRP 后查看 `/sys/fs/pstore/` 或读取 `sda34` 尾部 32 MiB 日志环定位 panic 调用栈 |
