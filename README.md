@@ -127,7 +127,7 @@
 
 <h2 id="quick-build" align="center">快速构建与文档导航</h2>
 
-在本地 macOS 主机并列检出固定版本的 `UniXNU` 与 `Kizashi3/uefi-houji` 后，即可按以下两步初始化并触发一键出包（完整流程见 [构建与打包指南](docs/build-guide.md)）：
+在本地 macOS 主机并列检出固定版本的 `UniXNU` 与 `Kizashi3/uefi-houji` 后，即可按以下两步初始化并触发一键出包（完整环境要求与分步教程见 [一键出包脚本使用指南](docs/one-click-packaging.md) 与 [构建与打包指南](docs/build-guide.md)）：
 
 ```bash
 # 1. 幂等注入 iOS 18.6.2 配置与补丁至本地 ../UniXNU（不改写上游仓库）
@@ -142,6 +142,7 @@ scripts/package.sh --no-deps --check
 | 文档 | 说明 |
 | :--- | :--- |
 | [docs/README.md](docs/README.md) | 全部技术文档与模块说明总索引 |
+| [docs/one-click-packaging.md](docs/one-click-packaging.md) | `scripts/package.sh` 一键出包环境要求、固件与 `unixnu.local.toml` 配置、实机引导及常见排错 |
 | [docs/build-guide.md](docs/build-guide.md) | 拉取上游、编译内核与 `NativeMetal` V2、生成着色器种子及打包镜像全流程 |
 | [docs/compliance-and-redistribution.md](docs/compliance-and-redistribution.md) | 专有固件、Apple 资产与个人凭证合规边界 |
 | [docs/appstore-fairplay-guide.md](docs/appstore-fairplay-guide.md) | Apple ID / iCloud 认证中继、App Store 自动解密重签与本地种子恢复 |

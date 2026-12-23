@@ -6,6 +6,7 @@
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| [one-click-packaging.md](one-click-packaging.md) | 标准一键出包指南（`scripts/package.sh` + `board.toml`）：macOS 主机环境要求、依赖安装、固件与 `unixnu.local.toml` 配置、全流程命令与排错 |
 | [build-guide.md](build-guide.md) | 端到端源码构建指南：上游源码与补丁、XNU 内核编译、`NativeMetal` V2 与离线着色器种子构建、5 阶段镜像打包与启动方式 |
 | [compliance-and-redistribution.md](compliance-and-redistribution.md) | UniXNU 合规边界、专有固件与 Apple 资产红线、私有 FairPlay 凭证隔离规则及 CI 最小权限规范 |
 | [appstore-fairplay-guide.md](appstore-fairplay-guide.md) | Apple ID / iCloud 首次认证中继、App Store 下载安装、端侧自动解密重签与可选本地种子自恢复说明 |

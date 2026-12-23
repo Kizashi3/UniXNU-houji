@@ -127,7 +127,7 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 
 <h2 id="quick-build" align="center">Quick Build &amp; Documentation</h2>
 
-With pinned `UniXNU` and `Kizashi3/uefi-houji` checkouts beside this repository on macOS, initialize and verify/package in two commands (full walkthrough in [Build &amp; Packaging Guide](docs/build-guide.md)):
+With pinned `UniXNU` and `Kizashi3/uefi-houji` checkouts beside this repository on macOS, initialize and verify/package in two commands (full host requirements &amp; step-by-step guide in [One-Click Packaging Guide](docs/one-click-packaging.md) and [Build &amp; Packaging Guide](docs/build-guide.md)):
 
 ```bash
 # 1. Idempotently inject iOS 18.6.2 profile & patches into local ../UniXNU (upstream untouched)
@@ -142,6 +142,7 @@ scripts/package.sh --no-deps --check
 | Document | Summary |
 | :--- | :--- |
 | [docs/README.md](docs/README.md) | Master documentation and module index |
+| [docs/one-click-packaging.md](docs/one-click-packaging.md) | `scripts/package.sh` one-click packaging guide: macOS host setup, firmware &amp; `unixnu.local.toml`, RAM-boot &amp; troubleshooting |
 | [docs/build-guide.md](docs/build-guide.md) | End-to-end build guide: upstream sync, kernel, `NativeMetal` V2, shader seed &amp; boot image |
 | [docs/compliance-and-redistribution.md](docs/compliance-and-redistribution.md) | Policy boundary for proprietary firmware, Apple assets &amp; private credentials |
 | [docs/appstore-fairplay-guide.md](docs/appstore-fairplay-guide.md) | Apple ID / iCloud auth relay, App Store auto-decryption &amp; local seed recovery |

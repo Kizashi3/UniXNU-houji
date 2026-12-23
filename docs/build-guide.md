@@ -157,6 +157,8 @@ fastboot boot houji-ios18-22G100-<tag>.img
 
 ## 9. 标准一键出包（`scripts/package.sh` + `board.toml`）
 
+> 完整的环境依赖清单、目录布局、分步执行流程、可选扩展及常见报错排查请直接参阅专门文档：[一键出包脚本使用指南](one-click-packaging.md)。
+
 本仓库完整适配 UniXNU 标准一键出包配置（所有改动均仅位于本仓库，`UniXNU` 与 `Kizashi3/uefi-houji` 仅作只读检出）：
 
 复制 `unixnu.local.toml.example` 为 `unixnu.local.toml`（已加入 `.gitignore`）并填写本机路径与 `UNIXNU_UNIQUE_CHIP_ID` 后执行：
