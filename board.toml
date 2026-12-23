@@ -174,7 +174,8 @@ kernel_args = [
   "houji-bootui=1",
   "usb=1",
   "houji-usb3-off=0",
-  "houji-sapd=1",
+  # Opt-in only when HOUJI_EXTRA_ADDON_DIR provides sapd-ios + xpc/launchd.plist.sig:
+  # "houji-sapd=1",
   "houji-mpss-probe=3",
   "houji-mpss-low=1",
   "houji-rmtfs=1",
@@ -224,13 +225,16 @@ device-imei = "0000000000000000000000000000000000000000000000000000000000000000"
 [adt.chosen.u32]
 display-scale = 3
 embedded-panic-log-size = 0x400000
-coachz-baseband = 1
+# Default 0 for clean-room builds without proprietary baseband/Mav22 + compat/CommCenter;
+# set to 1 (with coachz-cellular-compat-sha256) only when bundled via HOUJI_EXTRA_ADDON_DIR.
+coachz-baseband = 0
 
 [adt.chosen.bytes]
 # 168-byte HWF1 placeholder filled at UEFI boot by DarwinBoot HoujiWifiBindAdt()
 mac-address-wifi0 = "02484f554a49"
 houji-wifi-pcie = "485746310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-coachz-cellular-compat-sha256 = "87d793a75ee4c62e5406e4c9c3491ebf6903e0ea04b3340d0e4b9c1d745691c9"
+# Set when coachz-baseband = 1 and baseband/Mav22/compat/CommCenter is in HOUJI_EXTRA_ADDON_DIR:
+# coachz-cellular-compat-sha256 = "<64-hex-sha256>"
 
 [adt.product.string]
 baseband-chipset = "mav22"

@@ -19,11 +19,32 @@
       "evidence": "Sole function between _DebuggerWithContext and _register_additional_panic_data_buffer; calls __zalloc_permanent."
     },
     {
+      "original": "0xfffffff007f0e1d8",
+      "original_size": 120,
+      "original_sha256": "77ddf65264d65fe65919b4a76b2798aa02ee056c43a42d6d8f0b079e5050224b",
+      "native_symbol": "_mig_strncpy_zerofill",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _mig_strncpy_zerofill deterministically."
+    },
+    {
       "original": "0xfffffff007f184d8",
       "original_size": 80,
       "original_sha256": "0dc58fbd2a3046de248c6bb3801cb56e3badddd744c0aedb05b8c2e87526fd83",
       "native_symbol": "_kern_os_zfree",
       "evidence": "Sole function between _krealloc_shared_data and _kern_os_typed_free; calls ___bzero and tail-calls _zfree_ext."
+    },
+    {
+      "original": "0xfffffff007f252d0",
+      "original_size": 12,
+      "original_sha256": "12c23b33c4362ab75b84ebe736e6e24be587c5759d006fe9431138d28464cc1b",
+      "native_symbol": "_ml_io_read32",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _ml_io_read32 deterministically."
+    },
+    {
+      "original": "0xfffffff007f252dc",
+      "original_size": 12,
+      "original_sha256": "b6097f63592b59ee64929c6a3d22c4fec17e20813d81e216b075edf8eb0280d1",
+      "native_symbol": "_ml_io_read64",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _ml_io_read64 deterministically."
     },
     {
       "original": "0xfffffff007f3ccb4",
@@ -45,6 +66,34 @@
       "original_sha256": "76b7e46210da0f9ea7e031e650098692208261a05a4157540e325fcbfa13650d",
       "native_symbol": "_smr_hash_init_empty",
       "evidence": "2nd of 2 funcs between _smr_cpu_leave and _smr_hash_is_empty_initialized; references ___smrh_empty."
+    },
+    {
+      "original": "0xfffffff007f42258",
+      "original_size": 148,
+      "original_sha256": "2e2c1a4587fc581cdc2da5296f025844fec0fb0afa4b57e97e681fb35859c559",
+      "native_symbol": "_smr_hash_destroy",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _smr_hash_destroy deterministically."
+    },
+    {
+      "original": "0xfffffff007f5fcc0",
+      "original_size": 16,
+      "original_sha256": "6fec54eeb09e5faf8eb7ea9dc5da4cc4cc6a2262bfec1b380a0675ca6b192899",
+      "native_symbol": "_thread_tid",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _thread_tid deterministically."
+    },
+    {
+      "original": "0xfffffff007f65318",
+      "original_size": 12,
+      "original_sha256": "fc6f7c0c2557b2070883206fc4291d2d57d292153d374f211ba35b96c4fa8b16",
+      "native_symbol": "_thread_call_allocate_with_priority",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _thread_call_allocate_with_priority deterministically."
+    },
+    {
+      "original": "0xfffffff007f65544",
+      "original_size": 152,
+      "original_sha256": "80945c21f857b218719ae4b210a309553520e75b26eee2b12f2f966d9f4d77ea",
+      "native_symbol": "_thread_call_allocate",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _thread_call_allocate deterministically."
     },
     {
       "original": "0xfffffff007f7ffd8",
@@ -73,6 +122,20 @@
       "original_sha256": "9132303a2e47b567451ac60891a4141d4b28ede18c3ca312bcb9bfd0c994ac8e",
       "native_symbol": "_vm_kernel_addrhide",
       "evidence": "Sole function between _vm_kernel_addrhash and _vm_kernel_addrperm_external."
+    },
+    {
+      "original": "0xfffffff007fc3848",
+      "original_size": 172,
+      "original_sha256": "d3d39658e478d005723048e080788e09b35fff064734a253434ed566f3234d78",
+      "native_symbol": "_vm_kernel_addrperm_external",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _vm_kernel_addrperm_external deterministically."
+    },
+    {
+      "original": "0xfffffff00801b964",
+      "original_size": 92,
+      "original_sha256": "13c61c9ecaba5b68b25362f8beda495fcb660b9315325790422663f2b3aecf2e",
+      "native_symbol": "_vm_allocate",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _vm_allocate deterministically."
     },
     {
       "original": "0xfffffff008039610",
@@ -108,6 +171,20 @@
       "original_sha256": "180de72749f47b72caab81b3b14935a70560130fd81073c6b6266c06b1e22960",
       "native_symbol": "_ml_arm_sleep",
       "evidence": "Last function before _cpu_machine_idle_init; references _topology_info and _wake_abstime."
+    },
+    {
+      "original": "0xfffffff008056174",
+      "original_size": 16,
+      "original_sha256": "fb9d2c44c9302f913a212c0bcfe0ac881241b255660c12bdd8c735e6e9e971a1",
+      "native_symbol": "_cpu_number",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _cpu_number deterministically."
+    },
+    {
+      "original": "0xfffffff008056184",
+      "original_size": 16,
+      "original_sha256": "7c341c9d00242a9c8bf592105f8909da4b1975f277da503dd06ce70e8210175a",
+      "native_symbol": "_ml_get_wake_timebase",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _ml_get_wake_timebase deterministically."
     },
     {
       "original": "0xfffffff00805cd3c",
@@ -208,6 +285,20 @@
       "evidence": "56B byte-scan loop immediately after _strsep."
     },
     {
+      "original": "0xfffffff008086758",
+      "original_size": 220,
+      "original_sha256": "811c61e5c3d8187441798503861b9d2c050a2c18876cdb4577a851529f643775",
+      "native_symbol": "_buf_map_range",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-symbol) so Xcode 16.2/16.4+ resolve _buf_map_range deterministically."
+    },
+    {
+      "original": "0xfffffff00808c194",
+      "original_size": 428,
+      "original_sha256": "9989c59c8025b868f637c92fe78360c1bf00977fdfbee80c8391c960be6e48c3",
+      "native_symbol": "_fs_buffer_cache_gc_register",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _fs_buffer_cache_gc_register deterministically."
+    },
+    {
       "original": "0xfffffff008091088",
       "original_size": 120,
       "original_sha256": "7da45cf26c966a8332a64fd985c76ba2d44a6312aea0608b11197a3d94954083",
@@ -241,6 +332,13 @@
       "original_sha256": "14497bded76776602cdfc665192b290b9fb304daefd4b99fc28299f00791deb0",
       "native_symbol": "_vfs_typenum",
       "evidence": "2nd of 2 funcs between _vfs_throttle_mask and _vfs_mntlabel."
+    },
+    {
+      "original": "0xfffffff0080d3598",
+      "original_size": 24,
+      "original_sha256": "4541647fe8ea0c8ca417e856a661655147874d5ff226eeca339fdf4f898c1108",
+      "native_symbol": "_vfs_flags",
+      "evidence": "Verified from boot58-final ground truth (between _vfs_mount_id and _vfs_setflags)."
     },
     {
       "original": "0xfffffff0080d4288",
@@ -292,6 +390,20 @@
       "evidence": "1st of 6 funcs between _vnode_tag and _vnode_attr_handle_uid_and_gid (before _vnode_vfsname calling _strlcpy)."
     },
     {
+      "original": "0xfffffff0080d6388",
+      "original_size": 1216,
+      "original_sha256": "6709ab63f88fee77294cc80a6a2c06e818332d8617566716dc3f629df7a09833",
+      "native_symbol": "_vnode_getattr",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _vnode_getattr deterministically."
+    },
+    {
+      "original": "0xfffffff0080dff58",
+      "original_size": 452,
+      "original_sha256": "4b5d33b05f2b0103dbf487601eb5ed67ba295d401ac8c469b584151aa3819b6d",
+      "native_symbol": "_fifo_select",
+      "evidence": "Verified from boot58-final ground truth (between _fifo_inactive and _fifo_ioctl)."
+    },
+    {
       "original": "0xfffffff0080e011c",
       "original_size": 480,
       "original_sha256": "3e98caad1245e5c05533e2ce770d4a1c9217a602f0302253ba6a4d993ba525d9",
@@ -306,11 +418,25 @@
       "evidence": "Sole function between _decmpfs_cnode_alloc and _decmpfs_cnode_init; calls ___bzero and tail-calls _zfree_ext."
     },
     {
+      "original": "0xfffffff00836ceb0",
+      "original_size": 184,
+      "original_sha256": "1620b520007eb328497dbd0296d47a5698946c5d72fd53935424b483f0887fa4",
+      "native_symbol": "_kdebug_debugid_explicitly_enabled",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _kdebug_debugid_explicitly_enabled deterministically."
+    },
+    {
       "original": "0xfffffff008376484",
       "original_size": 136,
       "original_sha256": "5e4c47e5ac147e0ffa33237337b46aa07b96934365e79ff00343076a1c39f58d",
       "native_symbol": "_csproc_get_blob",
       "evidence": "Sole function between _csblob_get_hashtype and _csvnode_get_blob; calls _proc_getcsflags and tail-calls _ubc_cs_blob_get."
+    },
+    {
+      "original": "0xfffffff00837652c",
+      "original_size": 100,
+      "original_sha256": "4a69db21026435d8dedcfcca327ea22e6ad351625af792903b8ee92b174eec75",
+      "native_symbol": "_csblob_get_identity",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-symbol) so Xcode 16.2/16.4+ resolve _csblob_get_identity deterministically."
     },
     {
       "original": "0xfffffff0083766a8",
@@ -369,6 +495,20 @@
       "evidence": "Sole function between _dupfdopen and _fp_getfvp."
     },
     {
+      "original": "0xfffffff008394510",
+      "original_size": 256,
+      "original_sha256": "96e532449ca8bc7f9fb0119dd9c654741bad248b182ed367e610b27d7f5ca9bd",
+      "native_symbol": "_ctl_name_by_id",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _ctl_name_by_id deterministically."
+    },
+    {
+      "original": "0xfffffff0083988fc",
+      "original_size": 88,
+      "original_sha256": "069ec7e0b905dba59ea401e8ccb8c15ea83395cf3ec990f3c11b3f175b903dd7",
+      "native_symbol": "_vnode_is_rsr",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-symbol) so Xcode 16.2/16.4+ resolve _vnode_is_rsr deterministically."
+    },
+    {
       "original": "0xfffffff0083af30c",
       "original_size": 60,
       "original_sha256": "6199f770b7cab6dbe268cb76041952bcf5f3bd0202420d28a8ebeabb8c2092cb",
@@ -416,6 +556,27 @@
       "original_sha256": "6a60420abb167cd0490c14ac86d48fd70d4112284df11dde1489d7b4921c0078",
       "native_symbol": "_sysctl_handle_opaque",
       "evidence": "Sole function between _sysctl_handle_string and _sysctl_root."
+    },
+    {
+      "original": "0xfffffff0083e3610",
+      "original_size": 72,
+      "original_sha256": "4b548ea45c4230d2ff93a7fbaa0dddf74206bdbbad339fbeade3a7ae7bc83008",
+      "native_symbol": "_mbuf_data",
+      "evidence": "Verified 22G100 arm64e disasm (reads m_flags/m_data with bounds check brk #0x5519; called by AppleUSBDeviceMux)."
+    },
+    {
+      "original": "0xfffffff0083e3658",
+      "original_size": 48,
+      "original_sha256": "5487a428059967eb73ab77fef42a7d891f13c33f388e803d39e313fe761c2ecb",
+      "native_symbol": "_mbuf_datastart",
+      "evidence": "Verified 22G100 arm64e disasm (returns m_dat +224 or m_ext.ext_buf +32; called by AppleUSBDeviceMux)."
+    },
+    {
+      "original": "0xfffffff0083e3688",
+      "original_size": 104,
+      "original_sha256": "a16963aa216c0455647b6cdd03895bbb0eb25b9fcefe07fe74e15fe097d90dd0",
+      "native_symbol": "_mbuf_setdata",
+      "evidence": "Verified 22G100 arm64e disasm (validates bounds, writes m_data +16 / m_len +24, EINVAL=22; called by AppleUSBDeviceMux)."
     },
     {
       "original": "0xfffffff0083e7b00",
@@ -719,6 +880,13 @@
       "evidence": "1st of 2 funcs (before withBlock calling _Block_copy/_Block_release)."
     },
     {
+      "original": "0xfffffff008527954",
+      "original_size": 132,
+      "original_sha256": "c1c7802e3514b62e774b7252bb166344dd373ed8262bc02962828adc0df8aab1",
+      "native_symbol": "__ZN5OSSetD2Ev",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN5OSSetD2Ev deterministically."
+    },
+    {
       "original": "0xfffffff008527d74",
       "original_size": 196,
       "original_sha256": "1a3fd054e4766dacb6a0e57d5921585af86c4154d191cb0fcffdd98d03d41356",
@@ -768,6 +936,34 @@
       "evidence": "Sole function between binaryWithCapacity and addBinaryObject; allocates OSData."
     },
     {
+      "original": "0xfffffff008538ea4",
+      "original_size": 224,
+      "original_sha256": "ef75ad5302ec6598e2772e63b3fa0e2dbdec2c8bbd309a255f5c3bbbfe7d7650",
+      "native_symbol": "_os_pcpu_ref_destroy",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve _os_pcpu_ref_destroy deterministically."
+    },
+    {
+      "original": "0xfffffff008546b9c",
+      "original_size": 292,
+      "original_sha256": "fb00867b896a3d2cb9fb138c62ab5619bd0b5be3d4768c5f24bb76d212cd1900",
+      "native_symbol": "__ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E deterministically."
+    },
+    {
+      "original": "0xfffffff008546cc0",
+      "original_size": 292,
+      "original_sha256": "a445c99de3b94bae46b8882797e90e98a2b7f4dcbe2b4a11c11e7b8c5341b88c",
+      "native_symbol": "__ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E deterministically."
+    },
+    {
+      "original": "0xfffffff008547318",
+      "original_size": 280,
+      "original_sha256": "c44867c1be4f3e72bcf672c769dbdba287ebef0eb2751432c1e3816c280a3443",
+      "native_symbol": "__ZN9IOService20SetProperties_InvokeE5IORPCP15OSMetaClassBasePFiS2_P12OSDictionaryE",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN9IOService20SetProperties_InvokeE5IORPCP15OSMetaClassBasePFiS2_P12OSDictionaryE deterministically."
+    },
+    {
       "original": "0xfffffff00855dacc",
       "original_size": 156,
       "original_sha256": "abf85eb7352b3e3e4341e65c3de8c75238e92de5a90ac3dd182d7903ce4810b5",
@@ -787,6 +983,13 @@
       "original_sha256": "94dd346c2eda9c0c1d84a2d676368b725d94212344440e0370048876bd9ac953",
       "native_symbol": "__ZNK15IORegistryEntry16propertyHasValueEPKcPK8OSObjectPK15IORegistryPlanej",
       "evidence": "3rd of 3 funcs; vtable slot #120 PAC div 0x5c68 matches ref const propertyHasValue(const char*, ...)."
+    },
+    {
+      "original": "0xfffffff00858863c",
+      "original_size": 204,
+      "original_sha256": "233685e71edb2738bd2a0b812d4d3c34bab954dd39ab9da1aca921636f4c55e6",
+      "native_symbol": "__ZN9IOService15publishResourceEPK8OSSymbolP8OSObject",
+      "evidence": "Verified from boot58-final ground truth (called by AppleARMPlatform)."
     },
     {
       "original": "0xfffffff008589778",
@@ -836,6 +1039,13 @@
       "original_sha256": "175e7bb589d6c58a9130db6dcb2cbe9f3f8a0af42eb2ab66a0c6d4e072d289fa",
       "native_symbol": "__ZN13IOCommandGate11commandGateEP8OSObjectPFiS1_PvS2_S2_S2_E",
       "evidence": "Sole function between IOCommandGate::C2Ev and runActionBlock."
+    },
+    {
+      "original": "0xfffffff0085bb894",
+      "original_size": 132,
+      "original_sha256": "f867dd1bc1f9210acbacb0a1f30aabef53bfe9f821d3ba27bf016f22d742e1f1",
+      "native_symbol": "__ZN13IOCommandPoolD2Ev",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN13IOCommandPoolD2Ev deterministically."
     },
     {
       "original": "0xfffffff0085bbae4",
@@ -915,6 +1125,13 @@
       "evidence": "4th of 4 funcs between C2Ev and getNumAddressBits."
     },
     {
+      "original": "0xfffffff0085d4ec4",
+      "original_size": 132,
+      "original_sha256": "8627020913de4e998ac785e460b7726356e48041637c1c4e41b4abc6edac1634",
+      "native_symbol": "__ZN18IOMemoryDescriptorD2Ev",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN18IOMemoryDescriptorD2Ev deterministically."
+    },
+    {
       "original": "0xfffffff0085d58cc",
       "original_size": 212,
       "original_sha256": "60f4a260bfb21aa12312cdf65a5338551169256fdc6f5cabc4985264babc42f0",
@@ -927,6 +1144,27 @@
       "original_sha256": "2a97e4616fc90fd63b27edf86adbabbf225aaeb4f683d8e9c071fb6c15748139",
       "native_symbol": "__ZN18IOMemoryDescriptor11withOptionsEPvjjP4taskjP8IOMapper",
       "evidence": "Sole function between withAddressRanges and withPersistentMemoryDescriptor."
+    },
+    {
+      "original": "0xfffffff0085d61bc",
+      "original_size": 564,
+      "original_sha256": "8954ed90dd314f3fb29778025cc926fd1bec1892a27d9b1f2c41b0238db7735d",
+      "native_symbol": "__ZN18IOMemoryDescriptor15getDMAMapLengthEPy",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN18IOMemoryDescriptor15getDMAMapLengthEPy deterministically."
+    },
+    {
+      "original": "0xfffffff0085da70c",
+      "original_size": 132,
+      "original_sha256": "4bb1bac0604ef8a86b6884308d2aa55d7cdee6e7b0ad4baa75984cbc4fc392a0",
+      "native_symbol": "__ZN21IOSubMemoryDescriptorD2Ev",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-order) so Xcode 16.2/16.4+ resolve __ZN21IOSubMemoryDescriptorD2Ev deterministically."
+    },
+    {
+      "original": "0xfffffff0085e4cdc",
+      "original_size": 132,
+      "original_sha256": "9d2818cbbf53907797b461ad081b203e5405a481b62d088d80a8ed25199a6ce0",
+      "native_symbol": "__ZN5IOCPUD2Ev",
+      "evidence": "Cross-toolchain reviewed KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-symbol) so Xcode 16.2/16.4+ resolve __ZN5IOCPUD2Ev deterministically."
     },
     {
       "original": "0xfffffff008603df8",
@@ -1020,48 +1258,6 @@
       "evidence": "Sole function between copyClient and workSubmitAndBeginWithContext; allocates IOPerfControlWorkContext."
     },
     {
-      "original": "0xfffffff0080d3598",
-      "original_size": 24,
-      "original_sha256": "4541647fe8ea0c8ca417e856a661655147874d5ff226eeca339fdf4f898c1108",
-      "native_symbol": "_vfs_flags",
-      "evidence": "Verified from boot58-final ground truth (between _vfs_mount_id and _vfs_setflags)."
-    },
-    {
-      "original": "0xfffffff0080dff58",
-      "original_size": 452,
-      "original_sha256": "4b5d33b05f2b0103dbf487601eb5ed67ba295d401ac8c469b584151aa3819b6d",
-      "native_symbol": "_fifo_select",
-      "evidence": "Verified from boot58-final ground truth (between _fifo_inactive and _fifo_ioctl)."
-    },
-    {
-      "original": "0xfffffff0083e3610",
-      "original_size": 72,
-      "original_sha256": "4b548ea45c4230d2ff93a7fbaa0dddf74206bdbbad339fbeade3a7ae7bc83008",
-      "native_symbol": "_mbuf_data",
-      "evidence": "Verified 22G100 arm64e disasm (reads m_flags/m_data with bounds check brk #0x5519; called by AppleUSBDeviceMux)."
-    },
-    {
-      "original": "0xfffffff0083e3658",
-      "original_size": 48,
-      "original_sha256": "5487a428059967eb73ab77fef42a7d891f13c33f388e803d39e313fe761c2ecb",
-      "native_symbol": "_mbuf_datastart",
-      "evidence": "Verified 22G100 arm64e disasm (returns m_dat +224 or m_ext.ext_buf +32; called by AppleUSBDeviceMux)."
-    },
-    {
-      "original": "0xfffffff0083e3688",
-      "original_size": 104,
-      "original_sha256": "a16963aa216c0455647b6cdd03895bbb0eb25b9fcefe07fe74e15fe097d90dd0",
-      "native_symbol": "_mbuf_setdata",
-      "evidence": "Verified 22G100 arm64e disasm (validates bounds, writes m_data +16 / m_len +24, EINVAL=22; called by AppleUSBDeviceMux)."
-    },
-    {
-      "original": "0xfffffff00858863c",
-      "original_size": 204,
-      "original_sha256": "233685e71edb2738bd2a0b812d4d3c34bab954dd39ab9da1aca921636f4c55e6",
-      "native_symbol": "__ZN9IOService15publishResourceEPK8OSSymbolP8OSObject",
-      "evidence": "Verified from boot58-final ground truth (called by AppleARMPlatform)."
-    },
-    {
       "original": "0xfffffff0086715ac",
       "original_size": 44,
       "original_sha256": "4c7617339ea09852d04df7a13c7726389cedfde9f1c1d13331f532caf33608a7",
@@ -1091,40 +1287,28 @@
       "evidence": "8-byte pointer right before _empty_label and ___kernelVersionString in __TEXT,__const; atomically CAS-hooked by AppleARMWatchdogTimer via OSCompareAndSwapPtr with PAC diversity 0x2abe."
     },
     {
-      "original": "0xfffffff00a5cc700",
-      "native_symbol": "_apfs_smr",
-      "addend": 0,
-      "evidence": "64-byte struct smr ('VFS') at -0x280 before _vnop_searchfs_desc in __DATA,__data; byte-for-byte identical to _apfs_smr/__vfs_smr in xnu-11417 RELEASE reference and referenced by _cache_lookup_ext, _nchinit, _vntblinit, _vfs_mountroot, _mount_common, _dounmount."
-    },
-    {
-      "original": "0xfffffff00a640a30",
-      "native_symbol": "_gIODTPHandleKey",
-      "addend": 0,
-      "evidence": "OSSymbol* in __DATA,__common initialized from 'AAPL,phandle' in __Z17IODeviceTreeAllocPv and loaded at +0x2c in __Z27IODTInterruptControllerNameP15IORegistryEntry."
-    },
-    {
-      "original": "0xfffffff00a640cf8",
-      "native_symbol": "_gIOParentMatchKey",
-      "addend": 0,
-      "evidence": "OSSymbol* in __DATA,__common immediately after _gIOLocationMatchKey, initialized from 'IOParentMatch' in __ZN9IOService10initializeEv."
-    },
-    {
-      "original": "0xfffffff00a642c30",
-      "native_symbol": "_gIOAllCPUInitializedKey",
-      "addend": 0,
-      "evidence": "OSSymbol* in __DATA,__common initialized from 'IOAllCPUInitialized' in __ZN9IOService10initializeEv and referenced by AppleARMSMP, AppleARMPlatform, and AppleARMWatchdogTimer."
-    },
-    {
-      "original": "0xfffffff00a642f00",
-      "native_symbol": "_gPEClockFrequencyInfo",
-      "addend": 0,
-      "evidence": "Base (+0x0) of gPEClockFrequencyInfo struct in __DATA,__common; _sysctl_tbfrequency and _PE_call_timebase_callback load offset +0x48 (timebase_frequency_hz) from it."
-    },
-    {
       "original": "0xfffffff007a46b70",
       "native_symbol": "__ZN12IOUserClient9metaClassE",
       "addend": 0,
       "evidence": "Verified from boot58-final ground truth (right before __ZTV12IOUserClient in __DATA_CONST,__const)."
+    },
+    {
+      "original": "0xfffffff007a75aa8",
+      "native_symbol": "__ZN9IOService9metaClassE",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve __ZN9IOService9metaClassE deterministically."
+    },
+    {
+      "original": "0xfffffff007a75ab0",
+      "native_symbol": "__ZN8OSString9metaClassE",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve __ZN8OSString9metaClassE deterministically."
+    },
+    {
+      "original": "0xfffffff00a5cc700",
+      "native_symbol": "_apfs_smr",
+      "addend": 0,
+      "evidence": "64-byte struct smr ('VFS') at -0x280 before _vnop_searchfs_desc in __DATA,__data; byte-for-byte identical to _apfs_smr/__vfs_smr in xnu-11417 RELEASE reference and referenced by _cache_lookup_ext, _nchinit, _vntblinit, _vfs_mountroot, _mount_common, _dounmount."
     },
     {
       "original": "0xfffffff00a5cd130",
@@ -1143,6 +1327,60 @@
       "native_symbol": "_vnop_removenamedstream_desc",
       "addend": 0,
       "evidence": "Verified from boot58-final ground truth (in __DATA,__data vnop_*_desc block)."
+    },
+    {
+      "original": "0xfffffff00a5f1550",
+      "native_symbol": "_audio_active",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve _audio_active deterministically."
+    },
+    {
+      "original": "0xfffffff00a635660",
+      "native_symbol": "_rsr_check_vnode",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve _rsr_check_vnode deterministically."
+    },
+    {
+      "original": "0xfffffff00a640a30",
+      "native_symbol": "_gIODTPHandleKey",
+      "addend": 0,
+      "evidence": "OSSymbol* in __DATA,__common initialized from 'AAPL,phandle' in __Z17IODeviceTreeAllocPv and loaded at +0x2c in __Z27IODTInterruptControllerNameP15IORegistryEntry."
+    },
+    {
+      "original": "0xfffffff00a640cf8",
+      "native_symbol": "_gIOParentMatchKey",
+      "addend": 0,
+      "evidence": "OSSymbol* in __DATA,__common immediately after _gIOLocationMatchKey, initialized from 'IOParentMatch' in __ZN9IOService10initializeEv."
+    },
+    {
+      "original": "0xfffffff00a642160",
+      "native_symbol": "_gIOPublishNotification",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve _gIOPublishNotification deterministically."
+    },
+    {
+      "original": "0xfffffff00a642168",
+      "native_symbol": "_gIOFirstPublishNotification",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve _gIOFirstPublishNotification deterministically."
+    },
+    {
+      "original": "0xfffffff00a642170",
+      "native_symbol": "_gIOFirstMatchNotification",
+      "addend": 0,
+      "evidence": "Cross-toolchain reviewed data KPI anchor for iOS 18.6.2 (22G100) verified against xnu-11417.140.69 RELEASE LTO reference (reference-data) so Xcode 16.2/16.4+ resolve _gIOFirstMatchNotification deterministically."
+    },
+    {
+      "original": "0xfffffff00a642c30",
+      "native_symbol": "_gIOAllCPUInitializedKey",
+      "addend": 0,
+      "evidence": "OSSymbol* in __DATA,__common initialized from 'IOAllCPUInitialized' in __ZN9IOService10initializeEv and referenced by AppleARMSMP, AppleARMPlatform, and AppleARMWatchdogTimer."
+    },
+    {
+      "original": "0xfffffff00a642f00",
+      "native_symbol": "_gPEClockFrequencyInfo",
+      "addend": 0,
+      "evidence": "Base (+0x0) of gPEClockFrequencyInfo struct in __DATA,__common; _sysctl_tbfrequency and _PE_call_timebase_callback load offset +0x48 (timebase_frequency_hz) from it."
     }
   ]
 }

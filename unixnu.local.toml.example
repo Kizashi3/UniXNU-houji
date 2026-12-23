@@ -19,3 +19,10 @@ uefi = "../uefi-houji"
 
 # Required per-device 8-hex-digit platform seed (or export UNIXNU_UNIQUE_CHIP_ID)
 # unique_chip_id = "00000000"
+
+# Optional: enable sapd / Apple ID relay only when HOUJI_EXTRA_ADDON_DIR supplies
+# usr-libexec/sapd-ios, usr-libexec/redwood_anisetted, and xpc/launchd.plist.sig
+# kernel_args = ["houji-sapd=1"]
+# Optional environment variables for scripts/build-houji-runtime.py:
+#   HOUJI_AIR_SEED_PACK=/path/to/air-cache.nmpack
+#   HOUJI_EXTRA_ADDON_DIR=/path/to/extra-ngpu-tree

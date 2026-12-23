@@ -47,8 +47,8 @@ def resolve_real_unixnu(tree_root: Path) -> Path:
     return tree_root
 
 
-def run_checked(cmd, capture=False, cwd=None):
-    r = subprocess.run(cmd, text=True, capture_output=capture, cwd=cwd)
+def run_checked(cmd, capture=False, cwd=None, env=None):
+    r = subprocess.run(cmd, text=True, capture_output=capture, cwd=cwd, env=env)
     if capture:
         if r.stdout:
             print(r.stdout, end="", flush=True)
@@ -87,8 +87,40 @@ def ensure_fileset_reference(tree_root: Path, ref_arg: str) -> None:
         builder = real_unixnu / "scripts/build-fileset-release-reference.py"
     if not builder.is_file():
         raise SystemExit(f"Missing fileset reference {ref_path} and builder script {builder}")
-    print("=== [houji-prelink 0/4] Building RELEASE LTO fileset reference (one-time) ===", flush=True)
-    run_checked([sys.executable, str(builder), "--lto"], cwd=str(tree_root))
+    ref_env = dict(os.environ)
+    prof_defaults = {
+        "UNIXNU_IOS_VERSION": "18.6",
+        "UNIXNU_XNU_DARWIN": "24.6.0",
+        "UNIXNU_XNU_VERSION": "11417.140.69",
+        "UNIXNU_XNU_ARCH": "arm64e",
+        "UNIXNU_XNU_TARGET": "ios",
+        "XNU_KERNEL_CHAINED_FIXUPS": "1",
+    }
+    try:
+        import tomllib
+        for prof_cand in (
+            tree_root / "profiles/os/ios-18.6.2-22G100/profile.toml",
+            real_unixnu / "profiles/os/ios-18.6.2-22G100/profile.toml",
+        ):
+            if prof_cand.is_file():
+                os_tbl = tomllib.loads(prof_cand.read_text()).get("os", {})
+                if os_tbl.get("ios_version"):
+                    prof_defaults["UNIXNU_IOS_VERSION"] = str(os_tbl["ios_version"])
+                if os_tbl.get("darwin"):
+                    prof_defaults["UNIXNU_XNU_DARWIN"] = str(os_tbl["darwin"])
+                if os_tbl.get("xnu_version"):
+                    prof_defaults["UNIXNU_XNU_VERSION"] = str(os_tbl["xnu_version"])
+                if os_tbl.get("arch"):
+                    prof_defaults["UNIXNU_XNU_ARCH"] = str(os_tbl["arch"])
+                if os_tbl.get("target"):
+                    prof_defaults["UNIXNU_XNU_TARGET"] = str(os_tbl["target"])
+                break
+    except Exception:
+        pass
+    for k, v in prof_defaults.items():
+        ref_env.setdefault(k, v)
+    print(f"=== [houji-prelink 0/4] Building RELEASE LTO fileset reference (iOS {ref_env['UNIXNU_IOS_VERSION']} / Darwin {ref_env['UNIXNU_XNU_DARWIN']} / XNU {ref_env['UNIXNU_XNU_VERSION']}) ===", flush=True)
+    run_checked([sys.executable, str(builder), "--tree", str(tree_root), "--lto"], cwd=str(tree_root), env=ref_env)
     if not ref_path.is_file():
         raise SystemExit(f"Fileset reference build finished without producing {ref_path}")
 

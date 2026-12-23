@@ -178,3 +178,4 @@ UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os ios-18.6.2-22G1
 > - 将 `proprietary-files.txt` 列出的 GPU / Wi-Fi / Iris33 固件按目录放齐，其中 `gen70900_sqe.fw` 须与 `linux-firmware` 锁定 SHA-256 一致；
 > - 若在 Xcode 16.2 等较旧 macOS 工具链上构建 `xnu-11417`，只需将支持 `-mach_msg2` 的 `mig`/`migcom` 与 `DriverKit-440` 版 `iig` 放在 `PATH` 前部，构建脚本会自动识别并透传给 XNU Make；
 > - 产物 `payload.img` 会自动锁定为 `176 MiB` + 卷标 `HOUJIXNU` + 整卷 `CRC32 = 0x0525501f`，`boot.img` 自动按实机 v0 加载地址（`kernel @ 0x10008000`、`ramdisk @ 0xa8000000`、`tags @ 0x10000100`、`pagesize = 2048`）封包并回读校验。
+> - 默认洁净室镜像以无专有扩展模式启动（未启用 `houji-sapd=1`，且 `coachz-baseband = 0`），可直接引导进入 iOS 18.6.2 桌面与 USB/Wi-Fi/GPU/音频/触控；如需启用可选的 Apple ID 中继（`sapd`）或 Stage B 蜂窝基带（`Mav22` + `compat/CommCenter`），请在本地通过 `HOUJI_EXTRA_ADDON_DIR` 提供对应资产后再按需开启 `houji-sapd=1` 或 `coachz-baseband = 1`；如需冷启着色器预热包，可设置 `HOUJI_AIR_SEED_PACK`。

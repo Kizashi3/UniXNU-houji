@@ -188,7 +188,7 @@ def main() -> None:
     audio_driver = audio_out / "HoujiAudio.driver"
 
     entries: list[tuple[str, int, bytes]] = [
-        ("addons/NativeAdrenoMetal.clients", 0o644, b"1\n"),
+        ("addons/NativeAdrenoMetal.clients", 0o644, b"*\n"),
         ("addons/NativeAdrenoMetal.publish", 0o644, b"1\n"),
         ("addons/HoujiKeyboardGeometry.dylib", 0o755, kb_dylib.read_bytes()),
     ]
