@@ -44,7 +44,7 @@
 | **目标系统** | iOS 18.6.2（`22G100`，`arm64e`，4 KiB 页） |
 | **系统内核** | `xnu-11417.140.69`（Darwin 24.6.0）+ 34-root `XnuPrelink` |
 | **设备形态** | `iPhone15,2`（`D73AP`，灵动岛与 120 Hz 全面屏几何） |
-| **图形管线** | `Adreno740` 内核驱动 + `UniXNU/NativeMetal` V2（原生 Metal，无转译层） |
+| **图形管线** | `Adreno740` 内核驱动 + `UniXNU/NativeMetal` V2 |
 | **许可证** | 多许可证开源组件集合，详见 [COPYING.md](COPYING.md) |
 
 <br />

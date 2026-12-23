@@ -44,7 +44,7 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | **Target OS** | iOS 18.6.2 (`22G100`, `arm64e`, 4 KiB pages) |
 | **Kernel** | `xnu-11417.140.69` (Darwin 24.6.0) + 34-root `XnuPrelink` |
 | **Device Identity** | `iPhone15,2` (`D73AP`, Dynamic Island &amp; 120 Hz geometry) |
-| **Graphics Stack** | `Adreno740` kernel driver + `UniXNU/NativeMetal` V2 (native Metal, no translation layer) |
+| **Graphics Stack** | `Adreno740` kernel driver + `UniXNU/NativeMetal` V2 |
 | **License** | Multi-license open-source collection; see [COPYING.md](COPYING.md) |
 
 <br />
