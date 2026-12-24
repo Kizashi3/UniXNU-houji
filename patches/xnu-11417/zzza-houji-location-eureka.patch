@@ -1,0 +1,77 @@
+Inject /System/Library/Extensions/HoujiLocationEureka.dylib into /usr/libexec/locationd when staged.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -195,6 +195,7 @@
+ extern volatile int houji_kb_geom_ready;
+ extern volatile int houji_sapd_ready;
+ volatile int houji_sapd_ready = 0;
++volatile int houji_loc_eureka_ready = 0;
+ 
+ int houji_sapd_target_name(const char *name);
+ int houji_sapd_proc_match(proc_t p);
+@@ -6222,7 +6223,7 @@
+ 				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
+ 			}
+ 		}
+-		if (houji_kb_geom_ready || houji_sapd_ready) {
++		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready) {
+ 			const char *ep = imgp->ip_strings;
+ 			size_t elen = slen;
+ 			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
+@@ -6231,6 +6232,7 @@
+ 			}
+ 			bool want_kb = false;
+ 			bool want_sapd = false;
++			bool want_loc = false;
+ 			if (houji_kb_geom_ready) {
+ 				if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
+ 				    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
+@@ -6262,6 +6264,9 @@
+ 					base[blen] = '\0';
+ 					want_sapd = (houji_sapd_target_name(base) != 0);
+ 				}
++			}
++			if (houji_loc_eureka_ready && elen >= 10 && memcmp(ep + elen - 10, "/locationd", 10) == 0) {
++				want_loc = true;
+ 			}
+ 			user_addr_t dyld_env = USER_ADDR_NULL;
+ 			if (want_kb && want_sapd) {
+@@ -6276,6 +6281,10 @@
+ 				static const char kInsertSapd[] =
+ 				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhouji-mescal.dylib";
+ 				dyld_env = CAST_USER_ADDR_T(kInsertSapd);
++			} else if (want_loc) {
++				static const char kInsertLoc[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiLocationEureka.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertLoc);
+ 			}
+ 			if (dyld_env != USER_ADDR_NULL) {
+ 				error = exec_add_user_string(imgp, dyld_env, UIO_SYSSPACE, TRUE);
+@@ -6301,6 +6310,9 @@
+ 					if (sseq < 32u) {
+ 						printf("HOUJI-SAPD-INJECT #%u: %.*s (kb=%d)\n", sseq + 1u, (int)elen, ep, want_kb ? 1 : 0);
+ 					}
++				}
++				if (want_loc) {
++					printf("HOUJI-LOC-INJECT: %.*s\n", (int)elen, ep);
+ 				}
+ 			}
+ 		}
+@@ -8677,6 +8689,16 @@
+ 			printf("HOUJI-AUDIO-HAL: mount stage=%d err=%d\n", audio_stage, audio_err);
+ 		}
+ 		{
++			vfs_context_t lctx = vfs_context_current();
++			vnode_t lvp = NULLVP;
++			if (!vnode_lookup("/System/Library/Extensions/HoujiLocationEureka.dylib",
++			    VNODE_LOOKUP_NOFOLLOW, &lvp, lctx)) {
++				vnode_put(lvp);
++				houji_loc_eureka_ready = 1;
++			}
++			printf("HOUJI-LOC-EUREKA: ready=%d\n", houji_loc_eureka_ready);
++		}
++		{
+ 				extern int coachz_baseband_enabled(void);
+ 				if (coachz_baseband_enabled()) {
+ 					vfs_context_t bctx = vfs_context_current();

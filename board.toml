@@ -202,6 +202,7 @@ nativemetal_tool = "scripts/build-houji-nativemetal.py"
 air_seed_tool = "scripts/build-houji-air-seed.py"
 audio_tool = "scripts/build-houji-audio-hal.py"
 kb_source = "userland/HoujiKeyboardGeometry.mm"
+loc_source = "userland/HoujiLocationEureka.c"
 sapd_tool = "tools/sapd/build-macos-ios.sh"
 
 [adt.pram.bytes]
@@ -241,6 +242,7 @@ baseband-chipset = "mav22"
 
 [adt.product.u32]
 builtin-mics = 4
+gps-capable = 1
 hearingaid-audio-equalization = 1
 hearingaid-low-energy-audio = 1
 high-bandwidth-radio = 1

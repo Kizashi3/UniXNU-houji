@@ -311,6 +311,8 @@ def compile_command(record, source, destination, includes, cxx):
         'NativeAdrenoPwrup.cpp', 'NativeAdrenoPreempt.cpp', 'NativeAdrenoGpuContext.cpp',
         'NativeAdrenoSmmuContext.cpp', 'NativeAdrenoPool.cpp', 'NativeAdrenoPublish.cpp',
         'NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp', 'NativeAdrenoCpu.cpp',
+        'NativeAdrenoUserClient.cpp', 'NativeAdrenoVm.cpp', 'ArmSmmu4KLive.c', 'ArmSmmu4KProgram.c',
+        'AdrenoPM4.c', 'NativeAdrenoTimer.cpp', 'GpuKernelStubs.cpp', 'NativeAdrenoSubmit.cpp', 'NativeAdrenoRing.cpp', 'ArmSmmu4KStreams.c', 'ArmSmmu4KAudit.c',
     ) else []
     flags = [*cold_oz, '-Wall', '-Werror', *quiet, '-I', str(ROOT / '.cache/xnu-work/osfmk')]
     for include in includes:

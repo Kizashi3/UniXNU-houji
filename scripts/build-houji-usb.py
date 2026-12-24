@@ -202,7 +202,7 @@ static_assert(sizeof(AppleUSBXDCI) == {abi['instance_size']}, "22G100 AppleUSBXD
     batt_dir = DEVICE / 'drivers/NativeUfs/battery'
     dwc3_obj = OUT / 'HoujiUsbDwc3.o'
     compile_cpp(record, usb_dir / 'HoujiUsbDwc3.cpp', dwc3_obj,
-                extra=('-I', str(OUT), '-I', str(usb_dir), '-I', str(batt_dir)))
+                extra=('-Oz', '-I', str(OUT), '-I', str(usb_dir), '-I', str(batt_dir)))
 
     raw = dwc3_obj.read_bytes()
     syms = object_symbols(raw)
@@ -266,7 +266,7 @@ static_assert(sizeof(AppleUSBXDCI) == {abi['instance_size']}, "22G100 AppleUSBXD
 
     # 4. Compile HoujiUsbProbe.cpp + HoujiUsbRemote.c (BSD kpi_socket server) and archive libHoujiUsb.a
     probe_obj = OUT / 'HoujiUsbProbe.o'
-    compile_cpp(record, usb_dir / 'HoujiUsbProbe.cpp', probe_obj, extra=('-I', str(usb_dir)))
+    compile_cpp(record, usb_dir / 'HoujiUsbProbe.cpp', probe_obj, extra=('-Oz', '-I', str(usb_dir)))
 
     c_record = json.loads(
         (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json')
@@ -274,7 +274,7 @@ static_assert(sizeof(AppleUSBXDCI) == {abi['instance_size']}, "22G100 AppleUSBXD
     )
     remote_obj = OUT / 'HoujiUsbRemote.o'
     compile_cpp(c_record, usb_dir / 'HoujiUsbRemote.c', remote_obj,
-                extra=('-Wno-deprecated-declarations', '-I', str(usb_dir)))
+                extra=('-Oz', '-Wno-deprecated-declarations', '-I', str(usb_dir)))
 
     archive = OUT / 'libHoujiUsb.a'
     archive.unlink(missing_ok=True)

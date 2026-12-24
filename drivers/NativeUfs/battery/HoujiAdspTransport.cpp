@@ -24,6 +24,8 @@ extern "C" {
 #include "HoujiAdsp.h"
 int houji_fw_open(const char *path, void **handle, uint64_t *size);
 void houji_qrtr_start(void);
+void houji_fastrpc_start(void);
+void houji_fastrpc_launch(void);
 int houji_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void houji_fw_close(void *handle);
 void native_ufs_flush_logs_now(void);
@@ -2248,8 +2250,10 @@ void adspWorker() {
     if(!(native_adsp_stats[4]&(1<<8)) || !start() || !startGlink())return;
     if (gMpssRequested) startMpss();
     houji_audio_start(gMpssLowBase);
+    houji_fastrpc_launch();
     for(;;) {
         if((gSlave&kFatal) || gGlink.broken) {
+            IOLog("HOUJI ADSP: loop exit slave=0x%x broken=%d text='%s'\n", gSlave, gGlink.broken, native_adsp_text);
             for(unsigned i=0;i<gClientCount;i++)clientState(&gClients[i],gClients[i].glink,0);
             fail(StChannel,-5);return;
         }
@@ -2306,7 +2310,7 @@ extern "C" int houji_adsp_send(HoujiAdspChannel *c, const void *data, uint32_t l
 extern "C" void houji_adsp_run(void) {
     if(native_adsp_stats[0])return;
     gClientLock=IOLockAlloc();if(!gClientLock){fail(StMapped,-12);return;}
-    houji_qrtr_start();houji_battery_start();houji_audio_channel_register();adspWorker();
+    houji_qrtr_start();houji_fastrpc_start();houji_battery_start();houji_audio_channel_register();adspWorker();
     // No clients may use a failed generation. The registered IRQ contexts and
     // any PAS-referenced memory stay alive until this temporary boot resets.
     for(unsigned i=0;i<gClientCount;i++)clientState(&gClients[i],gClients[i].glink,0);

@@ -262,6 +262,7 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
 /* One message at the FIFO tail: 1 handled, 0 incomplete (wait for more), negative on a broken stream. */
 
 /* Adds name to the list of opens nobody serves unless it is there already or does not fit. */
+extern void IOLog(const char *format, ...);
 static void note_unknown(QcomGlink *g, const char *name)
 {
     char *list = g->unknown_names;
@@ -281,6 +282,7 @@ static void note_unknown(QcomGlink *g, const char *name)
     if (used) list[used++] = ' ';
     for (unsigned b = 0; b < n; ++b) list[used++] = name[b];
     list[used] = 0;
+    IOLog("HOUJI GLINK unknown remote open: '%s'\n", name);
 }
 static int receive_one(QcomGlink *g)
 {

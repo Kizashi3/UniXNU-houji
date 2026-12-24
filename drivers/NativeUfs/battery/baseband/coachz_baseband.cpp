@@ -19,7 +19,9 @@
 #include <kern/clock.h>
 
 #include "coachz_bb_qmux.h"
+#include <pexpert/pexpert.h>
 #include "coachz_bb_nasmux.h"
+#include "coachz_bb_gps.h"
 #include "coachz_bb_sahara.h"
 #include "coachz_bb_control.h"
 #include "coachz_bb_channels.h"
@@ -71,6 +73,7 @@ struct bb_heap_state {
   struct cbd_nas_pref nas_pref;
   struct cbd_dsd_ui dsd_ui;
   struct cbn_mux nasmux;
+  struct cbg_state gps;
   uint8_t nas_out[4096];
   bb_tx txq[BB_TX];
   bb_tx uim_held[BB_TX];
@@ -89,6 +92,7 @@ static bb_heap_state *bb_s;
 #define bb_nas         (bb_s->nas_pref)
 #define bb_dsd_ui      (bb_s->dsd_ui)
 #define bb_nasmux      (bb_s->nasmux)
+#define bb_gps         (bb_s->gps)
 #define bb_nas_out     (bb_s->nas_out)
 #define bb_txq         (bb_s->txq)
 #define bb_uim_held    (bb_s->uim_held)
@@ -107,6 +111,7 @@ static struct cbd_setup bb_data;         // the data port setup ModemManager run
 static int bb_data_slot[2] = { -1, -1 }; // the bridge's own DPM and WDA clients
 static uint32_t bb_endpoint_fixes, bb_activations;
 static int bb_esim_slot = -1;
+static int bb_gps_slot = -1;
 static uint32_t bb_uim_head, bb_uim_count;
 static uint8_t *bb_esim_in, *bb_esim_resp;
 #define BB_ESIM_BYTES (1024u * 1024u)
@@ -169,6 +174,7 @@ static void bb_init(void)
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
   cbq_init(&bb_qmux);
   cbn_init(&bb_nasmux);
+  cbg_init(&bb_gps);
   bb_esim_in = static_cast<uint8_t *>(IOMallocData(BB_ESIM_BYTES));
   bb_esim_resp = static_cast<uint8_t *>(IOMallocData(BB_ESIM_BYTES));
   cbe_init(&bb_esim, bb_esim_in, bb_esim_in ? BB_ESIM_BYTES : 0,
@@ -626,6 +632,136 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     printf("COACHZ baseband: MFSE sync answered (nothing to sync)\n");
     return 1;
   }
+  if (r.service == CBQ_SVC_PDS) {
+    bb_gps.pds_req_rx++;
+    bb_gps.pds_client_valid = 1u;
+    bb_gps.pds_channel = (channel == CBH_QMUX2) ? 1u : 0u;
+    bb_gps.pds_cid = r.cid;
+
+    auto send_loc_req = [&](const uint8_t *req, uint32_t req_len) {
+      if (!req_len) return;
+      const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBG_SVC_LOC);
+      if (!srv) return;
+      if (bb_gps_slot < 0) bb_gps_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, CBG_SVC_LOC);
+      if (bb_gps_slot < 0) return;
+      bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_gps_slot, srv->node, srv->port, req, req_len);
+    };
+    auto emit_service_state_ind = [&]() {
+      uint8_t st[5];
+      uint8_t val[2] = { bb_gps.service_enabled, bb_gps.tracking };
+      const uint32_t tl = cbg_put_tlv(st, sizeof st, 0x01u, val, 2u);
+      const uint32_t m = cbq_private_indication(CBG_PDS_SERVICE_STATE_IND, CBG_SVC_PDS, r.cid, st, tl, bb_out, sizeof bb_out);
+      if (m) { bb_push(channel, bb_out, m); bb_gps.pds_ind_tx++; }
+    };
+    auto start_loc = [&]() {
+      bb_gps.want_tracking = 1u;
+      bb_gps.tracking = 1u;
+      if (bb_gps.loc_registered && !bb_gps.loc_started) {
+        uint8_t lreq[96];
+        send_loc_req(lreq, cbg_build_loc_start(&bb_gps, lreq, sizeof lreq));
+        bb_gps.loc_started = 1u;
+        printf("COACHZ gps: QMI_LOC start (interval=%u ms)\n", bb_gps.interval_ms);
+      }
+    };
+    auto stop_loc = [&]() {
+      bb_gps.want_tracking = 0u;
+      if (bb_gps.loc_started) {
+        uint8_t lreq[32];
+        send_loc_req(lreq, cbg_build_loc_stop(&bb_gps, lreq, sizeof lreq));
+        bb_gps.loc_started = 0u;
+      }
+      bb_gps.tracking = 0u;
+      printf("COACHZ gps: QMI_LOC stop\n");
+    };
+
+    bool seen = false;
+    for (uint32_t i = 0; i < bb_gps.seen_count; i++) if (bb_gps.seen_msgs[i] == message) { seen = true; break; }
+    if (!seen) {
+      if (bb_gps.seen_count < 32u) bb_gps.seen_msgs[bb_gps.seen_count++] = (uint16_t)message;
+      printf("COACHZ gps: PDS req msg=0x%04x len=%u cid=%u\n", message, r.len, r.cid);
+    }
+
+    if (message == CBG_PDS_GET_SERVICE_STATE) {
+      uint8_t tlvs[8];
+      uint8_t val[2] = { bb_gps.service_enabled, bb_gps.tracking };
+      const uint32_t t = cbg_put_tlv(tlvs, sizeof tlvs, 0x01u, val, 2u);
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, tlvs, t, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      return 1;
+    }
+    if (message == CBG_PDS_SET_SERVICE_STATE) {
+      uint32_t vlen = 0;
+      const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
+      if (v && vlen >= 1u) bb_gps.service_enabled = v[0] ? 1u : 0u;
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      if (!bb_gps.service_enabled && bb_gps.loc_started) stop_loc();
+      emit_service_state_ind();
+      return 1;
+    }
+    if (message == CBG_PDS_GET_DEFAULT_TRACKING) {
+      uint8_t tlvs[16], cfg[10];
+      cfg[0] = bb_gps.op_mode;
+      cfg[1] = 255u;
+      cbg_wr32(cfg + 2, bb_gps.interval_ms / 1000u ? bb_gps.interval_ms / 1000u : 1u);
+      cbg_wr32(cfg + 6, bb_gps.accuracy_m);
+      const uint32_t t = cbg_put_tlv(tlvs, sizeof tlvs, 0x01u, cfg, 10u);
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, tlvs, t, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      return 1;
+    }
+    if (message == CBG_PDS_SET_DEFAULT_TRACKING) {
+      uint32_t vlen = 0;
+      const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
+      if (v && vlen >= 10u) {
+        bb_gps.op_mode = v[0];
+        uint32_t iv_s = cbg_rd32(v + 2);
+        bb_gps.interval_ms = iv_s ? (iv_s * 1000u) : 1000u;
+        bb_gps.accuracy_m = cbg_rd32(v + 6);
+      }
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      return 1;
+    }
+    if (message == CBG_PDS_START_TRACKING_SESSION) {
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      start_loc();
+      emit_service_state_ind();
+      return 1;
+    }
+    if (message == CBG_PDS_END_TRACKING_SESSION || message == CBG_PDS_CANCEL_ONGOING_SESSION) {
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      stop_loc();
+      emit_service_state_ind();
+      return 1;
+    }
+    if (message == CBG_PDS_SET_AUTO_TRACKING_STATE) {
+      uint32_t vlen = 0;
+      const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
+      const uint8_t want = (v && vlen >= 1u) ? (v[0] ? 1u : 0u) : 0u;
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      if (want) start_loc(); else stop_loc();
+      emit_service_state_ind();
+      return 1;
+    }
+    if (message == CBG_PDS_INJECT_ABS_TIME_REF) {
+      uint32_t vlen = 0;
+      const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
+      if (v && vlen >= 12u) {
+        uint8_t lreq[48];
+        send_loc_req(lreq, cbg_build_loc_inject_utc(&bb_gps, cbg_rd64(v), cbg_rd32(v + 8), lreq, sizeof lreq));
+      }
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      return 1;
+    }
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    return 1;
+  }
   if (r.service == CBQ_SVC_MS) {
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
     if (n) bb_push(channel, bb_out, n);
@@ -687,6 +823,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (bb_act_known && bb_act_channel == channel) bb_act_known = 0;
       for (auto &q : bb_sim_reads) if (q.used && q.channel == qmux) q.used = 0;
       if (bb_dsd_ui.known && bb_dsd_ui.channel == qmux) bzero(&bb_dsd_ui, sizeof bb_dsd_ui);
+      if (bb_gps.pds_client_valid && bb_gps.pds_channel == qmux) bb_gps.pds_client_valid = 0u;
     }
     // The first WDS client ABM takes: set the data port up as ModemManager does before its first bind.
     if (r.service == CBD_SVC_WDS && r.local_port && cbq_rd16(data + CBQ_HDR + 2) == CBQ_CTL_GET_CLIENT_ID) bb_data_start();
@@ -1434,6 +1571,61 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
     if (bb_esim_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_esim_slot) {
       cbe_answer(&bb_esim, static_cast<const uint8_t *>(body), size, bb_now_ms());
+    } else if (bb_gps_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_gps_slot) {
+      const uint8_t *sdu = static_cast<const uint8_t *>(body);
+      static uint32_t loc_hex_logs = 0;
+      if (loc_hex_logs < 24u && size >= CBQ_SDU_HDR) {
+        loc_hex_logs++;
+        char hb[80];
+        uint32_t nshow = size < 24u ? size : 24u, at = 0;
+        for (uint32_t i = 0; i < nshow && at + 3u < sizeof hb; i++) {
+          hb[at++] = "0123456789abcdef"[sdu[i] >> 4];
+          hb[at++] = "0123456789abcdef"[sdu[i] & 15];
+          hb[at++] = ' ';
+        }
+        hb[at] = 0;
+        printf("COACHZ gps: LOC rx #%u type=%u msg=0x%04x txn=%u len=%u hex=%s\n",
+               loc_hex_logs, sdu[0], cbq_rd16(sdu + 3), cbq_rd16(sdu + 1), size, hb);
+      }
+      if (size >= CBQ_SDU_HDR && sdu[0] == CBQ_QMI_INDICATION) {
+        const uint16_t mid = cbq_rd16(sdu + 3);
+        if (mid == CBG_LOC_EVENT_POSITION_REPORT_IND) {
+          bb_gps.pos_ind_rx++;
+          uint32_t st = 99u, hunc = 0u;
+          int32_t lat_e6 = 0, lon_e6 = 0;
+          int has_coords = 0;
+          const uint32_t flen = cbg_translate_loc_pos_to_pds(&bb_gps, sdu, size, bb_out, sizeof bb_out, &st, &has_coords, &hunc, &lat_e6, &lon_e6);
+          if (has_coords) bb_gps.pos_fix_ok++;
+          if (flen) {
+            bb_push(bb_gps.pds_channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, flen);
+            bb_gps.pds_ind_tx++;
+          }
+          if (bb_gps.pos_ind_rx <= 5u || (bb_gps.pos_ind_rx % 10u) == 0u || (has_coords && bb_gps.pos_fix_ok <= 5u))
+            printf("COACHZ gps: LOC pos ind #%u status=%u coords=%d lat=%d lon=%d hunc=%um fwd=%u\n",
+                   bb_gps.pos_ind_rx, st, has_coords, lat_e6, lon_e6, hunc, flen ? 1u : 0u);
+        } else if (mid == CBG_LOC_EVENT_GNSS_SV_INFO_IND) {
+          bb_gps.sv_ind_rx++;
+          uint32_t vlen = 0;
+          const uint8_t *sv = cbg_find_tlv(sdu, size, 0x10u, &vlen);
+          if (sv && vlen >= 1u) {
+            bb_gps.last_sv_vis = sv[0];
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < sv[0] && 1u + (i + 1u) * 32u <= vlen; i++) {
+              const uint32_t svst = cbg_rd32(sv + 1u + i * 32u + 14u);
+              if (svst == 3u) used++;
+            }
+            bb_gps.last_sv_used = used;
+          }
+          if (bb_gps.sv_ind_rx <= 3u || (bb_gps.sv_ind_rx % 15u) == 0u)
+            printf("COACHZ gps: LOC sv ind #%u vis=%u used=%u\n", bb_gps.sv_ind_rx, bb_gps.last_sv_vis, bb_gps.last_sv_used);
+        } else if (mid == CBG_LOC_EVENT_ENGINE_STATE_IND || mid == CBG_LOC_EVENT_FIX_SESSION_STATE_IND) {
+          uint32_t vlen = 0;
+          const uint8_t *v = cbg_find_tlv(sdu, size, 0x01u, &vlen);
+          printf("COACHZ gps: LOC state ind msg=0x%04x val=%u\n", mid, (v && vlen == 4u) ? cbg_rd32(v) : 99u);
+        }
+      } else if (size >= CBQ_SDU_HDR && sdu[0] == CBQ_QMI_RESPONSE) {
+        printf("COACHZ gps: LOC resp msg=0x%04x err=%u\n", cbq_rd16(sdu + 3), cbd_error(sdu, size));
+      }
     } else if (cbd_answer(&bb_data, r.service, static_cast<const uint8_t *>(body), size)) bb_data_step();
   } else if (r.kind == CBQ_TO_HOST) {
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
@@ -1537,6 +1729,52 @@ extern "C" void coachz_baseband_report(unsigned second)
          bb_data.step, bb_endpoint_fixes, bb_activations,
          bb_nasmux.req_muxed, bb_nasmux.resp_matched, bb_nasmux.resp_orphan, bb_nasmux.ind_delivered, bb_nasmux.txn_evicted);
   printf("COACHZ qmi: %u s: %u trace lines, %u held back by the budget\n", second, bb_trace_lines, bb_trace_held);
+  if (bb_gps.pds_req_rx || bb_gps.loc_started || bb_gps.pos_ind_rx || bb_gps.sv_ind_rx) {
+    printf("COACHZ gps: %u s: en=%u track=%u loc=%u/%u pds_req=%u pds_ind=%u pos=%u(ok=%u) sv=%u(vis=%u,used=%u)\n",
+           second, bb_gps.service_enabled, bb_gps.tracking, bb_gps.loc_registered, bb_gps.loc_started,
+           bb_gps.pds_req_rx, bb_gps.pds_ind_tx, bb_gps.pos_ind_rx, bb_gps.pos_fix_ok,
+           bb_gps.sv_ind_rx, bb_gps.last_sv_vis, bb_gps.last_sv_used);
+  }
+  {
+    uint32_t gps_test = 0;
+    const bool test_on = (second >= 25u && PE_parse_boot_argn("houji-gps-test", &gps_test, sizeof gps_test) && gps_test);
+    if (test_on) bb_gps.want_tracking = 1u;
+    if ((bb_gps.pds_client_valid || bb_gps.want_tracking) && (!bb_gps.loc_registered || (bb_gps.want_tracking && !bb_gps.loc_started))) {
+      const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBG_SVC_LOC);
+      if (srv) {
+        if (bb_gps_slot < 0) bb_gps_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, CBG_SVC_LOC);
+        if (bb_gps_slot >= 0) {
+          uint8_t lreq[96];
+          uint32_t n = 0;
+          if (!bb_gps.loc_registered) {
+            if (bb_gps.loc_init_step == 0u) n = cbg_build_loc_register_master(&bb_gps, lreq, sizeof lreq);
+            else if (bb_gps.loc_init_step == 1u) n = cbg_build_loc_inform_rev(&bb_gps, lreq, sizeof lreq);
+            else if (bb_gps.loc_init_step == 2u) n = cbg_build_loc_set_engine_lock(&bb_gps, 1u, lreq, sizeof lreq);
+            else if (bb_gps.loc_init_step == 3u) n = cbg_build_loc_set_op_mode(&bb_gps, 4u, lreq, sizeof lreq);
+            else if (bb_gps.loc_init_step == 4u) {
+              n = cbg_build_loc_reg_events(&bb_gps, lreq, sizeof lreq);
+              if (n) { bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_gps_slot, srv->node, srv->port, lreq, n); }
+              clock_sec_t csec = 0; clock_usec_t cusec = 0;
+              clock_get_calendar_microtime(&csec, &cusec);
+              if (csec > 1700000000ULL) {
+                n = cbg_build_loc_inject_utc(&bb_gps, (uint64_t)csec * 1000ULL + (uint64_t)(cusec / 1000u), 3500u, lreq, sizeof lreq);
+              } else { n = 0; }
+              bb_gps.loc_registered = 1u;
+            }
+            if (n) bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_gps_slot, srv->node, srv->port, lreq, n);
+            printf("COACHZ gps: LOC init step %u sent len=%u\n", bb_gps.loc_init_step, n);
+            bb_gps.loc_init_step++;
+          } else if (bb_gps.want_tracking && !bb_gps.loc_started) {
+            n = cbg_build_loc_start(&bb_gps, lreq, sizeof lreq);
+            if (n) bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_gps_slot, srv->node, srv->port, lreq, n);
+            bb_gps.loc_started = 1u;
+            bb_gps.tracking = 1u;
+            printf("COACHZ gps: QMI_LOC start sent len=%u (interval=%u ms)\n", n, bb_gps.interval_ms);
+          }
+        }
+      }
+    }
+  }
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) {
     const bb_channel *ch = &bb_ch[c];
     if (ch->opens)

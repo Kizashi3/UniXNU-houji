@@ -56,6 +56,8 @@ static uint64_t gFallbackAnchor = 0;
 static uint64_t gZeroOrigin = 0;
 static uint64_t gZeroSeed = 1;
 static atomic_uint gWriteCount = 0;
+static atomic_uint gReadCount = 0;
+static atomic_uint gInputActive = 0;
 
 /* Kernel HoujiAudio service connection (guarded by gLock on connect/StartIO/StopIO). */
 static io_connect_t gConnect = 0;
@@ -348,6 +350,7 @@ static void *connectThread(void *arg) {
         const int ok = (connectServiceLocked() == 0);
         if (ok && gIoUsers > 0) {
             callService(HoujiAudioStartOutput);
+            callService(HoujiAudioStartInput);
             const uint64_t host = mach_absolute_time();
             const uint64_t anchor = gControl->out_anchor_host;
             gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0ULL;
@@ -810,9 +813,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     if (gIoUsers > 0 && --gIoUsers == 0) {
-        if (gControl) callService(HoujiAudioStopOutput);
-        os_log_error(OS_LOG_DEFAULT, "HoujiAudio: StopIO (kernel=%d writes=%u)",
-                     gControl != NULL, atomic_load(&gWriteCount));
+        atomic_store(&gInputActive, 0u);
+        if (gControl) { callService(HoujiAudioStopOutput); callService(HoujiAudioStopInput); }
+        os_log_error(OS_LOG_DEFAULT, "HoujiAudio: StopIO (kernel=%d writes=%u reads=%u)",
+                     gControl != NULL, atomic_load(&gWriteCount), atomic_load(&gReadCount));
     }
     pthread_mutex_unlock(&gLock);
     return 0;
@@ -958,7 +962,43 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             }
         }
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && main) {
-        memset(main, 0, (size_t)frames * sizeof(Float32));
+        const unsigned rc = atomic_fetch_add(&gReadCount, 1u);
+        if (atomic_exchange(&gInputActive, 1u) == 0u) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                pthread_mutex_lock(&gLock);
+                if (gControl && gIoUsers > 0) callService(HoujiAudioStartInput);
+                pthread_mutex_unlock(&gLock);
+            });
+        }
+        Float32 *dst = (Float32 *)main;
+        HoujiAudioControl *c = __atomic_load_n(&gControl, __ATOMIC_ACQUIRE);
+        if (c && gIn && info) {
+            uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
+            const uint64_t t0 = t;
+            const uint64_t written = __atomic_load_n(&c->in_written, __ATOMIC_ACQUIRE);
+            HoujiAudioDiag *diag = (HoujiAudioDiag *)((uint8_t *)c + HOUJI_AUDIO_DIAG_OFFSET);
+            if (t + frames > written) {
+                diag->in_misses += 1;
+            }
+            int32_t peak = 0;
+            for (UInt32 i = 0; i < frames; ++i, ++t) {
+                if (t < written && (written - t) < HOUJI_AUDIO_RING_FRAMES) {
+                    const int16_t s16 = gIn[t % HOUJI_AUDIO_RING_FRAMES];
+                    const int32_t av = s16 < 0 ? -s16 : s16;
+                    if (av > peak) peak = av;
+                    dst[i] = (Float32)s16 / 32768.0f;
+                } else {
+                    dst[i] = 0.0f;
+                }
+            }
+            if (rc == 0 || rc == 50 || (rc % 2000u) == 0u) {
+                os_log_error(OS_LOG_DEFAULT, "HoujiAudio: ReadInput #%u frames=%u peak=%d t=%llu written=%llu misses=%u",
+                             rc + 1u, (unsigned)frames, (int)peak, (unsigned long long)t0,
+                             (unsigned long long)written, (unsigned)diag->in_misses);
+            }
+        } else {
+            memset(main, 0, (size_t)frames * sizeof(Float32));
+        }
     }
     return 0;
 }

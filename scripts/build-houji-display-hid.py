@@ -351,7 +351,7 @@ public:
     # 2. NativeGOPPresenter + Support + DisplayProbe
     gop_obj = OUT / 'NativeGOPPresenter.o'
     gop_late = OUT / 'NativeGOPPresenter.late.o'
-    compile_cpp(record, gop_dir / 'NativeGOPPresenter.cpp', gop_obj, extra=('-I', str(gop_dir)))
+    compile_cpp(record, gop_dir / 'NativeGOPPresenter.cpp', gop_obj, extra=('-I', str(gop_dir), '-Oz'))
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp', gop_obj, gop_late])
 
@@ -400,7 +400,7 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     return memory?memory->getLength():0;
 }
 ''')
-    compile_cpp(record, support, OUT / 'LegacyDisplaySupport22G100.o')
+    compile_cpp(record, support, OUT / 'LegacyDisplaySupport22G100.o', extra=('-Oz',))
 
     hdir = DEVICE / 'drivers/HoujiDisplayHid'
     compile_cpp(record, hdir / 'HoujiDisplayProbe.cpp', OUT / 'HoujiDisplayProbe.o', extra=('-I', str(hdir), '-Oz'))
@@ -505,7 +505,11 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     touch_obj = OUT / 'HoujiNativeTouch.o'
     compile_cpp(record, hdir / 'HoujiNativeTouch.cpp', touch_obj,
                 prepend=('-I', str(hid_inc)),
-                extra=('-I', str(hdir)))
+                extra=('-Oz', '-I', str(hdir)))
+    sensors_obj = OUT / 'HoujiNativeSensors.o'
+    compile_cpp(record, hdir / 'HoujiNativeSensors.cpp', sensors_obj,
+                prepend=('-I', str(hid_inc)),
+                extra=('-Oz', '-I', str(hdir)))
 
     hid_raw = touch_obj.read_bytes()
     hid_found = object_symbols(hid_raw)
@@ -514,16 +518,19 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     for i, (_, d) in enumerate(hid_slots):
         by_div.setdefault(d, []).append(i)
     slot_of = {}
-    vt_name = '__ZTV16HoujiNativeTouch'
-    hid_entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
-    require(all(hid_entries), f'{vt_name}: expected {len(hid_slots)} IOHIDDevice vtable entries')
-    for i, (name, word) in enumerate(hid_entries):
-        require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (((word >> 32) & 0xffff) == hid_slots[i][1]),
-                f'{vt_name} slot {i} ({name}) diversity mismatch: expected {hid_slots[i][1]:#x}')
-        if '11IOHIDDevice' in name:
-            require(slot_of.setdefault(name, i) == i, f'{name}: one slot')
-            require(i not in hid_pure, f'{name}: abstract slot {i}')
-            hid_bindings[name] = hid_slots[i][0] + slide
+    for raw_b, found_s, vt_name in (
+        (hid_raw, hid_found, '__ZTV16HoujiNativeTouch'),
+        (sensors_obj.read_bytes(), object_symbols(sensors_obj.read_bytes()), '__ZTV18HoujiNativeSensors'),
+    ):
+        hid_entries = object_vtable(raw_b, found_s, vt_name, len(hid_slots))
+        require(all(hid_entries), f'{vt_name}: expected {len(hid_slots)} IOHIDDevice vtable entries')
+        for i, (name, word) in enumerate(hid_entries):
+            require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (((word >> 32) & 0xffff) == hid_slots[i][1]),
+                    f'{vt_name} slot {i} ({name}) diversity mismatch: expected {hid_slots[i][1]:#x}')
+            if '11IOHIDDevice' in name:
+                require(slot_of.setdefault(name, i) == i, f'{name}: one slot')
+                require(i not in hid_pure, f'{name}: abstract slot {i}')
+                hid_bindings[name] = hid_slots[i][0] + slide
     HID_SUPER_SLOTS = {
         '__ZN11IOHIDDevice8DispatchE5IORPC': 12,
         '__ZN11IOHIDDevice4freeEv': 14,
@@ -541,7 +548,8 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
         '__ZN11IOHIDDevice7messageEjP9IOServicePv': 132,
         '__ZN11IOHIDDevice13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient': 140,
     }
-    for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
+    all_hid_found = [*hid_found, *object_symbols(sensors_obj.read_bytes())]
+    for name in sorted({n for n, _, k in all_hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
         if name in slot_of:
             slot = slot_of[name]
         elif name in HID_SUPER_SLOTS:
@@ -568,6 +576,9 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     touch_late = OUT / 'HoujiNativeTouch.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_HoujiNativeTouch.cpp', touch_obj, touch_late])
+    sensors_late = OUT / 'HoujiNativeSensors.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_HoujiNativeSensors.cpp', sensors_obj, sensors_late])
 
     # 4. Archive libNativeLegacyDisplay.late.a & write build-report.json
     archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -578,7 +589,7 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     objs = [
         legacy_late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
         gop_late, OUT / 'LegacyDisplaySupport22G100.o', OUT / 'HoujiDisplayProbe.o',
-        touch_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o',
+        touch_late, sensors_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o',
         OUT / 'HoujiTouchSpi.o', OUT / 'HoujiPanelPower.o', OUT / 'HoujiPmicButtons.o',
         OUT / 'HoujiDpu10Backend.o',
         edge_obj,
@@ -588,7 +599,7 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
     sources = [
         gop_dir / 'NativeLegacyDisplay.cpp', gop_dir / 'NativeGOPPresenter.cpp',
         abi_path, hid_abi_path,
-        hdir / 'HoujiDisplayProbe.cpp', hdir / 'HoujiNativeTouch.cpp',
+        hdir / 'HoujiDisplayProbe.cpp', hdir / 'HoujiNativeTouch.cpp', hdir / 'HoujiNativeSensors.cpp',
         hdir / 'HoujiTouchSpi.cpp', hdir / 'HoujiPanelPower.cpp', hdir / 'HoujiPmicButtons.cpp',
         hdir / 'HoujiDpu10Backend.cpp',
     ]

@@ -7,6 +7,7 @@ Builds or stages:
   - 4 KiB-signed arm64e NativeAdrenoMetal.bundle (NativeMetal V2) + optional air-cache.nmpack
   - HoujiAudio.driver (CoreAudio Speaker + Actuator HAL -> audio/HoujiAudio.driver/)
   - HoujiKeyboardGeometry.dylib (keyboard geometry + flashlight + haptics clock bridge)
+  - HoujiLocationEureka.dylib (forces 22G100 locationd to select CLEurekaController for SM8650 QMI_LOC)
   - NGPUADD2 gpuaddon archive + external TrustCache bundle combining Apple 22G100 TrustCaches
     and SHA-256 CDHashes of all newly built arm64e binaries.
 """
@@ -179,6 +180,34 @@ def main() -> None:
         "--identifier", "org.unixnu.HoujiKeyboardGeometry", str(kb_dylib),
     ], check=True)
 
+    loc_src = device / req.get("loc_source", "userland/HoujiLocationEureka.c")
+    loc_dylib = out_dir / "HoujiLocationEureka.dylib"
+    if loc_src.is_file():
+        mg_tbd = out_dir / "libMobileGestalt.tbd"
+        mg_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ arm64e-ios, arm64-ios ]\n"
+            "install-name:    '/usr/lib/libMobileGestalt.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ arm64e-ios, arm64-ios ]\n"
+            "    symbols:         [ _MGIsDeviceOfType ]\n"
+            "...\n"
+        )
+        subprocess.run([
+            "xcrun", "--sdk", "iphoneos", "clang",
+            "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
+            "-dynamiclib", "-O2", "-Wall",
+            "-install_name", "/System/Library/Extensions/HoujiLocationEureka.dylib",
+            str(loc_src), f"-L{out_dir}", "-lMobileGestalt",
+            "-o", str(loc_dylib),
+        ], check=True)
+        subprocess.run(["strip", "-x", str(loc_dylib)], check=True)
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+            "--identifier", "org.unixnu.HoujiLocationEureka", str(loc_dylib),
+        ], check=True)
+
     audio_out = out_dir / "audio-hal"
     audio_out.mkdir(parents=True, exist_ok=True)
     subprocess.run([
@@ -196,6 +225,9 @@ def main() -> None:
         extract_cdhash(nm_bundle / "NativeAdrenoMetal"),
         extract_cdhash(kb_dylib),
     ]
+    if loc_dylib.is_file():
+        entries.append(("addons/HoujiLocationEureka.dylib", 0o755, loc_dylib.read_bytes()))
+        cdhashes.append(extract_cdhash(loc_dylib))
 
     for fp in sorted(nm_bundle.rglob("*")):
         if not fp.is_file():

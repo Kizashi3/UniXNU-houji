@@ -70,6 +70,9 @@ uint32_t gBlReq = 0;          /* bit 31 = pending, bits 11:0 = target level */
 uint32_t gBlCur = 0xffffffffu;
 bool gBlBootHold = true;      /* hold constant boot brightness until Lock Screen presents */
 uint32_t gBlBootDeferred = 0; /* bit 31 = deferred level pending */
+uint64_t gBlManualAt = 0;
+uint32_t gAlsLuxSmooth = 0xffffffffu;
+uint32_t gAlsEnabled = 1u;
 
 /* Wake-from-black synchronization: keep DCS 0x51 = 0 until post-wake Lock Screen frames
  * are scanned into DDIC GRAM, absorbing any stale frame or 1-frame black cutout, then ramp
@@ -638,6 +641,7 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         }
         return 1;
     }
+    gBlManualAt = mach_absolute_time();
     const bool unblanked = (__atomic_exchange_n(&gPanelBlankAtomic, 0u, __ATOMIC_ACQ_REL) != 0u);
     if (gBlWakeHold) {
         gBlWakeTarget = level;
@@ -683,6 +687,56 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         }
     }
     return 1;
+}
+
+extern "C" void houji_panel_als_update(uint32_t lux)
+{
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        PE_parse_boot_argn("houji-als", &gAlsEnabled, sizeof gAlsEnabled);
+    }
+    if (!gAlsEnabled || !gPanelLock || gBlBootHold || gBlWakeHold) return;
+    if (__atomic_load_n(&gPanelBlankAtomic, __ATOMIC_ACQUIRE) != 0u) return;
+
+    const uint64_t now = mach_absolute_time();
+    if (gBlManualAt && ticksToMs(now - gBlManualAt) < 60000ULL) return;
+
+    /* Exponential low-pass filter on lux (3/4 old + 1/4 new). */
+    if (gAlsLuxSmooth == 0xffffffffu) gAlsLuxSmooth = lux;
+    else gAlsLuxSmooth = (gAlsLuxSmooth * 3u + lux) / 4u;
+
+    /* Smooth piecewise-logarithmic indoor/outdoor lux -> OLED backlight level curve. */
+    uint32_t target = HBL_MIN;
+    const uint32_t lx = gAlsLuxSmooth;
+    if (lx <= 10u) {
+        target = HBL_MIN + (lx * 180u) / 10u;
+    } else if (lx <= 100u) {
+        target = HBL_MIN + 180u + ((lx - 10u) * 520u) / 90u;
+    } else if (lx <= 1000u) {
+        target = HBL_MIN + 700u + ((lx - 100u) * 1400u) / 900u;
+    } else if (lx <= 10000u) {
+        target = HBL_MIN + 2100u + ((lx - 1000u) * (HBL_MAX - HBL_MIN - 2100u)) / 9000u;
+    } else {
+        target = HBL_MAX;
+    }
+    if (target < HBL_MIN) target = HBL_MIN;
+    if (target > HBL_MAX) target = HBL_MAX;
+
+    IOLockLock(gPanelLock);
+    if (!gBlBootHold && !gBlWakeHold && __atomic_load_n(&gPanelBlankAtomic, __ATOMIC_ACQUIRE) == 0u) {
+        const uint32_t cur = (gBlCur != 0xffffffffu) ? gBlCur : target;
+        const uint32_t diff = (target > cur) ? (target - cur) : (cur - target);
+        if (diff >= 48u) {
+            /* Gentle ramp step (max +/-128 per update) for flicker-free OLED auto-brightness. */
+            uint32_t next = target;
+            if (target > cur + 128u) next = cur + 128u;
+            else if (cur > target + 128u) next = cur - 128u;
+            gBlReq = 0x80000000u | next;
+            IOLockWakeup(gPanelLock, &gPanelRequested, false);
+        }
+    }
+    IOLockUnlock(gPanelLock);
 }
 
 extern "C" void houji_panel_boot_ui_ready(void)

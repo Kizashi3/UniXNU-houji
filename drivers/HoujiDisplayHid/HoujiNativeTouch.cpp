@@ -22,8 +22,10 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern "C" void thread_deallocate(thread_t);
 extern "C" void houji_native_touch_static_init(void) __asm__("__GLOBAL__sub_I_HoujiNativeTouch.cpp");
+extern "C" void houji_native_sensors_static_init(void) __asm__("__GLOBAL__sub_I_HoujiNativeSensors.cpp");
 extern "C" void houji_pmic_buttons_start(void);
 extern "C" void houji_panel_power_start(void);
+extern "C" int houji_native_sensors_start(IOService *provider);
 extern "C" void houji_dvfs_touch(void);
 
 namespace {
@@ -399,6 +401,7 @@ extern "C" int houji_native_touch_start(IOService *provider)
         return kIOReturnNoResources;
     }
     houji_native_touch_static_init();
+    houji_native_sensors_static_init();
     const OSReturn registered = OSMetaClass::postModLoad(registration);
     IOLog("HOUJI-NATIVEHID: metaclass registration status=0x%x\n", registered);
     if (registered != kOSReturnSuccess) {
@@ -436,6 +439,7 @@ extern "C" int houji_native_touch_start(IOService *provider)
         }
     }
     houji_panel_power_start();
+    houji_native_sensors_start(provider);
     houji_pmic_buttons_start();
     return kIOReturnSuccess;
 }

@@ -55,10 +55,11 @@
 #define CBQ_MAX_SERVERS 128u
 #define CBQ_MAX_CLIENTS 256u
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
+#define CBQ_SVC_PDS 0x06u              /* Qualcomm legacy PDS (translated to SM8650 QMI_LOC 0x10 by coachz_bb_gps.h) */
 #define CBQ_SVC_MFSE 0x2cu             /* Apple Remote FS sync service (absent on SM8650 which uses QRTR RMTFS) */
 #define CBQ_SVC_MS 0x52u               /* Apple IMS Media Service (absent on stock SM8650 MPSS; required so SipStack completes IMS registration) */
 
-static inline int cbq_private_service(uint32_t service) { return (service >= 0xe1u && service <= 0xeau) || service == CBQ_SVC_MFSE || service == CBQ_SVC_MS; }
+static inline int cbq_private_service(uint32_t service) { return (service >= 0xe1u && service <= 0xeau) || service == CBQ_SVC_PDS || service == CBQ_SVC_MFSE || service == CBQ_SVC_MS; }
 
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
 struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; };
@@ -268,13 +269,19 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
         r.len = cbq_ctl_answer(out, room, txn, id, 0, 0, 0);
         break;
     case CBQ_CTL_GET_VERSION_INFO: {
-        uint8_t list[1 + 5 * 32];
+        uint8_t list[1 + 5 * 64];
         uint32_t count = 0;
-        for (unsigned i = 0; i < CBQ_MAX_SERVERS && count < 32; i++) {
+        int has_pds = 0;
+        for (unsigned i = 0; i < CBQ_MAX_SERVERS && count < 63; i++) {
             const struct cbq_server *s2 = &b->server[i];
             if (!s2->present || cbq_server_find(b, s2->service) != s2) continue;
+            if (s2->service == CBQ_SVC_PDS) has_pds = 1;
             uint8_t *e = list + 1 + 5 * count++;
             e[0] = (uint8_t)s2->service; cbq_wr16(e + 1, s2->version); cbq_wr16(e + 3, 0);
+        }
+        if (!has_pds && count < 64) {
+            uint8_t *e = list + 1 + 5 * count++;
+            e[0] = (uint8_t)CBQ_SVC_PDS; cbq_wr16(e + 1, 2u); cbq_wr16(e + 3, 15u);
         }
         list[0] = (uint8_t)count;
         r.len = cbq_ctl_answer(out, room, txn, id, 0, list, 1 + 5 * count);

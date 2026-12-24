@@ -12,6 +12,13 @@
 #define PARAM_SG_LIST           0x08001005u
 #define PARAM_PCM_OUTPUT        0x08001008u
 #define PARAM_MEDIA_FORMAT      0x0800100Cu
+#define PARAM_CODEC_DMA_INTF    0x08001063u
+#define PARAM_HW_EP_POWER_MODE  0x08001176u
+#define DIR_TX                  1u
+#define SCENARIO_RECORD         2u
+#define LPAIF_RXTX              1u
+#define CODEC_TX3               4u
+#define POS_GLOBAL_DEV          4u
 #define PROP_SG_PERF            0x0800100Eu
 #define PROP_SG_DIRECTION       0x0800100Fu
 #define PROP_SG_SCENARIO        0x08001010u
@@ -268,6 +275,94 @@ uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token
     return finish(&w);
 }
 
+
+uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { AR_SG_MIC, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    static const Container c = { AR_SG_MIC, POS_GLOBAL_DEV };
+    static const Module m[] = { { AR_MOD_CODEC_DMA_SRC, AR_IID_MIC_DMA, 0, 1 } };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, uint32_t channel_mask)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    hw_ep_mf(&w, AR_IID_MIC_DMA, f);
+    frame_size_factor(&w, AR_IID_MIC_DMA);
+    uint32_t at = param_begin(&w, AR_IID_MIC_DMA, PARAM_CODEC_DMA_INTF);
+    put32(&w, LPAIF_RXTX); put32(&w, CODEC_TX3); put32(&w, channel_mask);
+    param_end(&w, at);
+    at = param_begin(&w, AR_IID_MIC_DMA, PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { AR_SG_CAPTURE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    static const Container c = { AR_SG_CAPTURE, POS_GLOBAL_DEV };
+    static const Module m[] = {
+        { AR_MOD_PCM_CNV, AR_IID_CAP_CNV, 1, 1 },
+        { AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1 },
+        { AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0 },
+    };
+    static const Link l[] = {
+        { AR_IID_MIC_DMA, AR_IID_CAP_CNV },
+        { AR_IID_CAP_CNV, AR_IID_CAP_ENC },
+        { AR_IID_CAP_ENC, AR_IID_CAP_SHMEM },
+    };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, AR_IID_CAP_CNV, f, INTERLEAVED);
+    pcm_output(&w, AR_IID_CAP_ENC, f, INTERLEAVED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_IID_CAP_SHMEM, token, AR_OP_READ);
+    put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+
+uint32_t ar_prm_clock_attr(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_PRM_IID, token, hz ? AR_OP_PRM_REQUEST : AR_OP_PRM_RELEASE);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_PRM_IID, 0x0800102Cu);
+    put32(&w, 1); put32(&w, clock_id);
+    if (hz) { put32(&w, hz); put32(&w, attribute); put32(&w, 0); }
+    set32(&w, at + 8, w.n - at - PARAM_HEADER);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_PRM_IID, token, enable ? AR_OP_PRM_REQUEST : AR_OP_PRM_RELEASE);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, AR_PRM_IID, 0x08001032u);
+    put32(&w, block);
+    set32(&w, at + 8, w.n - at - PARAM_HEADER);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
 {
     GprPacket p;
@@ -298,6 +393,13 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
         a->address = (uint64_t)le32(d) | ((uint64_t)le32(d + 4) << 32);
         a->handle = le32(d + 8); a->status = le32(d + 12);
         return ArWriteDone;
+    case AR_OP_READ_DONE:
+        if (p.payload_bytes < 20) return ArBad;
+        a->status = le32(d);
+        a->address = (uint64_t)le32(d + 4) | ((uint64_t)le32(d + 8) << 32);
+        a->handle = le32(d + 12); a->data_bytes = le32(d + 16);
+        a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;
+        return ArReadDone;
     default:
         return ArUnknown;
     }

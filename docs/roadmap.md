@@ -1,21 +1,21 @@
 # 开发路线图（Xiaomi 14 / SM8650 — iOS 18.6.2）
 
-本文档记录 Xiaomi 14（`houji`）在 iOS 18.6.2（`22G100`）上尚未实装的硬件与系统特性，按依赖关系与实现优先级划分阶段。已验证能力请参阅 [README.md](../README.md)。
+本文档记录 Xiaomi 14（`houji`）在 iOS 18.6.2（`22G100`）上的硬件与系统特性推进路线图。已验证能力请参阅 [README.md](../README.md)。
 
 ---
 
 ## 阶段总览
 
-| 阶段 | 子系统 | 关键硬件 / 技术路径 | 前置依赖 |
-| :---: | :--- | :--- | :--- |
-| **阶段一** | GPS 卫星定位 | 复用 MPSS QRTR/QMI 通道对接 `QMI_LOC (0x10)` 并桥接 `locationd` | 无 |
-| **阶段一** | 传感器集群 | 复用 ADSP/SLPI GLINK/QRTR 实现 `SNS_CLIENT_API` 客户端，通过 `IOHIDEventService` 提供加速度计、陀螺仪、磁力计、环境光与距离感应（解锁自动旋转、自动亮度、贴耳熄屏、抬起唤醒与指南针） | 无 |
-| **阶段一** | 麦克风录音 | 启用 SM8650 `WCD939x` / `VA-Macro` SoundWire 与 AudioReach TX 采集图，并在 `HoujiAudio.driver` 中增加输入音频流 | 无 |
-| **阶段二** | 蓝牙（配对与音频） | 适配 WCN7850 BT UART 与固件加载，对接 `bluetoothd` HCI 及 A2DP 音频路由切换 | 无 |
-| **阶段二** | VoLTE 蜂窝语音通话 | 打通 `CommCenter` IMS/VoLTE、`QMI_VOICE (0x09)` 呼叫状态机、ADSP 语音通路及听筒/免提切换 | 阶段一（麦克风、距离感应） |
-| **阶段二** | 锁屏密码 | 适配 `AppleKeyStore` 持久化 Keybag 解锁流程，替代当前免密启动配置并确保与 FairPlay / USB 配对兼容 | 无 |
-| **阶段三** | 前后置相机与 ISP | SM8650 CCI I2C 传感器控制、CSIPHY/IFE 原始帧采集、独立 SMMU Bank 分配、轻量化 ISP 管线及 `cameracaptured` 对接 | 无 |
-| **阶段三** | 面容 ID | 基于前置摄像头图像流对接 `BiometricKit` 录入与解锁验证 | 阶段三（前置相机）、阶段二（锁屏密码） |
+| 阶段 | 子系统 | 关键硬件 / 技术路径 | 前置依赖 | 状态 |
+| :---: | :--- | :--- | :--- | :---: |
+| **阶段一（已完成）** | GPS 卫星定位 | MPSS QRTR/QMI `QMI_LOC (0x10)` + 虚拟 `QMI_PDS (0x06)` 桥接（`coachz_bb_gps.h`）+ `HoujiLocationEureka.dylib` (`CLEurekaController`) | 无 | ✅ 已验证 |
+| **阶段一（已完成）** | 传感器集群 | ADSP `sensorspd` FastRPC 反向文件服务（`HoujiFastrpc` + `HoujiPersistExt4` 读取 LUN 5 `persist` ext4）+ SSC `SNS_CLIENT_API (0x190)` 客户端 + `HoujiNativeSensors` (`IOHIDDevice`) 与 ALS 自动亮度（加速度计 / 陀螺仪 / 磁力计 / 环境光 / 距离感应 / 抬起唤醒） | 无 | ✅ 已验证 |
+| **阶段一（已完成）** | 麦克风录音 | SM8650 `WCD939x` SoundWire（`VA-Macro` / `TX-Macro` / `LPI pinctrl` / PRM 时钟）+ AudioReach `CODEC_DMA-LPAIF_RXTX-TX-3` 48 kHz 采集 + `HoujiAudio.driver` `ReadInput` | 无 | ✅ 已验证 |
+| **阶段二** | 蓝牙（配对与音频） | 适配 WCN7850 BT UART 与固件加载，对接 `bluetoothd` HCI 及 A2DP 音频路由切换 | 无 | 🔧 待推进 |
+| **阶段二** | VoLTE 蜂窝语音通话 | 打通 `CommCenter` IMS/VoLTE、`QMI_VOICE (0x09)` 呼叫状态机、ADSP 语音通路及听筒/免提切换 | 阶段一（麦克风、距离感应） | 🔧 待推进 |
+| **阶段二** | 锁屏密码 | 适配 `AppleKeyStore` 持久化 Keybag 解锁流程，替代当前免密启动配置并确保与 FairPlay / USB 配对兼容 | 无 | 🔧 待推进 |
+| **阶段三** | 前后置相机与 ISP | SM8650 CCI I2C 传感器控制、CSIPHY/IFE 原始帧采集、独立 SMMU Bank 分配、轻量化 ISP 管线及 `cameracaptured` 对接 | 无 | 🔧 待推进 |
+| **阶段三** | 面容 ID | 基于前置摄像头图像流对接 `BiometricKit` 录入与解锁验证 | 阶段三（前置相机）、阶段二（锁屏密码） | 🔧 待推进 |
 
 ---
 

@@ -105,3 +105,33 @@ extern "C" int houji_nv_snapshot(unsigned index, void **buffer, uint64_t *bytes)
     }
     *buffer=copy;*bytes=size;return 0;
 }
+
+// Read-only LUN 5 "persist" partition block reader for ADSP sensorspd FastRPC registry files.
+static HoujiFirmwarePartition gHoujiPersist;
+static int gHoujiPersistTried;
+
+extern "C" int houji_persist_blocks(uint64_t lba, uint32_t blocks, void *to) {
+    if (!to || !blocks || blocks > 32 || !gHost.ready || gHost.poisoned || !houjiFirmwareReadsEnabled())
+        return 0;
+    if (!gHoujiPersist.blocks) {
+        if (gHoujiPersistTried) return 0;
+        gHoujiPersistTried = 1;
+        static uint8_t hdr[4096], ent[16384], chk[4096];
+        const HoujiFirmwareReadGrant meta = {1, 0, 0, 5};
+        if (houjiFirmwareTransfer(meta, 0, 0, nullptr) != kIOReturnSuccess ||
+            houjiFirmwareTransfer(meta, 1, 1, hdr) != kIOReturnSuccess) return 0;
+        const uint32_t cnt = houji_fw_gpt_bytes(hdr, sizeof hdr);
+        if (!cnt || houjiFirmwareTransfer(meta, 2, (cnt + 4095) / 4096, ent) != kIOReturnSuccess) return 0;
+        HoujiFirmwarePartition part = {};
+        if (!houji_fw_gpt_named_partition(hdr, ent, cnt, &part, "persist") || !part.blocks || part.blocks > 16384)
+            return 0;
+        if (houjiFirmwareTransfer(meta, 1, 1, chk) != kIOReturnSuccess || memcmp(hdr, chk, sizeof hdr)) return 0;
+        gHoujiPersist = part;
+        IOLog("HOUJI PERSIST: LUN 5 persist first=%llu blocks=%llu (%llu KiB)\n",
+              (unsigned long long)part.first, (unsigned long long)part.blocks,
+              (unsigned long long)(part.blocks * 4ULL));
+    }
+    if (lba >= gHoujiPersist.blocks || blocks > gHoujiPersist.blocks - lba) return 0;
+    const HoujiFirmwareReadGrant grant = {2, gHoujiPersist.first, gHoujiPersist.blocks, 5};
+    return houjiFirmwareTransfer(grant, gHoujiPersist.first + lba, blocks, to) == kIOReturnSuccess;
+}
