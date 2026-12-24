@@ -3,6 +3,7 @@
 #include <string.h>
 
 extern int houji_persist_blocks(uint64_t lba, uint32_t blocks, void *to);
+extern void *IOMalloc(size_t size);
 extern void IOLog(const char *fmt, ...);
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
@@ -19,6 +20,18 @@ typedef struct {
 } Ext4Sb;
 
 static Ext4Sb gSb;
+/* 4 x 4 KiB heap scratch buffers (single-threaded from fastrpcWorker) to avoid XNU 16 KiB kernel stack overflow:
+ *   slot 0 (+0x0000): read_fs_block sub-4K bounce
+ *   slot 1 (+0x1000): init / read_inode
+ *   slot 2 (+0x2000): inode_block_map
+ *   slot 3 (+0x3000): read / readdir data block */
+static uint8_t *gScratch;
+
+static uint8_t *scratch_slot(unsigned idx)
+{
+    if (!gScratch) gScratch = (uint8_t *)IOMalloc(4u * 4096u);
+    return gScratch ? (gScratch + (size_t)idx * 4096u) : NULL;
+}
 
 static int read_fs_block(uint32_t blk, uint8_t *out4k)
 {
@@ -26,7 +39,8 @@ static int read_fs_block(uint32_t blk, uint8_t *out4k)
         return houji_persist_blocks(blk, 1u, out4k);
     }
     /* Support 1K/2K blocks if ever encountered by slicing 4K UFS LBA */
-    uint8_t tmp[4096];
+    uint8_t *tmp = scratch_slot(0);
+    if (!tmp) return 0;
     uint32_t per = 4096u / gSb.block_size;
     uint32_t lba = blk / per;
     uint32_t sub = blk % per;
@@ -38,8 +52,8 @@ static int read_fs_block(uint32_t blk, uint8_t *out4k)
 int houji_persist_ext4_init(void)
 {
     if (gSb.ready) return 1;
-    uint8_t blk0[4096];
-    if (!houji_persist_blocks(0, 1u, blk0)) return 0;
+    uint8_t *blk0 = scratch_slot(1);
+    if (!blk0 || !houji_persist_blocks(0, 1u, blk0)) return 0;
     const uint8_t *sb = blk0 + 1024;
     if (rd16(sb + 0x38) != 0xef53u) {
         IOLog("HOUJI PERSIST-EXT4: bad magic 0x%04x\n", rd16(sb + 0x38));
@@ -66,11 +80,12 @@ int houji_persist_ext4_init(void)
 static int read_inode(uint32_t ino, uint8_t *raw256)
 {
     if (!gSb.ready || ino == 0) return 0;
+    uint8_t *buf = scratch_slot(1);
+    if (!buf) return 0;
     uint32_t grp = (ino - 1u) / gSb.inodes_per_group;
     uint32_t idx = (ino - 1u) % gSb.inodes_per_group;
     uint32_t gdt_blk = (gSb.block_size == 1024u) ? 2u : 1u;
     uint32_t desc_off = grp * gSb.desc_size;
-    uint8_t buf[4096];
     if (!read_fs_block(gdt_blk + desc_off / gSb.block_size, buf)) return 0;
     const uint8_t *gd = buf + (desc_off % gSb.block_size);
     uint32_t itable_blk = rd32(gd + 8);
@@ -85,9 +100,10 @@ static uint32_t inode_block_map(const uint8_t *ino, uint32_t lblock)
 {
     uint32_t flags = rd32(ino + 0x20);
     const uint8_t *ib = ino + 0x28;
+    uint8_t *node = scratch_slot(2);
+    if (!node) return 0;
     if (flags & 0x80000u) {
         /* Extent tree */
-        uint8_t node[4096];
         const uint8_t *cur = ib;
         for (int level = 0; level < 4; ++level) {
             if (rd16(cur) != 0xf30au) return 0;
@@ -123,9 +139,8 @@ static uint32_t inode_block_map(const uint8_t *ino, uint32_t lblock)
     uint32_t ind = lblock - 12u;
     if (ind < ptrs) {
         uint32_t iblk = rd32(ib + 48u);
-        uint8_t buf[4096];
-        if (!iblk || !read_fs_block(iblk, buf)) return 0;
-        return rd32(buf + ind * 4u);
+        if (!iblk || !read_fs_block(iblk, node)) return 0;
+        return rd32(node + ind * 4u);
     }
     return 0;
 }
@@ -141,7 +156,8 @@ int houji_persist_ext4_read(uint32_t ino_num, uint32_t offset, void *buf, uint32
     uint32_t remain = fsize - offset;
     if (len > remain) len = remain;
     uint8_t *dst = (uint8_t *)buf;
-    uint8_t blkbuf[4096];
+    uint8_t *blkbuf = scratch_slot(3);
+    if (!blkbuf) return -1;
     uint32_t done = 0;
     while (done < len) {
         uint32_t pos = offset + done;
@@ -169,7 +185,8 @@ int houji_persist_ext4_readdir(uint32_t dir_ino, uint32_t *cursor, char *name_ou
     if (!read_inode(dir_ino, ino)) return -1;
     if ((rd16(ino) & 0xf000u) != 0x4000u) return -1;
     uint32_t dsize = rd32(ino + 4);
-    uint8_t blkbuf[4096];
+    uint8_t *blkbuf = scratch_slot(3);
+    if (!blkbuf) return -1;
     uint32_t cached_lblk = 0xffffffffu;
     while (*cursor + 8u <= dsize) {
         uint32_t pos = *cursor;
