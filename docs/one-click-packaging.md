@@ -175,13 +175,13 @@ python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 
 看到 `READY: .../UniXNU is configured for Xiaomi 14 iOS 18.6.2 (22G100).` 即表示工作区准备完成（可安全重复运行）。
 
-### 步骤 2：预检配置与 107 项 XNU 补丁序列（不触发编译）
+### 步骤 2：预检配置与 108 项 XNU 补丁序列（不触发编译）
 
 ```bash
 bash scripts/package.sh --no-deps --check
 ```
 
-此步骤会验证 `board.toml`、`houji_ios18_defconfig` 以及全部 107 项 `patches/xnu-11417/` 补丁均可无冲突应用。
+此步骤会验证 `board.toml`、`houji_ios18_defconfig` 以及全部 108 项 `patches/xnu-11417/` 补丁均可无冲突应用。
 
 ### 步骤 3：全量一键构建并打包 `boot.img`
 
@@ -201,7 +201,7 @@ bash scripts/package.sh --no-deps
 | 阶段 | 执行内容 | 预计耗时（首次 / 增量） |
 | :--- | :--- | :--- |
 | **`deps` / `preflight`** | 检查工具链、加载 `houji_ios18_defconfig` 与本地路径配置 | < 5 秒 |
-| **`patches`** | 按 `series` 顺序校验并应用 107 项 `xnu-11417` 内核补丁 | ~10 秒 |
+| **`patches`** | 按 `series` 顺序校验并应用 108 项 `xnu-11417` 内核补丁 | ~10 秒 |
 | **`runtime`**（`build-houji-runtime.py`） | 编译 Mesa IR3 编译器归档、`NativeMetal` V2（4 KiB 签名 `arm64e`）、`HoujiAudio.driver` CoreAudio HAL、键盘几何修正库，封装 `NGPUADD2` 与合并版 TrustCache | ~6–10 分钟 / ~30 秒 |
 | **`kernel`** | 编译 10 项板级静态库（`corecrypto`、`ArmDTPlatform`、`ArmCpu`、`libpthread`、`houji-source-storage`、`houji-display-hid`、`houji-gpu`、`houji-usb`、`houji-iris`）及 `xnu-11417.140.69` 内核 | ~10–15 分钟 / ~1 分钟 |
 | **`prelink`**（`prelink-and-postprocess-houji.py`） | 首次自动构建 `iOS 18.6 / Darwin 24.6.0` RELEASE LTO 参考内核（含 `LC_DYLD_CHAINED_FIXUPS`），随后执行 34-root `XnuPrelink`（零未解析）、4K AMFI + CoreTrust 补丁、全面屏边缘手势锁存补丁（硬断言 `PASS:`）及 WCN7850 / Iris33 固件只读段嵌入 | ~15–20 分钟（仅首次参考内核） / ~2 分钟 |

@@ -1,6 +1,6 @@
 # 内核补丁序列、34-Root XnuPrelink 与后置处理
 
-本文档说明 **Xiaomi 14（`houji`）** 基于 Apple OSS **`xnu-11417.140.69`（Darwin 24.6.0，`arm64e`，4 KiB 页）** 的 107 项补丁管理、RELEASE LTO 参考内核自动构建、34-Root `XnuPrelink`、4K AMFI 与全面屏边缘手势后置补丁的实操与排错方法。
+本文档说明 **Xiaomi 14（`houji`）** 基于 Apple OSS **`xnu-11417.140.69`（Darwin 24.6.0，`arm64e`，4 KiB 页）** 的 108 项补丁管理、RELEASE LTO 参考内核自动构建、34-Root `XnuPrelink`、4K AMFI 与全面屏边缘手势后置补丁的实操与排错方法。
 
 ---
 
@@ -8,7 +8,7 @@
 
 | 路径 | 作用说明 |
 | :--- | :--- |
-| `patches/xnu-11417/series`（共 107 项） | 有序管理全部 XNU 11417 平台、调度、内存、Wi-Fi、基带、音频、显示与安全补丁 |
+| `patches/xnu-11417/series`（共 108 项） | 有序管理全部 XNU 11417 平台、调度、内存、Wi-Fi、基带、音频、显示与安全补丁 |
 | `profiles/os/ios-18.6.2-22G100/profile.toml` | 锁定 `ios_version="18.6"`、`darwin="24.6.0"`、`xnu_version="11417.140.69"` 及 34 个供体 kext 根列表 |
 | `patches/unixnu/0003-unixnu-ios18-fileset-ref-stubs.patch` | 修复上游 `build-fileset-release-reference.py`：自动探测 Darwin 兼容版 `MIG`/`MIGCOM`/`IIG`、强制开启 `XNU_KERNEL_CHAINED_FIXUPS=1`、自动 stub `houji_*`/`qcom_*` 符号并裁剪 XNU 11417 `libTightbeam.exports` |
 | `patches/xnuprelink/fileset-22G100-symbols.json` | 22G100 审查符号锚点（182 个函数 + 17 个数据 KPI，跨 Xcode 16.2 / 16.4+ 确定性匹配，零 Apple 二进制） |
@@ -40,7 +40,7 @@
 
 ## 三、实操构建与单独校验步骤
 
-### 1. 仅校验 107 项 XNU 补丁能否无冲突应用（秒级）
+### 1. 仅校验 108 项 XNU 补丁能否无冲突应用（秒级）
 
 ```bash
 cd ~/houji-workspace/UniXNU-houji

@@ -9,8 +9,8 @@
 | 阶段 | 子系统 | 关键硬件 / 技术路径 | 前置依赖 | 状态 |
 | :---: | :--- | :--- | :--- | :---: |
 | **阶段一（已完成）** | GPS 卫星定位 | MPSS QRTR/QMI `QMI_LOC (0x10)` + 虚拟 `QMI_PDS (0x06)` 桥接（`coachz_bb_gps.h`）+ `HoujiLocationEureka.dylib` (`CLEurekaController`) | 无 | ✅ 已验证 |
-| **阶段一（已完成）** | 传感器集群 | ADSP `sensorspd` FastRPC 反向文件服务（`HoujiFastrpc` + `HoujiPersistExt4` 读取 LUN 5 `persist` ext4）+ SSC `SNS_CLIENT_API (0x190)` 客户端 + `HoujiNativeSensors` (`IOHIDDevice`) 与 ALS 自动亮度（加速度计 / 陀螺仪 / 磁力计 / 环境光 / 距离感应 / 抬起唤醒） | 无 | ✅ 已验证 |
-| **阶段一（已完成）** | 麦克风录音 | SM8650 `WCD939x` SoundWire（`VA-Macro` / `TX-Macro` / `LPI pinctrl` / PRM 时钟）+ AudioReach `CODEC_DMA-LPAIF_RXTX-TX-3` 48 kHz 采集 + `HoujiAudio.driver` `ReadInput` | 无 | ✅ 已验证 |
+| **阶段一（已完成）** | 传感器集群 | ADSP `sensorspd` FastRPC 反向文件服务（`HoujiFastrpc` + `HoujiPersistExt4` 读取 LUN 5 `persist` ext4）+ 8 路 SSC（含小米 14 `akm_rotv` 25 Hz 9 轴 OIS 补偿指南针）+ `HoujiNativeSensors` (`IOHIDDevice`) + `HoujiNativeAls` (`AppleEmbeddedHIDEventService` 直连原生 `CoreBrightness` 自动亮度，配实时 `bl` 屏下漏光补偿) + 横屏旋转/壁纸 UBWC 4.0 三联修复 + `houji_ssc_boot_ready` 热拔核门控 | 无 | ✅ 已验证 |
+| **阶段一（已完成）** | 麦克风录音 | SM8650 `WCD939x` SoundWire（`VA-Macro` / `TX-Macro` / `LPI pinctrl` / PRM 时钟）+ AudioReach `CODEC_DMA-LPAIF_RXTX-TX-3` 48 kHz 采集 + `HoujiAudio.driver` 独立内置 `Codec` 输入设备（`imic`）与自同步 FIFO 读指针（语音备忘录录音与播放正常） | 无 | ✅ 已验证 |
 | **阶段二** | 蓝牙（配对与音频） | 适配 WCN7850 BT UART 与固件加载，对接 `bluetoothd` HCI 及 A2DP 音频路由切换 | 无 | 🔧 待推进 |
 | **阶段二** | VoLTE 蜂窝语音通话 | 打通 `CommCenter` IMS/VoLTE、`QMI_VOICE (0x09)` 呼叫状态机、ADSP 语音通路及听筒/免提切换 | 阶段一（麦克风、距离感应） | 🔧 待推进 |
 | **阶段二** | 锁屏密码 | 适配 `AppleKeyStore` 持久化 Keybag 解锁流程，替代当前免密启动配置并确保与 FairPlay / USB 配对兼容 | 无 | 🔧 待推进 |

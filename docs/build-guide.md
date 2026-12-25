@@ -87,7 +87,7 @@ python3 device/scripts/build-houji-nativemetal.py \
 
 该脚本自动完成：
 1. 安装 `patches/mesa/*.patch`（Adreno IR3 编译器优化）与 `patches/unixnu/` iOS 18 构建支持；
-2. 对 `UniXNU/NativeMetal` 应用 `patches/drivers/NativeMetal/0001..0005` 补丁序列；
+2. 对 `UniXNU/NativeMetal` 应用 `patches/drivers/NativeMetal/0001..0006` 补丁序列；
 3. 编译 4 KiB 页签名的 `arm64e` `NativeAdrenoMetal.bundle`（启用 Fat LTO）。
 
 ### 5.2 生成本地离线着色器种子包（可选，强烈推荐）
@@ -167,7 +167,7 @@ fastboot boot houji-ios18-22G100-<tag>.img
 # 第一步：一键向干净的 ../UniXNU 检出注入 iOS 18.6.2 配置、覆盖脚本与补丁（幂等可重复运行）
 python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 
-# 第二步：检查配置与 107 项 XNU 补丁序列（不触发编译）
+# 第二步：检查配置与 108 项 XNU 补丁序列（不触发编译）
 scripts/package.sh --no-deps --check
 
 # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json

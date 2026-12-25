@@ -1,6 +1,6 @@
-# 无线局域网、个人热点与 5G/4G 蜂窝基带
+# 无线局域网、个人热点、5G/4G 蜂窝基带与 GPS 定位
 
-本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点** 与 **MPSS 5G/4G 蜂窝基带 / IPA v5.5** 架构、本地固件准备、启用方式、实机验收日志与故障排查。
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点**、**MPSS 5G/4G 蜂窝基带 / IPA v5.5** 与 **MPSS `QMI_LOC` GPS 定位服务** 的架构、本地固件准备、启用方式、实机验收日志与故障排查。
 
 ---
 
@@ -25,6 +25,7 @@
 | `drivers/NativeUfs/battery/HoujiIpaV55.cpp` | 驱动 SM8650 IPA v5.5 / GSI v5.0 与独立 APPS SMMU 上下文，启用 QMAPv5 硬件聚合收发，承载 5G NR / 4G LTE 数据通路 |
 | `drivers/NativeUfs/battery/baseband/` + `patches/xnu-11417/zzyz4-houji-baseband-stageb.patch` | 适配 22G100 `Mav22` QMUX 与 `NAS` 客户端池多路复用（`nasmux`），支持设置内 5G/4G 切换、信号上报、飞行模式恢复与短信（SMS）收发 |
 | `patches/uefi/darwinboot-houji-mpss-low.patch` | 在低物理地址空间为 MPSS 预留连续内存窗口（`mpss-page=`），满足基带引导与 RMTFS/TFTP 内存约束 |
+| `drivers/NativeUfs/battery/baseband/coachz_bb_gps.h` + `userland/HoujiLocationEureka.c` + `patches/xnu-11417/zzza-houji-location-eureka.patch` | 拦截 `locationd` 虚拟 `QMI_PDS (0x06)` 请求并桥接 MPSS `QMI_LOC (0x10)`，配合 `board.toml` `gps-capable = 1` 与 4K 签名 `HoujiLocationEureka.dylib` 使 `locationd` 启用 `CLEurekaController` 完成卫星定位 |
 
 ---
 
@@ -99,6 +100,7 @@
 | Wi-Fi 扫描与自动回连 | `HOUJI WIFI: scan queued`、`HOUJI WIFI REQ #... (wifid)` | 重启后无需手动点击即可自动回连已知网络 |
 | MPSS / QRTR / SIM 槽位 | `HOUJI CELL: QRTR servers=... dms=1 uim=1 nas=1 wds=1 UIM slots=2 first_slot_state=1` | 核心 QMI 服务全部上线、SIM 卡识别正常 |
 | RMTFS / TFTP 服务 | `HOUJI CELL: TFTP RRQ path=readonly/firmware/image/modem_pr/...` | 基带正常拉取运营商配置文件且无重启循环 |
+| GPS 定位服务 | `HOUJI-LOC-EUREKA: ready=1`、`@ClxGps, state, 1, Eureka`、`COACHZ gps: LOC resp err=0` | 地图与指南针出现准确蓝标与经纬度，`locationd` 零崩溃 |
 | 无 AMFI 查杀 | 检索 `killing com.apple.coretelephony` 命中数 = **0** | `CommCenter` 未被沙盒或 AMFI 强杀 |
 
 ---

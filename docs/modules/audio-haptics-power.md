@@ -1,6 +1,6 @@
-# 立体声音频、手电筒、线性马达与温控电源
+# 立体声音频、麦克风录音、手电筒、线性马达与温控电源
 
-本文档说明 **Xiaomi 14（`houji`，SM8650）** 的 **AudioReach 双扬声器立体声外放**、**PM8550 可调亮度手电筒**、**PM8550B 线性马达触觉反馈** 以及 **TSENS 温控、CPU/GPU DVFS 与 PMIC 电量遥测** 的架构、启用配置、验收特征与排错指南。
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 的 **AudioReach 双扬声器立体声外放**、**WCD939x SoundWire 麦克风录音**、**PM8550 可调亮度手电筒**、**PM8550B 线性马达触觉反馈** 以及 **TSENS 温控、CPU/GPU DVFS 与 PMIC 电量遥测** 的架构、启用配置、验收特征与排错指南。
 
 ---
 
@@ -9,9 +9,10 @@
 | 子系统 | 关键源码 / 补丁 | 核心职责 |
 | :--- | :--- | :--- |
 | **双扬声器立体声外放** | `drivers/NativeUfs/battery/audio/` + `tools/audio/HoujiAudioPlugIn.c` + `tools/audio/build-houji-audio-hal.py` + `patches/xnu-11417/zzyz3-houji-audio-hal-mount.patch` + `zzyz7-houji-rt-quantum-coreaudio.patch` | 驱动 `QUP2_SE0` 400 kHz I2C 上的上下两颗 `CS35L41` 智能功放，经 GLINK `adsp_apps`/GPR 建链 AudioReach `AR_SG_SPEAKER` & `AR_SG_PLAY`（Secondary LPAIF I2S），低 32 位 DMA 环形缓冲零丢包输出；用户态 CoreAudio HAL 以 `DeviceUID="Speaker"` 修正 19.2 MHz 时钟基准对接 `VirtualAudio.plugin` |
+| **WCD939x 麦克风录音** | `drivers/NativeUfs/battery/audio/HoujiAudioProbe.cpp` + `HoujiAudioReach.c/.h` + `tools/audio/HoujiAudioPlugIn.c` | RPMh 投票 `ldob15`/`ldoc3`/`bobb1`、复位 `GPIO 107`、配置 PRM 时钟与 LPI pinctrl、初始化 `VA-Macro`/`TX-Macro` 与 SoundWire Master（`WCD939x devId=0x0223`），打通 AudioReach `CODEC_DMA-LPAIF_RXTX-TX-3` 48 kHz 16-bit 单声道采集；HAL 拆分独立内置 `Codec` 输入设备（`imic`）与自同步 FIFO 读指针，支持语音备忘录录音与播放 |
 | **可调亮度手电筒** | `drivers/NativeUfs/battery/HoujiTorch.cpp` + `userland/HoujiKeyboardGeometry.mm` + `profiles/os/ios-18.6.2-22G100/profile.toml`（`camera-flash = 1`） | 驱动 `PM8550` 闪光灯控制器（`qcom,flash_led@ee00`），走共享 `houji_spmi_lock()` 防 SPMI 冲突；内置通道电流钳位、温控保护与关机自动熄灭，经 `AVFlashlight` 桥接至锁屏、控制中心与灵动岛亮度滑块 |
 | **线性马达触觉反馈** | `drivers/NativeUfs/battery/HoujiHaptics.cpp` + `tools/audio/HoujiAudioPlugIn.c` + `userland/HoujiKeyboardGeometry.mm` | 驱动 `PM8550B HAP525` 高压线性马达（板级动态 VMAX、`hBoost` 内部升压与防卡死看门狗）；HAL 暴露 48 kHz Float32 `Actuator`（无锁 SPSC 队列 + 静音急停刹车）；用户态完成 SM8650 19.2 MHz 与 CoreHaptics 24 MHz 时钟跨进程校准 |
-| **温控、DVFS 与电池** | `package-gpu/` + `drivers/NativeUfs/battery/`（`HoujiThermalProbe.*`、`HoujiDvfs.*`、`HoujiBattery.*`、`HoujiBattmgr.c`） | 轮询 TSENS 传感器与四域 EPSS 状态，协同调度 `1×X4 + 5×A720 + 2×A520` 与 Adreno 750 OPP 档位并接入 `thermalmonitord`；经 ADSP PMIC GLINK 实时上报电量百分比、电压、温度与 USB 供电状态 |
+| **温控、DVFS 与电池** | `package-gpu/` + `drivers/NativeUfs/battery/`（`HoujiThermalProbe.*`、`HoujiDvfs.*`、`HoujiBattery.*`、`HoujiBattmgr.c`） | 轮询 TSENS 传感器与四域 EPSS 状态，协同调度 `1×X4 + 5×A720 + 2×A520` 与 Adreno 750 OPP 档位并接入 `thermalmonitord`（内置 `houji_ssc_boot_ready()` 休眠热拔核门控，避免无人值守早息屏阻塞 ADSP `sensorspd` 初始化）；经 ADSP PMIC GLINK 实时上报电量百分比、电压、温度与 USB 供电状态 |
 
 ---
 
@@ -45,6 +46,7 @@ python3 scripts/build-houji-audio-hal.py /tmp/out-audio/HoujiAudio.driver
 | 子系统 | 实机操作验收 | 预期日志特征（`syslog` / `info`） |
 | :--- | :--- | :--- |
 | **立体声扬声器** | 播放音乐/视频，测试上下双扬声器同时发声、侧边音量键与控制中心音量条平滑调节、静音切换有效 | `rtcreportingd`: `CA:com.apple.coreaudio:standalone` 会话正常建立，无持续爆音或掉帧 |
+| **麦克风录音** | 打开「语音备忘录」录制语音并回放，确认波形起伏正常、回放人声清晰且不影响双扬声器外放 | `HOUJI-MIC: bringup done ... ready=1`、`HoujiAudio: ReadInput ... peak>0` |
 | **手电筒** | 从锁屏或控制中心开启手电筒，拖动灵动岛亮度滑块可见 4 档明显亮度变化；重启/关机自动熄灭 | 无 SPMI 总线锁死，物理按键同时可正常响应 |
 | **线性马达** | 连续测试 **长按桌面图标（5 次以上）**、**系统键盘打字**、**插拔充电器**、**拨动设置开关**、**长按电源拉出关机菜单**，均应有清晰且几乎无延迟的即时震感 | 无 20–30 秒级延迟，无单次震动后持续长鸣不刹停 |
 | **温控与 DVFS** | 常规桌面与重负载下机身温升可控，高负载自动降频限温 | `HOUJI THERMAL: g=... valid=1 deciC=... cap=.../... trip=910 peak=... inv=0`、`HOUJI GPU DVFS: lvl=... MHz=...` |

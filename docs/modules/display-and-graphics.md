@@ -8,9 +8,9 @@
 
 | 子系统 | 关键源码 / 补丁 | 核心职责 |
 | :--- | :--- | :--- |
-| **DPU 10.0 显示直扫** | `drivers/HoujiDisplayHid/`（`HoujiDpu10Backend.cpp`、`HoujiPanelPower.cpp`）+ `patches/drivers/GopFramebuffer/` | 120 Hz 双硬件中断 VSync（`RD_PTR` + `PP0_DONE`）、UBWC 4.0 默认直扫（`dpu-ubwc=2`）、`iPhone15,2`（`D73AP`，3×）灵动岛与圆角几何、背光平滑调节及休眠唤醒重配 |
-| **Adreno 750 内核栈** | `package-gpu/` + `patches/drivers/Adreno740/`（6 项补丁） | SM8650 GCC/GPUCC/CX GDSC 电源治理、GMU 冷启与 HFI OPP 调频、SQE/ZAP 微码加载、全一致性内存（`houji-gpu-coh=7`）、CP SMMU Aperture（`gpu-ttbr=2`）+ 3.5 MiB LLCC、`DPU_UBWC_MODE_SHIFT=10` 同步围栏 |
-| **`NativeMetal` V2 渲染插件** | `patches/drivers/NativeMetal/0001..0005` + `patches/mesa/`（3 项 IR3 优化）+ `scripts/build-houji-nativemetal.py` | 编译 4 KiB 页签名 `arm64e` `NativeAdrenoMetal.bundle`（Fat LTO），直接完成 AIR → NIR → Adreno IR3 编译与 PM4 命令发射：含完整 `YCbCr`（NV12/P010）、`2×/4× MSAA` `TILE6_2` GMEM + HW-VSC、紧凑 FB-GMEM 32 瓦片、高 bpp LUT UBWC 4.0、Ring 0 黏性背压与重着色器 `*PosterExtension` 30 Hz 协作让出 |
+| **DPU 10.0 显示直扫** | `drivers/HoujiDisplayHid/`（`HoujiDpu10Backend.cpp`、`HoujiPanelPower.cpp`）+ `patches/drivers/GopFramebuffer/`（4 项补丁，含 `houji-z2-ubwc-stale-slot.patch`） | 120 Hz 双硬件中断 VSync（`RD_PTR` + `PP0_DONE`）、UBWC 4.0 默认直扫（`dpu-ubwc=2`）与横屏旋转/壁纸模糊 companion 原子失效、`iPhone15,2`（`D73AP`，3×）灵动岛与圆角几何、原生背光调节（实时 `bl` 同步至 ALS 屏下漏光补偿）及休眠唤醒重配 |
+| **Adreno 750 内核栈** | `package-gpu/` + `patches/drivers/Adreno740/`（7 项补丁，含 `houji-ubwc-anchor-invalidate.patch`） | SM8650 GCC/GPUCC/CX GDSC 电源治理、GMU 冷启与 HFI OPP 调频、SQE/ZAP 微码加载、全一致性内存（`houji-gpu-coh=7`）、CP SMMU Aperture（`gpu-ttbr=2`）+ 3.5 MiB LLCC、`DPU_UBWC_MODE_SHIFT=10` 同步围栏与旋转 UBWC 锚点失效 |
+| **`NativeMetal` V2 渲染插件** | `patches/drivers/NativeMetal/0001..0006` + `patches/mesa/`（3 项 IR3 优化）+ `scripts/build-houji-nativemetal.py` | 编译 4 KiB 页签名 `arm64e` `NativeAdrenoMetal.bundle`（Fat LTO），直接完成 AIR → NIR → Adreno IR3 编译与 PM4 命令发射：含完整 `YCbCr`（NV12/P010）、`2×/4× MSAA` `TILE6_2` GMEM + HW-VSC、紧凑 FB-GMEM 32 瓦片、高 bpp LUT UBWC 4.0、Ring 0 黏性背压、重着色器 `*PosterExtension` 30 Hz 协作让出及 `0006` 横屏旋转/全屏游戏/壁纸模糊 UBWC 修复 |
 | **离线着色器种子** | `scripts/build-houji-air-seed.py` | 离线预编译系统 UI、地图与壁纸着色器为 `air-cache.nmpack`，大幅消除冷启卡顿 |
 | **Iris33 视频硬解** | `drivers/HoujiIris/` + `scripts/embed-iris-firmware.py` | `QcomIris` / VideoCC / SCM / `VideoToolbox` 半虚拟化通道，经内核 `__IRIS_FW` 只读段加载 `vpu33_4v.mbn`，提供 H.264 / HEVC 硬解（默认关闭未实装的 HEVC 编码 `vt-hevc-enc=0`） |
 
@@ -41,7 +41,7 @@
 ### 1. 默认随一键出包自动构建
 
 执行 `scripts/package.sh --no-deps` 时，`build-houji-runtime.py` 会自动完成：
-- 基于干净 `UniXNU/drivers/NativeMetal@24d15979` 应用 `0001..0005` 补丁并编译 4 KiB 页签名 `NativeAdrenoMetal.bundle`；
+- 基于干净 `UniXNU/drivers/NativeMetal@24d15979` 应用 `0001..0006` 补丁并编译 4 KiB 页签名 `NativeAdrenoMetal.bundle`；
 - 写入 `addons/NativeAdrenoMetal.clients = *\n`（允许全进程加载原生 Metal 插件）；
 - 封装 `NGPUADD2` 并将所有二进制签入合并版 TrustCache。
 
