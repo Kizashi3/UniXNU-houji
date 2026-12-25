@@ -134,6 +134,8 @@ def compile_cpp(record, src, dst, extra=(), prepend=()):
             pass
         elif value == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
+        elif value.startswith('-O') and any(e.startswith('-O') for e in extra):
+            pass
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
@@ -501,6 +503,131 @@ public:
 };
 static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
 ''')
+    als_abi = json.loads((DEVICE / 'scripts/data/hid-als-22G100.json').read_text())
+    als_slide = int(als_abi['collection_slide'], 16)
+    als_slots = [(int(t, 16), int(d, 16)) for t, d in als_abi['slots']]
+    (hid_inc / 'IOKit/hid/AppleEmbeddedHIDEventService.h').write_text(r'''// Generated from hid-als-22G100.json for iOS 18.6.2 (22G100 arm64e).
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+
+class IOHIDEvent : public OSObject {
+public:
+    static IOHIDEvent *ambientLightSensorEvent(UInt64 timeStamp, UInt32 level, UInt32 channel0 = 0, UInt32 channel1 = 0, UInt32 channel2 = 0, UInt32 channel3 = 0, IOOptionBits options = 0);
+};
+struct IOGBounds;
+class OSAction;
+typedef UInt32 IOHIDEventType;
+typedef UInt32 IOHIDOrientationType;
+typedef UInt32 IOHIDPlacementType;
+typedef UInt32 IOHIDMotionType;
+typedef UInt32 IOHIDMotionPath;
+typedef UInt32 IOHIDProximityDetectionMask;
+typedef UInt32 IOHIDPowerType;
+typedef UInt32 IOHIDPowerSubType;
+typedef UInt32 IOHIDBiometricEventType;
+typedef uint8_t IOHIDEventColorSpace;
+typedef double IOHIDDouble;
+typedef UInt32 DigitizerTransducerType;
+typedef UInt32 UnicodeEncodingType;
+
+class IOHIDEventService : public IOService {
+    OSDeclareAbstractStructors(IOHIDEventService)
+    unsigned char _hidSvcPad[0xc0 - sizeof(IOService)];
+public:
+    typedef void (*Action)(OSObject *target, OSObject *sender, void *context, OSObject *event, IOOptionBits options);
+
+    virtual void free(void) override;
+    virtual bool handleOpen(IOService *client, IOOptionBits options, void *argument) override;
+    virtual void handleClose(IOService *client, IOOptionBits options) override;
+    virtual bool handleIsOpen(const IOService *client) const override;
+    virtual bool init(OSDictionary *properties = 0) override;
+    virtual bool start(IOService *provider) override;
+    virtual void stop(IOService *provider) override;
+    virtual bool matchPropertyTable(OSDictionary *table, SInt32 *score) override;
+    virtual IOReturn setProperties(OSObject *properties) override;
+    virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
+    virtual void close(IOService *forClient, IOOptionBits options = 0) override;
+    virtual IOReturn message(UInt32 type, IOService *provider, void *argument) override;
+
+    virtual bool handleStart(IOService *provider);
+    virtual void handleStop(IOService *provider);
+    virtual OSString *getTransport();
+    virtual UInt32 getLocationID();
+    virtual UInt32 getVendorID();
+    virtual UInt32 getVendorIDSource();
+    virtual UInt32 getProductID();
+    virtual UInt32 getVersion();
+    virtual UInt32 getCountryCode();
+    virtual OSString *getManufacturer();
+    virtual OSString *getProduct();
+    virtual OSString *getSerialNumber();
+    virtual OSArray *getReportElements();
+    virtual IOReturn setElementValue(UInt32 usagePage, UInt32 usage, UInt32 value);
+    virtual UInt32 getElementValue(UInt32 usagePage, UInt32 usage);
+    virtual void dispatchKeyboardEvent(AbsoluteTime timeStamp, UInt32 usagePage, UInt32 usage, UInt32 value, IOOptionBits options = 0);
+    virtual void dispatchRelativePointerEvent(AbsoluteTime timeStamp, SInt32 dx, SInt32 dy, UInt32 buttonState, IOOptionBits options = 0);
+    virtual void dispatchAbsolutePointerEvent(AbsoluteTime timeStamp, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 buttonState, bool inRange, SInt32 tipPressure, SInt32 tipPressureMin, SInt32 tipPressureMax, IOOptionBits options = 0);
+    virtual void dispatchScrollWheelEvent(AbsoluteTime timeStamp, SInt32 deltaAxis1, SInt32 deltaAxis2, SInt32 deltaAxis3, IOOptionBits options = 0);
+    virtual void dispatchTabletPointerEvent(AbsoluteTime timeStamp, UInt32 transducerID, SInt32 x, SInt32 y, SInt32 z, IOGBounds *bounds, UInt32 buttonState, SInt32 tipPressure, SInt32 tipPressureMin, SInt32 tipPressureMax, SInt32 barrelPressure, SInt32 barrelPressureMin, SInt32 barrelPressureMax, SInt32 tiltX, SInt32 tiltY, UInt32 twist, IOOptionBits options = 0);
+    virtual void dispatchTabletProximityEvent(AbsoluteTime timeStamp, UInt32 transducerID, bool inRange, bool invert, UInt32 vendorTransducerUniqueID = 0, UInt32 vendorTransducerSerialNumber = 0, IOOptionBits options = 0);
+    virtual IOReturn setSystemProperties(OSDictionary *properties);
+    virtual OSArray *getDeviceUsagePairs();
+    virtual UInt32 getReportInterval();
+    virtual void dispatchMultiAxisPointerEvent(AbsoluteTime timeStamp, UInt32 buttonState, IOFixed x, IOFixed y, IOFixed z, IOFixed rX = 0, IOFixed rY = 0, IOFixed rZ = 0, IOOptionBits options = 0);
+    virtual void dispatchDigitizerEvent(AbsoluteTime timeStamp, UInt32 transducerID, DigitizerTransducerType type, bool inRange, UInt32 buttonState, IOFixed x, IOFixed y, IOFixed z = 0, IOFixed tipPressure = 0, IOFixed auxPressure = 0, IOFixed twist = 0, IOOptionBits options = 0);
+    virtual void dispatchDigitizerEventWithTiltOrientation(AbsoluteTime timeStamp, UInt32 ID, DigitizerTransducerType type, bool inRange, UInt32 buttonState, IOFixed x, IOFixed y, IOFixed z = 0, IOFixed tipPressure = 0, IOFixed auxPressure = 0, IOFixed twist = 0, IOFixed tiltX = 0, IOFixed tiltY = 0, IOOptionBits options = 0);
+    virtual void dispatchDigitizerEventWithPolarOrientation(AbsoluteTime timeStamp, UInt32 transducerID, DigitizerTransducerType type, bool inRange, UInt32 buttonState, IOFixed x, IOFixed y, IOFixed z = 0, IOFixed tipPressure = 0, IOFixed tanPressure = 0, IOFixed twist = 0, IOFixed altitude = 0, IOFixed azimuth = 0, IOOptionBits options = 0);
+    virtual void dispatchUnicodeEvent(AbsoluteTime timeStamp, UInt8 *payload, UInt32 length, UnicodeEncodingType encoding = 0, SInt32 quality = 0, IOOptionBits options = 0);
+    virtual bool open(IOService *client, IOOptionBits options, void *context, Action action);
+    virtual void dispatchEvent(IOHIDEvent *event, IOOptionBits options = 0);
+    virtual UInt32 getPrimaryUsagePage();
+    virtual UInt32 getPrimaryUsage();
+    virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0);
+    virtual void dispatchStandardGameControllerEvent(AbsoluteTime timeStamp, IOFixed dpadUp, IOFixed dpadDown, IOFixed dpadLeft, IOFixed dpadRight, IOFixed faceX, IOFixed faceY, IOFixed faceA, IOFixed faceB, IOFixed shoulderL, IOFixed shoulderR, IOOptionBits options = 0);
+    virtual void dispatchExtendedGameControllerEvent(AbsoluteTime timeStamp, IOFixed dpadUp, IOFixed dpadDown, IOFixed dpadLeft, IOFixed dpadRight, IOFixed faceX, IOFixed faceY, IOFixed faceA, IOFixed faceB, IOFixed shoulderL1, IOFixed shoulderR1, IOFixed shoulderL2, IOFixed shoulderR2, IOFixed joystickX, IOFixed joystickY, IOFixed joystickZ, IOFixed joystickRz, IOOptionBits options = 0);
+    virtual void dispatchBiometricEvent(AbsoluteTime timeStamp, IOFixed level, IOHIDBiometricEventType eventType, IOOptionBits options = 0);
+    virtual IOHIDEvent *copyEventForClient(OSObject *copySpec, IOOptionBits options, void *clientContext);
+    virtual OSObject *copyPropertyForClient(const char *aKey, void *clientContext) const;
+    virtual IOReturn setPropertiesForClient(OSObject *properties, void *clientContext);
+    virtual bool openForClient(IOService *client, IOOptionBits options, OSDictionary *property, void **clientContext);
+    virtual void closeForClient(IOService *client, void *context, IOOptionBits options = 0);
+    virtual void dispatchExtendedGameControllerEventWithThumbstickButtons(AbsoluteTime timeStamp, IOFixed dpadUp, IOFixed dpadDown, IOFixed dpadLeft, IOFixed dpadRight, IOFixed faceX, IOFixed faceY, IOFixed faceA, IOFixed faceB, IOFixed shoulderL1, IOFixed shoulderR1, IOFixed shoulderL2, IOFixed shoulderR2, IOFixed joystickX, IOFixed joystickY, IOFixed joystickZ, IOFixed joystickRz, IOFixed thumbstickButtonL, IOFixed thumbstickButtonR, IOOptionBits options = 0);
+    virtual IOHIDEvent *copyMatchingEvent(OSDictionary *matching);
+    virtual void dispatchScrollWheelEventWithFixed(AbsoluteTime timeStamp, IOFixed deltaAxis1, IOFixed deltaAxis2, IOFixed deltaAxis3, IOOptionBits options = 0);
+    virtual void dispatchKeyboardEvent(AbsoluteTime timeStamp, UInt32 usagePage, UInt32 usage, UInt32 value, UInt8 pressCount, UInt8 longPress, UInt8 clickCount, IOOptionBits options = 0);
+    virtual void completeCopyEvent(OSAction *action, IOHIDEvent *event, uint64_t context);
+    virtual void completeSetProperties(OSAction *action, IOReturn status, uint64_t context);
+    virtual void completeSetLED(OSAction *action, IOReturn status, uint64_t context);
+    virtual void dispatchExtendedGameControllerEventWithOptionalButtons(AbsoluteTime timeStamp, IOFixed dpadUp, IOFixed dpadDown, IOFixed dpadLeft, IOFixed dpadRight, IOFixed faceX, IOFixed faceY, IOFixed faceA, IOFixed faceB, IOFixed shoulderL1, IOFixed shoulderR1, IOFixed shoulderL2, IOFixed shoulderR2, IOFixed joystickX, IOFixed joystickY, IOFixed joystickZ, IOFixed joystickRz, IOFixed thumbstickButtonL, IOFixed thumbstickButtonR, IOFixed optionalButton1, IOFixed optionalButton2, IOFixed optionalButton3, IOFixed optionalButton4, IOOptionBits options = 0);
+    virtual void dispatchExtendedGameControllerEventWithOptionalBottomButtons(AbsoluteTime timeStamp, IOFixed dpadUp, IOFixed dpadDown, IOFixed dpadLeft, IOFixed dpadRight, IOFixed faceX, IOFixed faceY, IOFixed faceA, IOFixed faceB, IOFixed shoulderL1, IOFixed shoulderR1, IOFixed shoulderL2, IOFixed shoulderR2, IOFixed joystickX, IOFixed joystickY, IOFixed joystickZ, IOFixed joystickRz, boolean_t thumbstickButtonLeft, boolean_t thumbstickButtonRight, IOFixed buttonL4, IOFixed buttonR4, IOFixed buttonM1, IOFixed buttonM2, IOFixed buttonM3, IOFixed buttonM4, IOOptionBits options = 0);
+};
+
+class AppleEmbeddedHIDEventService : public IOHIDEventService {
+    OSDeclareAbstractStructors(AppleEmbeddedHIDEventService)
+    unsigned char _embPad[0xc8 - sizeof(IOHIDEventService)];
+public:
+    virtual bool handleStart(IOService *provider) override;
+    virtual void dispatchAccelerometerEvent(AbsoluteTime timestamp, IOFixed x, IOFixed y, IOFixed z, IOHIDMotionType type = 0, IOHIDMotionPath subType = 0, UInt32 sequence = 0, IOOptionBits options = 0);
+    virtual void dispatchGyroEvent(AbsoluteTime timestamp, IOFixed x, IOFixed y, IOFixed z, IOHIDMotionType type = 0, IOHIDMotionPath subType = 0, UInt32 sequence = 0, IOOptionBits options = 0);
+    virtual void dispatchCompassEvent(AbsoluteTime timestamp, IOFixed x, IOFixed y, IOFixed z, IOHIDMotionType type = 0, IOHIDMotionPath subType = 0, UInt32 sequence = 0, IOOptionBits options = 0);
+    virtual void dispatchProximityEvent(AbsoluteTime timestamp, IOHIDProximityDetectionMask mask, UInt32 level = 0, IOOptionBits options = 0);
+    virtual void dispatchAmbientLightSensorEvent(AbsoluteTime timestamp, UInt32 level, UInt32 channel0 = 0, UInt32 channel1 = 0, UInt32 channel2 = 0, UInt32 channel3 = 0, IOOptionBits options = 0);
+    virtual void dispatchTemperatureEvent(AbsoluteTime timestamp, IOFixed temperature, IOOptionBits options = 0);
+    virtual void dispatchPowerEvent(AbsoluteTime timestamp, int64_t measurement, IOHIDPowerType powerType, IOHIDPowerSubType powerSubType = 0, IOOptionBits options = 0);
+    virtual void dispatchVendorDefinedEvent(AbsoluteTime timeStamp, UInt32 usagePage, UInt32 usage, UInt32 version, UInt8 *data, UInt32 length, IOOptionBits options = 0);
+    virtual void dispatchBiometricEvent(AbsoluteTime timeStamp, IOFixed level, IOHIDBiometricEventType eventType, IOOptionBits options = 0) override;
+    virtual void dispatchAtmosphericPressureEvent(AbsoluteTime timeStamp, IOFixed level, UInt32 sequence = 0, IOOptionBits options = 0);
+    virtual IOHIDOrientationType getOrientation();
+    virtual IOHIDPlacementType getPlacement();
+    virtual UInt32 getReportInterval() override;
+    virtual void dispatchAmbientLightSensorEvent(AbsoluteTime timestamp, UInt32 level, IOHIDEventColorSpace colorSpace, IOHIDDouble colorComponent0, IOHIDDouble colorComponent1, IOHIDDouble colorComponent2, IOOptionBits options);
+};
+static_assert(sizeof(AppleEmbeddedHIDEventService) == 0xc8, "22G100 AppleEmbeddedHIDEventService instance size");
+''')
 
     touch_obj = OUT / 'HoujiNativeTouch.o'
     compile_cpp(record, hdir / 'HoujiNativeTouch.cpp', touch_obj,
@@ -561,7 +688,57 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
         require(slot not in hid_pure, f'{name}: abstract slot')
         hid_bindings[name] = hid_slots[slot][0] + slide
 
-    HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+    # Also verify __ZTV14HoujiNativeAls (231-slot AppleEmbeddedHIDEventService subclass) & bind its imports.
+    sensors_raw = sensors_obj.read_bytes()
+    sensors_syms = object_symbols(sensors_raw)
+    als_entries = object_vtable(sensors_raw, sensors_syms, '__ZTV14HoujiNativeAls', len(als_slots))
+    require(all(als_entries), f'__ZTV14HoujiNativeAls: expected {len(als_slots)} AppleEmbeddedHIDEventService vtable entries')
+    als_slot_of = {}
+    als_by_div = {}
+    for i, (_, d) in enumerate(als_slots):
+        als_by_div.setdefault(d, []).append(i)
+    for n, v in als_abi['bindings'].items():
+        hid_bindings[n] = int(v, 16) + als_slide
+    for i, (name, word) in enumerate(als_entries):
+        require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (((word >> 32) & 0xffff) == als_slots[i][1]),
+                f'__ZTV14HoujiNativeAls slot {i} ({name}) diversity mismatch: expected {als_slots[i][1]:#x}')
+        if '17IOHIDEventService' in name or '28AppleEmbeddedHIDEventService' in name:
+            require(als_slot_of.setdefault(name, i) == i, f'{name}: one slot')
+            hid_bindings[name] = als_slots[i][0] + als_slide
+    ALS_SUPER_SLOTS = {
+        '__ZN17IOHIDEventService4freeEv': 14,
+        '__ZN17IOHIDEventService4initEP12OSDictionary': 21,
+        '__ZN17IOHIDEventService13setPropertiesEP8OSObject': 44,
+        '__ZN17IOHIDEventService5startEP9IOService': 86,
+        '__ZN17IOHIDEventService4stopEP9IOService': 87,
+        '__ZN17IOHIDEventService10handleOpenEP9IOServicejPv': 91,
+        '__ZN17IOHIDEventService11handleCloseEP9IOServicej': 92,
+        '__ZNK17IOHIDEventService12handleIsOpenEPK9IOService': 93,
+        '__ZN17IOHIDEventService18matchPropertyTableEP12OSDictionaryPi': 101,
+        '__ZN17IOHIDEventService7messageEjP9IOServicePv': 132,
+        '__ZN17IOHIDEventService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient': 140,
+        '__ZN17IOHIDEventService5closeEP9IOServicej': 88,
+        '__ZN28AppleEmbeddedHIDEventService11handleStartEP9IOService': 168,
+        '__ZN17IOHIDEventService10handleStopEP9IOService': 169,
+        '__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj': 198,
+        '__ZN17IOHIDEventService9copyEventEjP10IOHIDEventj': 201,
+        '__ZN28AppleEmbeddedHIDEventService31dispatchAmbientLightSensorEventEyjjjjjj': 223,
+    }
+    for name in sorted({n for n, _, k in sensors_syms if k == 1 and ('17IOHIDEventService' in n or '28AppleEmbeddedHIDEventService' in n or '10IOHIDEvent' in n)} - set(hid_bindings)):
+        if name in als_slot_of:
+            slot = als_slot_of[name]
+        elif name in ALS_SUPER_SLOTS:
+            slot = ALS_SUPER_SLOTS[name]
+        else:
+            matches = als_by_div.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: unique original AppleEmbeddedHIDEventService slot')
+            slot = matches[0]
+        hid_bindings[name] = als_slots[slot][0] + als_slide
+
+    HID_DATA = {
+        '__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice',
+        '__ZN28AppleEmbeddedHIDEventService10gMetaClassE', '__ZTV28AppleEmbeddedHIDEventService',
+    }
     hid_text, hid_addrs = '.text\n.p2align 2\n', ''
     for name, va in sorted(hid_bindings.items()):
         if name in HID_DATA:

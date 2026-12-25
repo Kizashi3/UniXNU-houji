@@ -230,6 +230,7 @@ struct Audio {
     bool micReady = false, micRunning = false;
     uint32_t capInFlight = 0;
     uint64_t capAsked = 0, capDone = 0, capFirst = 0, capStopAsked = 0, capWriteFrame = 0;
+    int32_t capSessionPeak = 0;
 };
 
 Audio gAudio;
@@ -976,6 +977,7 @@ void startInput() {
     const uint64_t nowF = framesNow();
     gAudio.capWriteFrame = nowF > kPeriodFrames ? nowF - kPeriodFrames : 0;
     gAudio.capFirst = gAudio.capDone;
+    gAudio.capSessionPeak = 0;
     gAudio.capInFlight = 0;
     gAudio.micRunning = true;
     while (gAudio.capInFlight < kCapSlots) {
@@ -990,8 +992,9 @@ void stopInput() {
     gAudio.micRunning = false;
     __atomic_and_fetch(&gAudio.ctl->state, ~HoujiAudioInputRunning, __ATOMIC_ACQ_REL);
     micGraphsCmd(AR_OP_GRAPH_STOP);
-    IOLog("HOUJI-MIC: input stopped (asked=%llu done=%llu peak=%d)\n",
-          (unsigned long long)gAudio.capAsked, (unsigned long long)gAudio.capDone, houji_mic_capture[5]);
+    IOLog("HOUJI-MIC: input stopped (asked=%llu done=%llu sessPeak=%d maxPeak=%d)\n",
+          (unsigned long long)gAudio.capAsked, (unsigned long long)gAudio.capDone,
+          gAudio.capSessionPeak, houji_mic_capture[5]);
 }
 
 bool micBringUp() {
@@ -1097,62 +1100,70 @@ bool micBringUp() {
     IOLog("HOUJI-MIC: SWRM ver=0x%08x slaves=0x%x dev=%u devId=0x%04x\n",
           swrVer, slaves, dev, houji_mic_stats[9]);
 
-    /* WCD939x codec init (verified against Xiaomi 14 wcd939x_init_reg) + AMIC1 -> ADC1 -> DP1 ch 1. */
+    /* WCD939x codec init + Micbias1/3/4 + AMIC1 -> ADC1 + Slave DP1 prep (table-driven for __TEXT_EXEC headroom). */
     houji_mic_capture[0] = 1;
-    bool ok = swrUpdate(gAudio.wcdDev, 0x3103u, 0x0eu, 0x0eu) && swrUpdate(gAudio.wcdDev, 0x3103u, 0x80u, 0x80u);
-    IOSleep(1);
-    ok = ok && swrUpdate(gAudio.wcdDev, 0x3103u, 0x40u, 0x40u);
-    IOSleep(1);
-    ok = ok && swrUpdate(gAudio.wcdDev, 0x312au, 0x10u, 0u) && swrUpdate(gAudio.wcdDev, 0x3029u, 0xf0u, 0x80u) &&
-         swrUpdate(gAudio.wcdDev, 0x3001u, 0x80u, 0x80u) && swrUpdate(gAudio.wcdDev, 0x3001u, 0x40u, 0x40u);
-    IOSleep(10);
-    ok = ok && swrUpdate(gAudio.wcdDev, 0x3001u, 0x40u, 0u) && swrUpdate(gAudio.wcdDev, 0x345bu, 0x02u, 0x02u) &&
-         swrUpdate(gAudio.wcdDev, 0x31e1u, 0xffu, 0x14u) && swrUpdate(gAudio.wcdDev, 0x31dfu, 0x1fu, 0x08u);
-    static const uint8_t fb[5] = { 0x55, 0x44, 0x11, 0, 0 };
-    for (unsigned i = 0; i < 5 && ok; ++i) ok = swrWrite(gAudio.wcdDev, (uint16_t)(0x34d0u + i), fb[i]);
-    for (uint16_t r : (const uint16_t[]){ 0x306bu, 0x306eu, 0x3071u, 0x3074u }) ok = ok && swrUpdate(gAudio.wcdDev, r, 0xe0u, 0xe0u);
-    ok = ok && swrUpdate(gAudio.wcdDev, 0x308fu, 0x01u, 0u);
-    if (!ok) { houji_mic_capture[0] = -1; return false; }
-
-    /* Micbias 1 (0x3022) & Micbias 3 (0x3025) at 2.75V + ON; ADC1 (0x300c) AMIC1 gain 18 + ADC clocks. */
-    houji_mic_capture[0] = 2;
-    ok = swrUpdate(gAudio.wcdDev, 0x3022u, 0x3fu, 0x23u) && swrUpdate(gAudio.wcdDev, 0x3022u, 0xc0u, 0x40u) &&
-         swrUpdate(gAudio.wcdDev, 0x3025u, 0x3fu, 0x23u) && swrUpdate(gAudio.wcdDev, 0x3025u, 0xc0u, 0x40u) &&
-         swrUpdate(gAudio.wcdDev, 0x3409u, 0xf0u, 0xf0u) && swrUpdate(gAudio.wcdDev, 0x3408u, 0x18u, 0x18u) &&
-         swrUpdate(gAudio.wcdDev, 0x3417u, 0x01u, 0x01u) && swrUpdate(gAudio.wcdDev, 0x3457u, 0x03u, 0x02u) &&
-         swrUpdate(gAudio.wcdDev, 0x300cu, 0x20u, 0x20u) && swrUpdate(gAudio.wcdDev, 0x3410u, 0x0fu, 0x03u) &&
-         swrUpdate(gAudio.wcdDev, 0x3409u, 0x10u, 0x10u) && swrUpdate(gAudio.wcdDev, 0x300cu, 0x20u, 0u) &&
-         swrUpdate(gAudio.wcdDev, 0x300cu, 0x1fu, 18u);
+    struct RegOp { uint16_t reg; uint8_t mask; uint8_t val; };
+    static const RegOp kWcdOps[] = {
+        { 0x3103u, 0x0eu, 0x0eu }, { 0x3103u, 0x80u, 0x80u }, { 0u, 0u, 1u }, { 0x3103u, 0x40u, 0x40u }, { 0u, 0u, 1u },
+        { 0x312au, 0x10u, 0x00u }, { 0x3029u, 0xf0u, 0x80u }, { 0x3001u, 0x80u, 0x80u }, { 0x3001u, 0x40u, 0x40u }, { 0u, 0u, 10u },
+        { 0x3001u, 0x40u, 0x00u }, { 0x345bu, 0x02u, 0x02u }, { 0x31e1u, 0xffu, 0x14u }, { 0x31dfu, 0x1fu, 0x08u },
+        { 0x34d0u, 0xffu, 0x55u }, { 0x34d1u, 0xffu, 0x44u }, { 0x34d2u, 0xffu, 0x11u }, { 0x34d3u, 0xffu, 0x00u }, { 0x34d4u, 0xffu, 0x00u },
+        { 0x306bu, 0xe0u, 0xe0u }, { 0x306eu, 0xe0u, 0xe0u }, { 0x3071u, 0xe0u, 0xe0u }, { 0x3074u, 0xe0u, 0xe0u }, { 0x308fu, 0x01u, 0x00u },
+        { 0x306cu, 0x07u, 0x01u }, { 0x306fu, 0x07u, 0x01u }, { 0x3072u, 0x07u, 0x01u }, { 0x3075u, 0x07u, 0x01u },
+        { 0x3409u, 0xf0u, 0xf0u }, { 0x3408u, 0x18u, 0x18u }, { 0x3417u, 0x01u, 0x01u },
+        { 0x3022u, 0x3fu, 0x23u }, { 0x3022u, 0xc0u, 0x40u },
+        { 0x3025u, 0x3fu, 0x23u }, { 0x3025u, 0xc0u, 0x40u },
+        { 0x3026u, 0x3fu, 0x23u }, { 0x3026u, 0xc0u, 0x40u },
+        { 0u, 0u, 5u },
+        { 0x3405u, 0xffu, 0x00u }, { 0x345au, 0x0fu, 0x0fu }, { 0x3127u, 0x3fu, 0x11u },
+        { 0x3457u, 0x03u, 0x02u }, { 0x300fu, 0x40u, 0x40u }, { 0x3410u, 0x0fu, 0x03u },
+        { 0x3409u, 0x10u, 0x10u }, { 0x300fu, 0x40u, 0x00u }, { 0x300eu, 0x1fu, 18u },
+        { 0x0102u, 0xffu, 0x00u }, { 0x0103u, 0xffu, 0x00u }, { 0x0105u, 0xffu, 0x01u },
+    };
+    bool ok = true;
+    for (const auto &op : kWcdOps) {
+        if (!op.reg) { IOSleep(op.val); continue; }
+        ok = ok && (op.mask == 0xffu ? swrWrite(gAudio.wcdDev, op.reg, op.val) : swrUpdate(gAudio.wcdDev, op.reg, op.mask, op.val));
+    }
     if (!ok) { houji_mic_capture[0] = -2; return false; }
 
-    /* Slave DP1 (ADC1/ADC2), channel 1 (0x01 = ADC1), both banks -> Master DP2 (0x1224) channel 1 (0x01 = SWRM_TX2_CH1). */
     houji_mic_capture[0] = 3;
+    static const uint8_t kDpOff[7] = { 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x28u, 0x20u };
+    static const uint8_t kDpVal[7] = { 1u,    0u,    0u,    0u,    0x0fu, 1u,    0x01u };
     for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u) {
-        ok = swrWrite(gAudio.wcdDev, (uint16_t)(0x122u + bank), 1u) &&
-             swrWrite(gAudio.wcdDev, (uint16_t)(0x123u + bank), 0u) &&
-             swrWrite(gAudio.wcdDev, (uint16_t)(0x124u + bank), 0u) &&
-             swrWrite(gAudio.wcdDev, (uint16_t)(0x125u + bank), 0u) &&
-             swrWrite(gAudio.wcdDev, (uint16_t)(0x126u + bank), 0xffu) &&
-             swrWrite(gAudio.wcdDev, (uint16_t)(0x128u + bank), 2u);
+        for (unsigned j = 0; j < 7u && ok; ++j)
+            ok = swrWrite(gAudio.wcdDev, (uint16_t)(0x100u + kDpOff[j] + bank), kDpVal[j]);
     }
-    ok = ok && swrWrite(gAudio.wcdDev, 0x102u, 0u) && swrWrite(gAudio.wcdDev, 0x103u, 0u) && swrWrite(gAudio.wcdDev, 0x105u, 0x01u);
-    for (uint16_t bank = 0; bank <= 0x10u && ok; bank += 0x10u) ok = swrWrite(gAudio.wcdDev, (uint16_t)(0x120u + bank), 0x01u);
     if (!ok) { houji_mic_capture[0] = -3; return false; }
 
+    /* Master DP2 (ch_mask=0x01, lane=1, H=0..15) + atomic SoundWire bank switch. */
+    wr32(m, 0x122cu, 0u);
     for (uint32_t bank = 0; bank < 2u; ++bank) {
-        wr32(m, 0x1224u + 0x40u * bank, 0x01u | (0x02u << 24));
+        wr32(m, 0x1224u + 0x40u * bank, 0x01u | (0x01u << 24));
         wr32(m, 0x1228u + 0x40u * bank, 0x01u);
         wr32(m, 0x1234u + 0x40u * bank, 0xf0u);
     }
-    wr32(m, 0x122cu, 0u);
+    const uint32_t curBank = rd32(m, 0x104Cu) & 1u, nextBank = curBank ^ 1u;
+    wr32(m, 0x101Cu + 0x40u * nextBank, 0x0fu);
+    wr32(m, 0x5020u, swrPack(0x0fu, 0xFu, 0xFu, nextBank ? 0x70u : 0x60u));
+    IOSleep(15);
+    const uint32_t newBank = rd32(m, 0x104Cu) & 1u;
+    uint8_t rb[6] = {};
+    const uint16_t rbAddr[6] = { 0x300eu, 0x300fu, 0x3127u, 0x3410u, (uint16_t)(0x120u + (newBank ? 0x10u : 0u)), (uint16_t)(0x128u + (newBank ? 0x10u : 0u)) };
+    for (unsigned i = 0; i < 6u; ++i) swrRead(gAudio.wcdDev, rbAddr[i], &rb[i]);
+    IOLog("HOUJI-MIC: SWR bank %u->%u r=%02x,%02x,%02x,%02x,%02x,%02x m=0x%08x\n",
+          curBank, newBank, rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rd32(m, 0x1224u + 0x40u * newBank));
 
-    /* TX-Macro DEC0: SWR_MIC (smic=5 = SWR_MIC4 on SM8650), 48 kHz, 150 Hz HPF, clock on, muted until settled. */
+    /* TX-Macro DEC0: SWR_MIC, 48 kHz, 150 Hz HPF, HPF zero-gate release (0x418), +6 dB vol (0x40c). */
     houji_mic_capture[0] = 4;
     wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xfu) | (gAudio.micSmic & 0xfu));
     wr32(tx, 0x104u, (rd32(tx, 0x104u) & ~3u) | 1u);
     wr32(tx, 0x404u, (rd32(tx, 0x404u) & ~((3u << 5) | (3u << 1))) | (2u << 5));
-    wr32(tx, 0x400u, (rd32(tx, 0x400u) & ~0x3fu) | 4u | 0x10u);
-    wr32(tx, 0x400u, rd32(tx, 0x400u) | 0x20u);
+    wr32(tx, 0x400u, (rd32(tx, 0x400u) & ~0x3fu) | 0x34u);
+    wr32(tx, 0x418u, (rd32(tx, 0x418u) & ~3u) | 2u);
+    wr32(tx, 0x418u, (rd32(tx, 0x418u) & ~3u) | 1u);
+    IOSleep(6);
+    wr32(tx, 0x40cu, 0x06u);
 
     /* Open & configure AudioReach capture graphs (CODEC_DMA_TX3, 48 kHz mono 16-bit PCM). */
     houji_mic_capture[0] = 5;
@@ -1165,44 +1176,69 @@ bool micBringUp() {
     if (!micGraphsCmd(AR_OP_GRAPH_PREPARE) || !micGraphsCmd(AR_OP_GRAPH_START)) { houji_mic_capture[0] = -10; return false; }
 
     IOSleep(300);
-    wr32(tx, 0x400u, rd32(tx, 0x400u) & ~0x10u);  /* unmute after analog settle */
+    wr32(tx, 0x400u, rd32(tx, 0x400u) & ~0x10u);
 
-    /* 500 ms (50 periods) boot self-test capture to verify live non-zero WCD939x PCM signal. */
+    /* Boot self-test + automatic SWR_MIC channel probe (if default smic is silent after settle). */
     houji_mic_capture[0] = 6;
     uint64_t sum = 0, samples = 0;
     int32_t peak = 0, nonzero = 0;
-    uint32_t asked = 0, back = 0;
-    auto askTest = [&](uint32_t n) {
-        const uint32_t slot = n % kCapSlots;
-        if (sendGpr(b, ar_read(b, sizeof b, kPort, n, gAudio.dspAddr + kCapOffset + (uint64_t)slot * kSlotStride, gAudio.handle, kCapBytes)))
+    uint32_t back = 0, tok = 0;
+    static const uint32_t kCands[9] = { 0u, 1u, 5u, 2u, 6u, 3u, 4u, 7u, 8u };
+    uint32_t bestSmic = gAudio.micSmic;
+    int32_t bestPeak = -1, bestNz = 0;
+    uint64_t bestSum = 0, bestSmp = 0;
+    for (unsigned ci = 0; ci < 9u; ++ci) {
+        const uint32_t c = (ci == 0u) ? gAudio.micSmic : kCands[ci];
+        if (ci > 0u && c == gAudio.micSmic) continue;
+        if (ci > 0u) wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xfu) | (c & 0xfu));
+        const uint32_t drainN = (ci == 0u) ? 15u : 6u, measN = (ci == 0u) ? 25u : 10u, total = drainN + measN;
+        uint32_t asked = 0, got = 0;
+        int32_t cp = 0, cnz = 0;
+        uint64_t csum = 0, csmp = 0;
+        while (asked < kCapSlots && asked < total) {
+            const uint32_t slot = asked % kCapSlots;
+            if (!sendGpr(b, ar_read(b, sizeof b, kPort, tok + asked, gAudio.dspAddr + kCapOffset + (uint64_t)slot * kSlotStride, gAudio.handle, kCapBytes))) break;
             asked++;
-    };
-    for (uint32_t n = 0; n < kCapSlots; ++n) askTest(n);
-    while (back < 50u) {
-        ArAnswer a;
-        if (!nextAnswer(a, 1000u)) { houji_mic_capture[0] = -12; break; }
-        if (a.opcode == AR_OP_READ_DONE) {
-            houji_mic_capture[1] = (int32_t)a.status;
-            const uint64_t rel = a.address >= (gAudio.dspAddr + kCapOffset) ? (a.address - (gAudio.dspAddr + kCapOffset)) : 0;
-            const uint32_t slot = (uint32_t)(rel / kSlotStride) % kCapSlots;
-            const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + (uint64_t)slot * kSlotStride);
-            const uint32_t count = (a.data_bytes ? a.data_bytes : kCapBytes) / 2u;
-            for (uint32_t i = 0; i < count && i < kPeriodFrames; ++i) {
-                const int32_t v = p[i] < 0 ? -p[i] : p[i];
-                sum += (uint32_t)v;
-                samples++;
-                if (v > peak) peak = v;
-                if (v) nonzero++;
-            }
-            back++;
-            houji_mic_capture[3] = (int32_t)back;
-            houji_mic_capture[4] += (int32_t)a.data_bytes;
-            houji_mic_capture[5] = peak;
-            houji_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
-            houji_mic_capture[7] = nonzero;
-            if (asked < 50u) askTest(asked);
         }
+        while (got < total) {
+            ArAnswer a;
+            if (!nextAnswer(a, 1000u)) { houji_mic_capture[0] = -12; break; }
+            if (a.opcode == AR_OP_READ_DONE) {
+                houji_mic_capture[1] = (int32_t)a.status;
+                if (got >= drainN) {
+                    const uint64_t rel = a.address >= (gAudio.dspAddr + kCapOffset) ? (a.address - (gAudio.dspAddr + kCapOffset)) : 0;
+                    const uint32_t slot = (uint32_t)(rel / kSlotStride) % kCapSlots;
+                    const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + (uint64_t)slot * kSlotStride);
+                    const uint32_t count = (a.data_bytes ? a.data_bytes : kCapBytes) / 2u;
+                    for (uint32_t i = 0; i < count && i < kPeriodFrames; ++i) {
+                        const int32_t v = p[i] < 0 ? -p[i] : p[i];
+                        csum += (uint32_t)v; csmp++;
+                        if (v > cp) cp = v;
+                        if (v) cnz++;
+                    }
+                }
+                got++;
+                houji_mic_capture[4] += (int32_t)a.data_bytes;
+                if (asked < total) {
+                    const uint32_t slot = asked % kCapSlots;
+                    if (sendGpr(b, ar_read(b, sizeof b, kPort, tok + asked, gAudio.dspAddr + kCapOffset + (uint64_t)slot * kSlotStride, gAudio.handle, kCapBytes)))
+                        asked++;
+                }
+            }
+        }
+        tok += total + 16u;
+        if (ci == 0u) back = got;
+        else IOLog("HOUJI-MIC: probe smic=%u pk=%d nz=%d\n", c, cp, cnz);
+        if (cp > bestPeak) { bestPeak = cp; bestNz = cnz; bestSum = csum; bestSmp = csmp; bestSmic = c; }
+        if (bestPeak >= 15 || got < total) break;
     }
+    gAudio.micSmic = bestSmic;
+    wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xfu) | (gAudio.micSmic & 0xfu));
+    peak = bestPeak > 0 ? bestPeak : 0; nonzero = bestNz; sum = bestSum; samples = bestSmp;
+    houji_mic_capture[3] = (int32_t)back;
+    houji_mic_capture[5] = peak;
+    houji_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
+    houji_mic_capture[7] = nonzero;
     micGraphsCmd(AR_OP_GRAPH_STOP);
     houji_mic_stats[15] = (int32_t)(nowMs() - t0);
     if (back >= 40u) {
@@ -1250,10 +1286,16 @@ void handle(const ArAnswer &a) {
                 const int32_t av = s < 0 ? -s : s;
                 if (av > pk) pk = av;
             }
+            if (pk > gAudio.capSessionPeak) gAudio.capSessionPeak = pk;
             if (pk > houji_mic_capture[5]) houji_mic_capture[5] = pk;
             gAudio.capWriteFrame = wf;
             __atomic_store_n(&gAudio.ctl->in_written, wf, __ATOMIC_RELEASE);
-            gAudio.ctl->in_frames = (gAudio.capDone - gAudio.capFirst) * kPeriodFrames;
+            const uint64_t sessPeriods = gAudio.capDone - gAudio.capFirst;
+            gAudio.ctl->in_frames = sessPeriods * kPeriodFrames;
+            if (sessPeriods == 50u || (sessPeriods > 0u && (sessPeriods % 200u) == 0u)) {
+                IOLog("HOUJI-MIC: cap periods=%llu wf=%llu pk=%d sessPeak=%d\n",
+                      (unsigned long long)sessPeriods, (unsigned long long)wf, pk, gAudio.capSessionPeak);
+            }
             while (gAudio.capInFlight < kCapSlots && submitCap(gAudio.capAsked)) {}
         }
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
@@ -1266,15 +1308,6 @@ void serve(uint32_t ms) {
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
-            if (want & HoujiAudioOutputRunning) {
-                gAudio.stopAsked = 0;
-                if (!gAudio.running) startOutput();
-            } else if (gAudio.running && !gAudio.stopAsked) {
-                gAudio.stopAsked = nowMs();
-            } else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {
-                gAudio.stopAsked = 0;
-                stopOutput();
-            }
             if (want & HoujiAudioInputRunning) {
                 gAudio.capStopAsked = 0;
                 if (!gAudio.micRunning && gAudio.micReady) startInput();
@@ -1284,9 +1317,18 @@ void serve(uint32_t ms) {
                 gAudio.capStopAsked = 0;
                 stopInput();
             }
+            if (want & HoujiAudioOutputRunning) {
+                gAudio.stopAsked = 0;
+                if (!gAudio.running) startOutput();
+            } else if (gAudio.running && !gAudio.stopAsked) {
+                gAudio.stopAsked = nowMs();
+            } else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {
+                gAudio.stopAsked = 0;
+                stopOutput();
+            }
         }
         ArAnswer a;
-        if (nextAnswer(a, (gAudio.running || gAudio.micRunning) ? 100u : 1000u)) handle(a);
+        if (nextAnswer(a, 50u)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }

@@ -692,7 +692,10 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     if (message == CBG_PDS_SET_SERVICE_STATE) {
       uint32_t vlen = 0;
       const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
+      const uint8_t prev = bb_gps.service_enabled;
       if (v && vlen >= 1u) bb_gps.service_enabled = v[0] ? 1u : 0u;
+      if (bb_gps.service_enabled != prev)
+        printf("COACHZ gps: PDS setServiceState %u -> %u\n", prev, bb_gps.service_enabled);
       const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (n) bb_push(channel, bb_out, n);
       if (!bb_gps.service_enabled && bb_gps.loc_started) stop_loc();
@@ -715,9 +718,13 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
       const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
       if (v && vlen >= 10u) {
         bb_gps.op_mode = v[0];
-        uint32_t iv_s = cbg_rd32(v + 2);
-        bb_gps.interval_ms = iv_s ? (iv_s * 1000u) : 1000u;
-        bb_gps.accuracy_m = cbg_rd32(v + 6);
+        const uint32_t iv_off = (vlen >= 12u) ? 4u : 2u;
+        const uint32_t ac_off = (vlen >= 12u) ? 8u : 6u;
+        uint32_t iv_s = cbg_rd32(v + iv_off);
+        bb_gps.interval_ms = (iv_s && iv_s <= 60u) ? (iv_s * 1000u) : 1000u;
+        bb_gps.accuracy_m = cbg_rd32(v + ac_off);
+        printf("COACHZ gps: PDS setDefaultTracking mode=%u iv=%ums acc=%um vlen=%u\n",
+               bb_gps.op_mode, bb_gps.interval_ms, bb_gps.accuracy_m, vlen);
       }
       const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (n) bb_push(channel, bb_out, n);
@@ -737,13 +744,28 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
       emit_service_state_ind();
       return 1;
     }
+    if (message == CBG_PDS_GET_AUTO_TRACKING_STATE) {
+      uint8_t tlvs[8];
+      uint8_t val[1] = { bb_gps.tracking };
+      const uint32_t t = cbg_put_tlv(tlvs, sizeof tlvs, 0x01u, val, 1u);
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, tlvs, t, bb_out, sizeof bb_out);
+      if (n) bb_push(channel, bb_out, n);
+      return 1;
+    }
     if (message == CBG_PDS_SET_AUTO_TRACKING_STATE) {
       uint32_t vlen = 0;
       const uint8_t *v = cbg_find_tlv(sdu, r.len, 0x01u, &vlen);
       const uint8_t want = (v && vlen >= 1u) ? (v[0] ? 1u : 0u) : 0u;
+      printf("COACHZ gps: PDS setAutoTracking=%u (en=%u track=%u loc=%u)\n",
+             want, bb_gps.service_enabled, bb_gps.tracking, bb_gps.loc_started);
       const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (n) bb_push(channel, bb_out, n);
-      if (want) start_loc(); else stop_loc();
+      if (want) {
+        bb_gps.service_enabled = 1u;
+        start_loc();
+      } else {
+        stop_loc();
+      }
       emit_service_state_ind();
       return 1;
     }

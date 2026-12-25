@@ -1,0 +1,22 @@
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -13,6 +13,7 @@
+     SubmitMaxBuffers=(uint32_t)NativeAdrenoSubmitMaxBuffers,SubmitMaxIbBytes=0xfffffu*4u,
+     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
+ extern "C" {volatile uint32_t native_adreno_coherence[8];}
++extern "C" void native_adreno_invalidate_ubwc_companion_for_anchor(uint64_t) __attribute__((weak));
+ /* IBs per submission: [0] submissions, [1] IBs, [2] the most in one, [3] submissions with more than 16 (one frame was several before). */
+ extern "C" {volatile uint32_t native_adreno_submit_ibs[4];}
+ /* The submission (1-based count) at which the write-combine audit found a dirty IB line or failed; 0 = never. */
+@@ -1997,6 +1998,11 @@
+ 
+ void NativeAdrenoSubmit::recordSurfaceWrites(const NativeAdrenoWriteTarget *writes,uint8_t count,bool complete)
+ {
++    if(&native_adreno_invalidate_ubwc_companion_for_anchor) {
++        for(uint8_t i=0;i<count;++i) {
++            if(writes[i].first_pa)native_adreno_invalidate_ubwc_companion_for_anchor(writes[i].first_pa);
++        }
++    }
+     if(!complete || global_imports_.hasPartialAlias()) {
+         bumpSurfaceGenOverflow();
+         return;

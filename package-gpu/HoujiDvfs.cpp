@@ -1,3 +1,4 @@
+extern "C" int houji_ssc_boot_ready(void) __attribute__((weak));
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Dynamic CPU (EPSS) + GPU (GMU HFI) DVFS and read-only TSENS v2 thermal cap for Xiaomi 14 (houji / SM8650).
 // Boot-args:
@@ -1225,7 +1226,8 @@ hotplugWorker(void *, wait_result_t)
 		if (blankSinceNs == 0ULL) {
 			blankSinceNs = tNow;
 		}
-		if (offlineMask == 0u && (tNow - blankSinceNs) >= 3000000000ULL && failCount < 6u) {
+		const bool sscReady = (!&houji_ssc_boot_ready || houji_ssc_boot_ready() != 0 || tNow >= 120000000000ULL);
+		if (offlineMask == 0u && sscReady && (tNow - blankSinceNs) >= 3000000000ULL && failCount < 6u) {
 			for (unsigned id = 1u; id < kDomains; ++id) {
 				if (!gDom[id].bad && gDom[id].cur != 0u) {
 					(void)vote(id, 0u);

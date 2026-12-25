@@ -16,6 +16,10 @@ extern "C" {
 #include "HoujiPersistExt4.h"
 #include "audio/HoujiSmmuBypass.h"
 void houji_ssc_requery_suids(void) __attribute__((weak));
+int houji_ssc_query_next_missing(int start_idx) __attribute__((weak));
+void houji_ssc_resubscribe_silent(void) __attribute__((weak));
+void houji_ssc_log_status(const char *tag) __attribute__((weak));
+void houji_sensors_log_status(void) __attribute__((weak));
 }
 
 extern "C" boolean_t pmap_valid_page(ppnum_t page);
@@ -447,6 +451,19 @@ uint32_t packPaddedSlice(uint8_t *dst, uint32_t cap, uint32_t pos,
     return pos;
 }
 
+__attribute__((noinline)) void copySliceStr(const Slice &s, char *dst, size_t cap) {
+    uint32_t n = (s.p && s.len < cap - 1u) ? s.len : (s.p ? (uint32_t)(cap - 1u) : 0u);
+    if (n) memcpy(dst, s.p, n);
+    dst[n] = 0;
+}
+
+__attribute__((noinline)) OpenFile *getOpenFd(const Slice &s, uint32_t minLen) {
+    if (s.len < minLen || !s.p) return nullptr;
+    uint32_t fd = rd32(s.p);
+    if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return nullptr;
+    return &gRpc.files[fd - 1u];
+}
+
 /* Handle one reverse-RPC call from ADSP sensorspd (apps_remotectl handle=0, apps_std handle=0x100). */
 int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
                            const uint8_t *inRaw, uint32_t inRawLen,
@@ -469,7 +486,6 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
             char uri[128];
             uint32_t ulen = in[1].len < sizeof(uri) - 1u ? in[1].len : sizeof(uri) - 1u;
             memcpy(uri, in[1].p, ulen); uri[ulen] = 0;
-            IOLog("HOUJI FASTRPC: remotectl_open('%s')\n", uri);
             uint32_t outScalars[2] = { 0, 0 };
             if (findSub(uri, "apps_std")) {
                 outScalars[0] = 0x100u; /* apps_std handle */
@@ -499,47 +515,26 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
      *   29=mkdir, 30=rmdir, 31=stat */
     if (handle == 0x100u) {
         switch (method) {
-        case 0u: { /* apps_std_fopen(name, mode, &sout) */
-            if (got < 3u) return -1;
-            char name[256] = {}, mode[16] = {};
-            uint32_t nlen = in[1].len < sizeof(name) - 1u ? in[1].len : sizeof(name) - 1u;
-            uint32_t mlen = in[2].len < sizeof(mode) - 1u ? in[2].len : sizeof(mode) - 1u;
-            if (nlen && in[1].p) memcpy(name, in[1].p, nlen);
-            if (mlen && in[2].p) memcpy(mode, in[2].p, mlen);
+        case 0u:
+        case 19u: { /* fopen(name, mode) / fopen_with_env(env, delim, name, mode) */
+            const uint32_t idx = (method == 19u) ? 3u : 1u;
+            if (got <= idx) return -1;
+            char name[256];
+            copySliceStr(in[idx], name, sizeof name);
             uint32_t fd = 0;
-            int rc = openPersistFile(name, &fd);
-            if (rc != 0) return 0x20u; /* AEE_ENOSUCHFILE */
+            if (openPersistFile(name, &fd) != 0) return 0x20u;
             *outLen = packPaddedSlice(outRaw, outCap, 0, &fd, 4u, outReq[0]);
             return 0;
         }
-        case 19u: { /* apps_std_fopen_with_env(envname, delim, name, mode, &sout) */
-            if (got < 5u) return -1;
-            char env[64] = {}, name[256] = {}, mode[16] = {};
-            uint32_t elen = in[1].len < sizeof(env) - 1u ? in[1].len : sizeof(env) - 1u;
-            uint32_t nlen = in[3].len < sizeof(name) - 1u ? in[3].len : sizeof(name) - 1u;
-            uint32_t mlen = in[4].len < sizeof(mode) - 1u ? in[4].len : sizeof(mode) - 1u;
-            if (elen && in[1].p) memcpy(env, in[1].p, elen);
-            if (nlen && in[3].p) memcpy(name, in[3].p, nlen);
-            if (mlen && in[4].p) memcpy(mode, in[4].p, mlen);
-            uint32_t fd = 0;
-            int rc = openPersistFile(name, &fd);
-            if (rc != 0) return 0x20u; /* AEE_ENOSUCHFILE */
-            *outLen = packPaddedSlice(outRaw, outCap, 0, &fd, 4u, outReq[0]);
-            return 0;
-        }
-        case 3u: { /* apps_std_fclose(sin) */
-            if (got >= 1u && in[0].len >= 4u) {
-                uint32_t fd = rd32(in[0].p);
-                if (fd >= 1u && fd <= kMaxFiles) gRpc.files[fd - 1u].used = false;
-            }
+        case 3u: {
+            if (got >= 1u) { if (OpenFile *f = getOpenFd(in[0], 4u)) f->used = false; }
             return 0;
         }
         case 4u: { /* apps_std_fread(sin, buf, len, &readlen, &eof) */
-            if (got < 1u || in[0].len < 8u) return -1;
-            uint32_t fd = rd32(in[0].p);
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 8u) : nullptr;
+            if (!fp) return -1;
             uint32_t want = rd32(in[0].p + 4u);
-            if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return -1;
-            OpenFile &f = gRpc.files[fd - 1u];
+            OpenFile &f = *fp;
             if (want > 49152u) want = 49152u;
             uint8_t *tmp = want ? static_cast<uint8_t *>(IOMallocData(want)) : nullptr;
             if (want && !tmp) return -1;
@@ -566,11 +561,10 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
             return 0;
         }
         case 20u: { /* apps_std_fgets(sin, buf, len, &eof) */
-            if (got < 1u || in[0].len < 8u) return -1;
-            uint32_t fd = rd32(in[0].p);
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 8u) : nullptr;
+            if (!fp) return -1;
             uint32_t want = rd32(in[0].p + 4u);
-            if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return -1;
-            OpenFile &f = gRpc.files[fd - 1u];
+            OpenFile &f = *fp;
             char line[512] = {};
             if (want > sizeof(line) - 1u) want = sizeof(line) - 1u;
             uint32_t gotBytes = 0;
@@ -600,49 +594,38 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
             *outLen = pos;
             return 0;
         }
-        case 8u: { /* apps_std_ftell(sin, &pos) */
-            if (got < 1u || in[0].len < 4u) return -1;
-            uint32_t fd = rd32(in[0].p);
-            if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return -1;
-            uint32_t p = gRpc.files[fd - 1u].pos;
-            *outLen = packPaddedSlice(outRaw, outCap, 0, &p, 4u, outReq[0]);
+        case 8u: {
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 4u) : nullptr;
+            if (!fp) return -1;
+            *outLen = packPaddedSlice(outRaw, outCap, 0, &fp->pos, 4u, outReq[0]);
             return 0;
         }
-        case 9u: { /* apps_std_fseek(sin, offset, whence) */
-            if (got < 1u || in[0].len < 12u) return -1;
-            uint32_t fd = rd32(in[0].p);
+        case 9u: {
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 12u) : nullptr;
+            if (!fp) return -1;
             int32_t off = (int32_t)rd32(in[0].p + 4u);
             uint32_t wh = rd32(in[0].p + 8u);
-            if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return -1;
-            OpenFile &f = gRpc.files[fd - 1u];
+            OpenFile &f = *fp;
             int64_t np = (wh == 0u) ? off : (wh == 1u ? (int64_t)f.pos + off : (int64_t)f.size + off);
             if (np < 0) np = 0;
             if (np > (int64_t)f.size) np = f.size;
             f.pos = (uint32_t)np;
             return 0;
         }
-        case 10u: { /* apps_std_flen(sin, &len) */
-            if (got < 1u || in[0].len < 4u) return -1;
-            uint32_t fd = rd32(in[0].p);
-            if (fd < 1u || fd > kMaxFiles || !gRpc.files[fd - 1u].used) return -1;
-            uint64_t sz = gRpc.files[fd - 1u].size;
+        case 10u: {
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 4u) : nullptr;
+            if (!fp) return -1;
+            uint64_t sz = fp->size;
             *outLen = packPaddedSlice(outRaw, outCap, 0, &sz, 8u, outReq[0]);
             return 0;
         }
-        case 11u: { /* apps_std_rewind */
-            if (got >= 1u && in[0].len >= 4u) {
-                uint32_t fd = rd32(in[0].p);
-                if (fd >= 1u && fd <= kMaxFiles && gRpc.files[fd - 1u].used) gRpc.files[fd - 1u].pos = 0;
-            }
+        case 11u: {
+            if (got >= 1u) { if (OpenFile *fp = getOpenFd(in[0], 4u)) fp->pos = 0; }
             return 0;
         }
-        case 12u: { /* apps_std_feof */
-            uint32_t eof = 1u;
-            if (got >= 1u && in[0].len >= 4u) {
-                uint32_t fd = rd32(in[0].p);
-                if (fd >= 1u && fd <= kMaxFiles && gRpc.files[fd - 1u].used)
-                    eof = (gRpc.files[fd - 1u].pos >= gRpc.files[fd - 1u].size) ? 1u : 0u;
-            }
+        case 12u: {
+            OpenFile *fp = (got >= 1u) ? getOpenFd(in[0], 4u) : nullptr;
+            uint32_t eof = (!fp || fp->pos >= fp->size) ? 1u : 0u;
             *outLen = packPaddedSlice(outRaw, outCap, 0, &eof, 4u, outReq[0]);
             return 0;
         }
@@ -689,7 +672,6 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
                     gRpc.dirs[i] = { true, st.ino, 0 };
                     uint64_t dh = (uint64_t)(i + 1u);
                     *outLen = packPaddedSlice(outRaw, outCap, 0, &dh, 8u, outReq[0]);
-                    IOLog("HOUJI FASTRPC: opendir('%s') -> dh=%u ino=%u\n", name, i + 1u, st.ino);
                     return 0;
                 }
             }
@@ -860,7 +842,7 @@ void fastrpcWorker(void *, wait_result_t) {
             break;
         }
         if (rc != 0) {
-            IOLog("HOUJI FASTRPC: next2 ended rc=%d\n", rc);
+            if (rc != -2147482112) IOLog("HOUJI FASTRPC: next2 ended rc=%d\n", rc);
             IOSleep(1000);
             prevCtx = 0; prevRet = 0; prevOutLen = 0;
             continue;
@@ -881,7 +863,37 @@ void fastrpcWorker(void *, wait_result_t) {
 
 } // namespace
 
+static void houji_ssc_watchdog_thread(void *, wait_result_t) {
+    for (int tick = 1; tick <= 30; ++tick) {
+        IOSleep(2000);
+        if (houji_ssc_query_next_missing) {
+            int next = 0;
+            while (next < 10) {
+                int hit = houji_ssc_query_next_missing(next);
+                if (hit < 0) break;
+                IOSleep(100);
+                next = hit + 1;
+            }
+        }
+        if (tick == 10 || tick == 16 || tick == 24) {
+            if (houji_ssc_resubscribe_silent) houji_ssc_resubscribe_silent();
+        }
+        if (tick == 8 || tick == 18 || tick == 28) {
+            if (houji_ssc_log_status) houji_ssc_log_status(tick == 8 ? "t16s" : (tick == 18 ? "t36s" : "t56s"));
+            if (houji_sensors_log_status) houji_sensors_log_status();
+        }
+    }
+    thread_terminate(current_thread());
+}
+
 extern "C" void houji_fastrpc_start(void) {
+    {
+        static uint32_t wdStarted = 0;
+        if (!__atomic_exchange_n(&wdStarted, 1u, __ATOMIC_ACQ_REL)) {
+            thread_t wd = nullptr;
+            if (kernel_thread_start(houji_ssc_watchdog_thread, nullptr, &wd) == KERN_SUCCESS) thread_deallocate(wd);
+        }
+    }
     uint32_t en = 1u;
     PE_parse_boot_argn("houji-fastrpc", &en, sizeof en);
     if (!en) return;

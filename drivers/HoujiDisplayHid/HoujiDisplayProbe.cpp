@@ -447,20 +447,7 @@ void native_legacy_display_late_probe(void) {
                     OSSafeReleaseNULL(data);
                     native_legacy_dt_attached = dtAttached;
                 }
-                if (phase == 3) {
-                    IOService *presenter = native_gop_presenter_create();
-                    bool presenterAttached = false;
-                    if (presenter && presenter->init() && (presenterAttached = presenter->attach(nub)) && presenter->start(nub)) {
-                        activeGOPPresenter = presenter;
-                        activeGOPNub = nub;
-                        nub = nullptr;
-                        nubAttached = false;
-                        nubStarted = false;
-                    } else {
-                        if (presenterAttached) presenter->detach(nub);
-                        OSSafeReleaseNULL(presenter);
-                    }
-                } else {
+                {
                     SInt32 score = 0;
                     native_legacy_probe_match = (phase != 4 || dtAttached) && display->probe(nub, &score) == display;
                     if (native_legacy_probe_match) attached = display->attach(nub);

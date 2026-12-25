@@ -238,6 +238,7 @@ Dpu10State gDpu{};
 UbwcEntry gUbwcEntries[kUbwcMaxEntries]{};
 uint64_t gScanoutSlotPa[kScanoutMaxSlots]{};
 uint32_t gUbwcEntryCount = 0;
+volatile uint32_t gUbwcCompCount = 0;
 IOLock *gUbwcLock = nullptr;
 volatile int32_t gUbwcMode = 0; // 0=off, 1=apps, 2=all (runtime RW via kern.unixnu_dpu_ubwc_scanout)
 bool gSysctlsRegistered = false;
@@ -740,6 +741,7 @@ bool ubwcStoreEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t to
         return false;
     bool ok = false;
     bool addedComp = false;
+    IOMemoryDescriptor *replacedComp = nullptr;
     IOLockLock(gUbwcLock);
     int emptyIdx = -1;
     bool matched = false;
@@ -759,6 +761,13 @@ bool ubwcStoreEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t to
             e.flagPitch == flagPitch && e.users != UINT32_MAX) {
             if (!e.compDesc) ++e.users;
             ok = true;
+        } else if (compDesc) {
+            // Re-promotion after rotation/reallocation: atomically replace stale companion for this anchor.
+            replacedComp = e.compDesc;
+            e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
+            if (!replacedComp) __atomic_fetch_add(&gUbwcCompCount, 1u, __ATOMIC_RELEASE);
+            addedComp = true;
+            ok = true;
         }
         break;
     }
@@ -766,11 +775,15 @@ bool ubwcStoreEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t to
         auto &e = gUbwcEntries[emptyIdx];
         e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
         ++gUbwcEntryCount;
-        addedComp = (compDesc != nullptr);
+        if (compDesc) {
+            __atomic_fetch_add(&gUbwcCompCount, 1u, __ATOMIC_RELEASE);
+            addedComp = true;
+        }
         ok = true;
     }
     IOLockUnlock(gUbwcLock);
     if (addedComp && compDesc) compDesc->retain();
+    if (replacedComp) replacedComp->release();
     return ok;
 }
 
@@ -873,30 +886,12 @@ uint32_t houji_dpu_ubwc_scanout_mode(void) {
 }
 
 void houji_dpu10_log_summary(bool includePipes) {
-    const uint32_t sw0 = &native_adreno_scanout_waits[0] ? __atomic_load_n(&native_adreno_scanout_waits[0], __ATOMIC_RELAXED) : 0u;
-    const uint32_t sw1 = &native_adreno_scanout_waits[0] ? __atomic_load_n(&native_adreno_scanout_waits[1], __ATOMIC_RELAXED) : 0u;
-    const uint32_t sw2 = &native_adreno_scanout_waits[0] ? __atomic_load_n(&native_adreno_scanout_waits[2], __ATOMIC_RELAXED) : 0u;
-    const uint32_t sw3 = &native_adreno_scanout_waits[0] ? __atomic_load_n(&native_adreno_scanout_waits[3], __ATOMIC_RELAXED) : 0u;
-    const uint32_t fcDelta = gDpu.fcStartValid ? (gDpu.lastIntfFc - gDpu.fcStart) : 0u;
-    IOLog("HOUJI-DPU10-DIAG: hw=0x%x dec=0x%x ubwc_ok=%d boot=%x/%x/%x reg=%x/%x/%x mode=%d bmode=%u busy=%llu swait=%u/%u/%u/%u vb=%d pp=%llu fc_d=%u polls=%llu(ctl=%llu,te=%llu) wr_vb=%u wr_lat=%u dt_vb_us=%u\n",
-          gDpu.mdssHwVer, gDpu.ubwcDecVer, gDpu.ubwcReady ? 1 : 0,
-          gDpu.bootUbwcStatic, gDpu.bootUbwcCtrl2, gDpu.bootUbwcPred,
-          gDpu.ubwcStatic, gDpu.ubwcCtrl2, gDpu.ubwcPred,
-          int(__atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED)), gDpu.busyMode,
-          (unsigned long long)__atomic_load_n(&gDpu.scanoutBusyHits, __ATOMIC_RELAXED),
-          sw0, sw1, sw2, sw3, gDpu.vblankAttached ? 1 : 0,
+    (void)includePipes;
+    IOLog("HOUJI-DPU10-DIAG: ubwc_ok=%d mode=%d vb=%d pp=%llu polls=%llu\n",
+          gDpu.ubwcReady ? 1 : 0, int(__atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED)),
+          gDpu.vblankAttached ? 1 : 0,
           (unsigned long long)__atomic_load_n(&gDpu.ppDoneIrqs, __ATOMIC_RELAXED),
-          fcDelta,
-          (unsigned long long)gDpu.pollCalls, (unsigned long long)gDpu.pollCtlBusy, (unsigned long long)gDpu.pollWaitTe,
-          gDpu.lastVbTearLine, gDpu.lastLatchTearLine, gDpu.lastLatchDeltaVbUs);
-    if (includePipes) {
-        for (unsigned i = 0; i < gDpu.pipeCount; ++i) {
-            const auto &p = gDpu.pipes[i];
-            IOLog("HOUJI-DPU10-PIPE[%u]: off=0x%x d=0x%x sz=0x%x img=0x%x sxy=0x%x osz=0x%x oxy=0x%x fmt=0x%x pat=0x%x op=0x%x fc=0x%x\n",
-                  i, p.off, p.delta, p.srcSize, p.srcImgSize, p.srcXy, p.outSize, p.outXy,
-                  p.srcFormat, p.unpackPat, p.opMode, p.fetchCfg);
-        }
-    }
+          (unsigned long long)gDpu.pollCalls);
 }
 
 void houji_dpu10_wait_idle(uint64_t maxUs) {
@@ -990,12 +985,38 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
         if (e.compDesc == companion_desc) {
             e = {};
             if (gUbwcEntryCount) --gUbwcEntryCount;
+            __atomic_fetch_sub(&gUbwcCompCount, 1u, __ATOMIC_RELEASE);
             found = true;
             break;
         }
     }
     IOLockUnlock(gUbwcLock);
     if (found) static_cast<IOMemoryDescriptor *>(companion_desc)->release();
+}
+
+void native_adreno_invalidate_ubwc_companion_for_anchor(uint64_t anchor_pa) {
+    if (!anchor_pa || !__atomic_load_n(&gUbwcCompCount, __ATOMIC_ACQUIRE) || !gUbwcLock) return;
+    IOMemoryDescriptor *oldComp = nullptr;
+    IOLockLock(gUbwcLock);
+    for (auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa && e.compDesc) {
+            oldComp = e.compDesc;
+            e = {};
+            if (gUbwcEntryCount) --gUbwcEntryCount;
+            __atomic_fetch_sub(&gUbwcCompCount, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    IOLockUnlock(gUbwcLock);
+    if (oldComp) {
+        oldComp->release();
+        static uint32_t sInvLogs = 0;
+        if (sInvLogs < 16u) {
+            ++sInvLogs;
+            IOLog("HOUJI-DPU10-UBWC: auto-cleared companion for linear anchor pa=0x%llx\n",
+                  (unsigned long long)anchor_pa);
+        }
+    }
 }
 
 bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,

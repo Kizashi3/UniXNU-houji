@@ -285,6 +285,17 @@ def firmware_source():
 
 
 def compile_command(record, source, destination, includes, cxx):
+    cold_oz = ['-Oz'] if source.name in (
+        'HoujiDvfs.cpp', 'HoujiThermalProbe.cpp', 'GpuPublish.cpp', 'GpuPower.cpp', 'GpuCommand.cpp',
+        'ShengGmu.c', 'ShengGmuCommandDb.c', 'ShengGmuVotes.c',
+        'AdrenoHfi.c', 'AdrenoHfiStartup.c', 'AdrenoHfiVotes.c', 'AdrenoFirmware.c',
+        'NativeAdrenoGmuContext.cpp', 'NativeAdrenoGmuMemory.cpp', 'NativeAdrenoCpInit.cpp',
+        'NativeAdrenoPwrup.cpp', 'NativeAdrenoPreempt.cpp', 'NativeAdrenoGpuContext.cpp',
+        'NativeAdrenoSmmuContext.cpp', 'NativeAdrenoPool.cpp', 'NativeAdrenoPublish.cpp',
+        'NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp', 'NativeAdrenoCpu.cpp',
+        'NativeAdrenoUserClient.cpp', 'NativeAdrenoVm.cpp', 'ArmSmmu4KLive.c', 'ArmSmmu4KProgram.c', 'ArmSmmu4K.c', 'ArmSmmu4KContext.c', 'ArmSmmu4KMmio.c', 'ArmSmmu4KTableMemory.c',
+        'AdrenoPM4.c', 'NativeAdrenoTimer.cpp', 'GpuKernelStubs.cpp', 'NativeAdrenoSubmit.cpp', 'NativeAdrenoRing.cpp', 'ArmSmmu4KStreams.c', 'ArmSmmu4KAudit.c', 'NativeAdrenoAccelerator.cpp',
+    ) else []
     arguments, command, index = record['arguments'], [], 0
     while index < len(arguments):
         value = arguments[index]
@@ -293,6 +304,8 @@ def compile_command(record, source, destination, includes, cxx):
         elif value == '-o':
             command.extend(['-o', str(destination)])
             index += 1
+        elif value.startswith('-O') and cold_oz:
+            pass
         elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
             index += 1
         elif not value.startswith('-W'):
@@ -302,18 +315,6 @@ def compile_command(record, source, destination, includes, cxx):
              '-Wno-missing-field-initializers', '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-format',
              '-Wno-deprecated-enum-enum-conversion', '-Wno-unknown-warning-option', '-Wno-unused-but-set-variable',
              '-Wno-implicit-fallthrough', '-Wno-shadow', '-Wno-unused-private-field', '-Wno-vla-cxx-extension', '-Wno-overloaded-virtual']
-    # HOUJI_COLD_OZ: size-optimize cold probe/DVFS/init units for __TEXT_EXEC headroom
-    cold_oz = ['-Oz'] if source.name in (
-        'HoujiDvfs.cpp', 'HoujiThermalProbe.cpp', 'GpuPublish.cpp', 'GpuPower.cpp', 'GpuCommand.cpp',
-        'ShengGmu.c', 'ShengGmuCommandDb.c', 'ShengGmuVotes.c',
-        'AdrenoHfi.c', 'AdrenoHfiStartup.c', 'AdrenoHfiVotes.c', 'AdrenoFirmware.c',
-        'NativeAdrenoGmuContext.cpp', 'NativeAdrenoGmuMemory.cpp', 'NativeAdrenoCpInit.cpp',
-        'NativeAdrenoPwrup.cpp', 'NativeAdrenoPreempt.cpp', 'NativeAdrenoGpuContext.cpp',
-        'NativeAdrenoSmmuContext.cpp', 'NativeAdrenoPool.cpp', 'NativeAdrenoPublish.cpp',
-        'NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp', 'NativeAdrenoCpu.cpp',
-        'NativeAdrenoUserClient.cpp', 'NativeAdrenoVm.cpp', 'ArmSmmu4KLive.c', 'ArmSmmu4KProgram.c',
-        'AdrenoPM4.c', 'NativeAdrenoTimer.cpp', 'GpuKernelStubs.cpp', 'NativeAdrenoSubmit.cpp', 'NativeAdrenoRing.cpp', 'ArmSmmu4KStreams.c', 'ArmSmmu4KAudit.c',
-    ) else []
     flags = [*cold_oz, '-Wall', '-Werror', *quiet, '-I', str(ROOT / '.cache/xnu-work/osfmk')]
     for include in includes:
         flags += ['-I', str(include)]

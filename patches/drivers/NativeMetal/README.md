@@ -15,5 +15,6 @@ These patches apply in sorted order on top of upstream [`UniXNU/NativeMetal`](ht
    - Adreno 750 `2x`/`4x MSAA` `TILE6_2` GMEM framebuffer fetch + HW-VSC path (eliminates SYSMEM fallback in MapKit/VectorKit);
    - Expanded compact FB-GMEM tile limit (`16 -> 32`), high-bpp wide LUT UBWC 4.0 promotion, non-compositor multi-render-pass CB coalescing guard, adaptive sticky Ring 0 in-flight backpressure, and heavy `*PosterExtension` 30 Hz cooperative pacing;
    - Fat LTO (`lto = "fat"`) release configuration.
+6. `0006-houji-rotation-ubwc-fix.patch` — Landscape rotation, fullscreen game, and wallpaper blur UBWC 4.0 companion invalidation & dimension-mismatch fix (paired with `patches/drivers/Adreno740/houji-ubwc-anchor-invalidate.patch` and `patches/drivers/GopFramebuffer/houji-z2-ubwc-stale-slot.patch`).
 
 Apply automatically via [`scripts/build-houji-nativemetal.py`](../../../scripts/build-houji-nativemetal.py).

@@ -110,6 +110,8 @@ def compile_cpp(record, src, dst, extra=()):
             pass
         elif value == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
+        elif value.startswith('-O') and any(e.startswith('-O') for e in extra):
+            pass
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1

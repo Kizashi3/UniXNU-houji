@@ -1,0 +1,44 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1146,6 +1146,7 @@
+     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
+         ++directClock;
+         int pick=-1;
++        int pinnedLinearStale=-1;
+         for(unsigned k=0;k<kDirectSlots;++k) {
+             if(directSlots[k].surface==surface && directSlots[k].memory==memory) {
+                 const bool stale=(&native_dpu_ubwc_companion_matches &&
+@@ -1154,18 +1155,27 @@
+                                                                      directSlots[k].ubwc.active));
+                 if(!stale){directSlots[k].used=directClock;return int(k);}
+                 if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k))) {
+-                    // Wait until the live/pending linear slot retires before remapping to its UBWC4 companion.
+-                    directSlots[k].used=directClock;
+-                    return int(k);
++                    // If linear->UBWC promotion is pending on a live slot, wait 1 frame;
++                    // if a UBWC companion was invalidated (e.g. rotated linear write), do NOT scan stale UBWC!
++                    if(!directSlots[k].ubwc.active && pinnedLinearStale<0)pinnedLinearStale=int(k);
++                    continue;
+                 }
+-                pick=int(k);
+-                break;
++                if(pick<0)pick=int(k);
+             }
+         }
++        if(pick<0 && pinnedLinearStale>=0) {
++            directSlots[pinnedLinearStale].used=directClock;
++            return pinnedLinearStale;
++        }
+         if(pick<0) {
+             for(unsigned k=0;k<kDirectSlots;++k) {
+                 if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
+-                if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
++                const bool kStale=directSlots[k].surface && &native_dpu_ubwc_companion_matches &&
++                    !native_dpu_ubwc_companion_matches(directSlots[k].anchorPhysical,directSlots[k].compMemory,directSlots[k].ubwc.active);
++                const bool pStale=(pick>=0 && directSlots[pick].surface && &native_dpu_ubwc_companion_matches &&
++                    !native_dpu_ubwc_companion_matches(directSlots[pick].anchorPhysical,directSlots[pick].compMemory,directSlots[pick].ubwc.active));
++                if(pick<0 || !directSlots[k].surface ||
++                   (directSlots[pick].surface && ((kStale && !pStale) || (kStale==pStale && directSlots[k].used<directSlots[pick].used))))pick=int(k);
+             }
+         }
+         if(pick<0)return -1;

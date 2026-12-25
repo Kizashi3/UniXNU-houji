@@ -34,7 +34,9 @@ void native_ufs_flush_logs_now(void);
 #include "QcomRmtfs.h"
 #include "HoujiFirmware.h"
 #include "HoujiIpaV55.h"
+#ifdef HOUJI_ENABLE_CELL_DATA_TEST
 #include "HoujiCellDataTest.h"
+#endif
 #include "baseband/QcomBaseband.h"
 #include "QcomTftp.h"
 extern "C" int houji_nv_snapshot(unsigned, void **, uint64_t *);
@@ -1321,9 +1323,11 @@ void receiveMpssIpaSrv(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t fro
 void receiveMpssIpaCli(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length) {
     houji_ipa_on_qmi(1, node, from, data, length);
 }
+#ifdef HOUJI_ENABLE_CELL_DATA_TEST
 void receiveMpssDataCli(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t, const uint8_t *data, uint32_t length) {
     houji_cell_data::onQmiReply(data, length);
 }
+#endif
 int mpssBasebandSend(uint32_t local_port, uint32_t node, uint32_t port, const void *message, uint32_t length) {
     return qcom_qrtr_send_data(&gMpssQrtr, local_port, node, port, static_cast<const uint8_t *>(message), length);
 }
@@ -1769,15 +1773,19 @@ void mpssGlinkState(void *, QcomGlinkChannel *, int up) {
     }
     gMpssNasRegistered = false;
     gMpssNasPsAttached = false;
+#ifdef HOUJI_ENABLE_CELL_DATA_TEST
     houji_cell_data::reset();
+#endif
     if (gMpssDataEnabled) {
         qcom_qrtr_add_service(&gMpssQrtr, HOUJI_IPA_QMI_SERVICE, HOUJI_IPA_QMI_HOST_INSTANCE,
                               0x4004u, receiveMpssIpaSrv, nullptr);
         qcom_qrtr_bind(&gMpssQrtr, 0x4005u, receiveMpssIpaCli, nullptr);
+#ifdef HOUJI_ENABLE_CELL_DATA_TEST
         if (!gMpssBasebandEnabled) {
             qcom_qrtr_bind(&gMpssQrtr, houji_cell_data::kPortDataClient, receiveMpssDataCli, nullptr);
             houji_ipa_set_rx_callback(houji_cell_data::onRxIp);
         }
+#endif
     }
     if (gMpssBasebandEnabled) {
         coachz_baseband_configure(mpssBasebandSend, mpssBasebandDelClient);
@@ -2130,9 +2138,11 @@ void serviceMpssGlink() {
     serviceMpssIpaSmp2p();
     if (gMpssDataEnabled) {
         houji_ipa_poll();
+#ifdef HOUJI_ENABLE_CELL_DATA_TEST
         if (!gMpssBasebandEnabled) {
             houji_cell_data::step(&gMpssQrtr, gMpssNasRegistered && gMpssNasPsAttached);
         }
+#endif
     }
     if (gMpssBasebandEnabled) {
         coachz_baseband_poll();

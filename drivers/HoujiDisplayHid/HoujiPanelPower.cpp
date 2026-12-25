@@ -27,6 +27,7 @@ void houji_panel_wake_frame(uint64_t startedAt, int visible);
 int houji_panel_is_blank(void);
 void houji_battery_set_display_blank(int blank);
 void houji_dpu_vblank_suspend(int blank) __attribute__((weak));
+void houji_ssc_set_display_backlight(uint32_t level) __attribute__((weak));
 void houji_cpu_hotplug_wake_hint(void);
 }
 
@@ -70,9 +71,6 @@ uint32_t gBlReq = 0;          /* bit 31 = pending, bits 11:0 = target level */
 uint32_t gBlCur = 0xffffffffu;
 bool gBlBootHold = true;      /* hold constant boot brightness until Lock Screen presents */
 uint32_t gBlBootDeferred = 0; /* bit 31 = deferred level pending */
-uint64_t gBlManualAt = 0;
-uint32_t gAlsLuxSmooth = 0xffffffffu;
-uint32_t gAlsEnabled = 1u;
 
 /* Wake-from-black synchronization: keep DCS 0x51 = 0 until post-wake Lock Screen frames
  * are scanned into DDIC GRAM, absorbing any stale frame or 1-frame black cutout, then ramp
@@ -86,17 +84,6 @@ uint32_t gBlWakeVisCount = 0;
 uint32_t gBlWakeBlackCount = 0;
 volatile uint32_t gBlWakePendingAtomic = 0;
 volatile uint32_t gPanelBlankAtomic = 0;
-int gBlVerboseLog = -1;
-
-bool blVerboseLog()
-{
-    if (gBlVerboseLog < 0) {
-        unsigned v = 0u;
-        PE_parse_boot_argn("houji-bl-log", &v, sizeof(v));
-        gBlVerboseLog = (v != 0u) ? 1 : 0;
-    }
-    return gBlVerboseLog != 0;
-}
 
 uint32_t dsiRead(void *cookie, unsigned reg)
 {
@@ -332,8 +319,9 @@ void panelProbeThread(void *, wait_result_t)
                 gBlCur = level;
                 stillZero = (level == 0u && gBlReq == 0u && !gBlWakeHold);
                 IOLockUnlock(gPanelLock);
+                if (&houji_ssc_set_display_backlight) houji_ssc_set_display_backlight(level);
             }
-            if (rc != 1 || level == 0u || blCurSnap == 0xffffffffu || blVerboseLog()) {
+            if (rc != 1 || level == 0u || blCurSnap == 0xffffffffu) {
                 IOLog("HOUJI-BL: applied DCS=51 level=%u result=%d\n", level, rc);
             }
             if (stillZero) {
@@ -381,6 +369,7 @@ void panelProbeThread(void *, wait_result_t)
                 __atomic_store_n(&gPanelBlankAtomic, nextOn ? 0u : 1u, __ATOMIC_RELEASE);
                 houji_battery_set_display_blank(nextOn ? 0 : 1);
                 if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(nextOn ? 0 : 1);
+                if (!nextOn && &houji_ssc_set_display_backlight) houji_ssc_set_display_backlight(0u);
                 /* Restore last user OLED brightness immediately after DCS 0x29 wake. */
                 if (nextOn) {
                     IOLockLock(gPanelLock);
@@ -563,22 +552,25 @@ extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible)
     }
 }
 
+static __attribute__((noinline)) void notifyUnblanked(bool unblanked) {
+    if (!unblanked) return;
+    houji_battery_set_display_blank(0);
+    if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0);
+    houji_cpu_hotplug_wake_hint();
+}
+
 extern "C" int houji_panel_try_set_properties(OSObject *obj)
 {
     if (!obj || !gPanelLock) return 0;
     OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
     if (!dict) return 0;
 
-    bool isNits = false;
-    uint32_t rawVal = 0;
     uint32_t level = 0;
 
     if (OSObject *nitsObj = dict->getObject("brightness-nits")) {
         OSNumber *nitsNum = OSDynamicCast(OSNumber, nitsObj);
         if (!nitsNum) return 0;
         const int32_t nitsFixed = static_cast<int32_t>(nitsNum->unsigned32BitValue());
-        isNits = true;
-        rawVal = (nitsFixed > 0) ? static_cast<uint32_t>(nitsFixed) : 0u;
         level = nitsFixedToLevel(nitsFixed);
     } else if (OSObject *val = dict->getObject("brightness")) {
         OSNumber *num = OSDynamicCast(OSNumber, val);
@@ -590,7 +582,6 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         }
         uint32_t fraction = num->unsigned32BitValue();
         if (fraction > HBL_SCALE) fraction = HBL_SCALE;
-        rawVal = fraction;
         if (fraction > 0) {
             level = (uint32_t)(((uint64_t)fraction * (uint64_t)fraction * HBL_MAX) >> 32);
             if (level < HBL_MIN) level = HBL_MIN;
@@ -608,20 +599,12 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         return 0;
     }
 
-    const uint32_t nitsWhole = rawVal >> 16;
-    const uint32_t nitsFrac = ((rawVal & 0xffffu) * 100u) >> 16;
 
     IOLockLock(gPanelLock);
     if (gBlBootHold) {
         gBlBootDeferred = 0x80000000u | level;
         IOLockUnlock(gPanelLock);
-        if (isNits) {
-            IOLog("HOUJI-BL: boot-hold deferred nits=%u.%02u -> level=%u\n",
-                  nitsWhole, nitsFrac, level);
-        } else {
-            IOLog("HOUJI-BL: boot-hold deferred fraction=%u -> level=%u\n",
-                  rawVal, level);
-        }
+        IOLog("HOUJI-BL: boot-hold deferred level=%u\n", level);
         return 1;
     }
     if (level == 0) {
@@ -634,20 +617,14 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         gBlReq = 0x80000000u;
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
-        if (isNits) {
-            IOLog("HOUJI-BL: set nits=%u.%02u -> level=0\n", nitsWhole, nitsFrac);
-        } else {
-            IOLog("HOUJI-BL: set fraction=%u -> level=0\n", rawVal);
-        }
+        IOLog("HOUJI-BL: set level=0\n");
         return 1;
     }
-    gBlManualAt = mach_absolute_time();
     const bool unblanked = (__atomic_exchange_n(&gPanelBlankAtomic, 0u, __ATOMIC_ACQ_REL) != 0u);
     if (gBlWakeHold) {
         gBlWakeTarget = level;
         IOLockUnlock(gPanelLock);
-        if (unblanked) { houji_battery_set_display_blank(0);
-        if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0); houji_cpu_hotplug_wake_hint(); }
+        notifyUnblanked(unblanked);
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
@@ -663,81 +640,24 @@ extern "C" int houji_panel_try_set_properties(OSObject *obj)
         __atomic_store_n(&gBlWakePendingAtomic, 1u, __ATOMIC_RELEASE);
         IOLockWakeup(gPanelLock, &gPanelRequested, false);
         IOLockUnlock(gPanelLock);
-        if (unblanked) { houji_battery_set_display_blank(0);
-        if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0); houji_cpu_hotplug_wake_hint(); }
+        notifyUnblanked(unblanked);
         IOLog("HOUJI-BL: wake-hold target=%u\n", level);
         return 1;
     }
     if (level == gBlCur && !(gBlReq & 0x80000000u)) {
         IOLockUnlock(gPanelLock);
-        if (unblanked) { houji_battery_set_display_blank(0);
-        if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0); houji_cpu_hotplug_wake_hint(); }
+        notifyUnblanked(unblanked);
         return 1;
     }
     gBlReq = 0x80000000u | level;
     IOLockWakeup(gPanelLock, &gPanelRequested, false);
     IOLockUnlock(gPanelLock);
-    if (unblanked) { houji_battery_set_display_blank(0);
-        if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0); houji_cpu_hotplug_wake_hint(); }
-    if (blVerboseLog()) {
-        if (isNits) {
-            IOLog("HOUJI-BL: set nits=%u.%02u -> level=%u\n", nitsWhole, nitsFrac, level);
-        } else {
-            IOLog("HOUJI-BL: set fraction=%u -> level=%u\n", rawVal, level);
-        }
-    }
+    notifyUnblanked(unblanked);
+
     return 1;
 }
 
-extern "C" void houji_panel_als_update(uint32_t lux)
-{
-    static bool parsed = false;
-    if (!parsed) {
-        parsed = true;
-        PE_parse_boot_argn("houji-als", &gAlsEnabled, sizeof gAlsEnabled);
-    }
-    if (!gAlsEnabled || !gPanelLock || gBlBootHold || gBlWakeHold) return;
-    if (__atomic_load_n(&gPanelBlankAtomic, __ATOMIC_ACQUIRE) != 0u) return;
-
-    const uint64_t now = mach_absolute_time();
-    if (gBlManualAt && ticksToMs(now - gBlManualAt) < 60000ULL) return;
-
-    /* Exponential low-pass filter on lux (3/4 old + 1/4 new). */
-    if (gAlsLuxSmooth == 0xffffffffu) gAlsLuxSmooth = lux;
-    else gAlsLuxSmooth = (gAlsLuxSmooth * 3u + lux) / 4u;
-
-    /* Smooth piecewise-logarithmic indoor/outdoor lux -> OLED backlight level curve. */
-    uint32_t target = HBL_MIN;
-    const uint32_t lx = gAlsLuxSmooth;
-    if (lx <= 10u) {
-        target = HBL_MIN + (lx * 180u) / 10u;
-    } else if (lx <= 100u) {
-        target = HBL_MIN + 180u + ((lx - 10u) * 520u) / 90u;
-    } else if (lx <= 1000u) {
-        target = HBL_MIN + 700u + ((lx - 100u) * 1400u) / 900u;
-    } else if (lx <= 10000u) {
-        target = HBL_MIN + 2100u + ((lx - 1000u) * (HBL_MAX - HBL_MIN - 2100u)) / 9000u;
-    } else {
-        target = HBL_MAX;
-    }
-    if (target < HBL_MIN) target = HBL_MIN;
-    if (target > HBL_MAX) target = HBL_MAX;
-
-    IOLockLock(gPanelLock);
-    if (!gBlBootHold && !gBlWakeHold && __atomic_load_n(&gPanelBlankAtomic, __ATOMIC_ACQUIRE) == 0u) {
-        const uint32_t cur = (gBlCur != 0xffffffffu) ? gBlCur : target;
-        const uint32_t diff = (target > cur) ? (target - cur) : (cur - target);
-        if (diff >= 48u) {
-            /* Gentle ramp step (max +/-128 per update) for flicker-free OLED auto-brightness. */
-            uint32_t next = target;
-            if (target > cur + 128u) next = cur + 128u;
-            else if (cur > target + 128u) next = cur - 128u;
-            gBlReq = 0x80000000u | next;
-            IOLockWakeup(gPanelLock, &gPanelRequested, false);
-        }
-    }
-    IOLockUnlock(gPanelLock);
-}
+extern "C" void houji_panel_als_update(uint32_t) {}
 
 extern "C" void houji_panel_boot_ui_ready(void)
 {
