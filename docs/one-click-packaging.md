@@ -63,6 +63,7 @@ houji-workspace/
     └── .cache/firmware/            # 本机提取的原厂专有固件（已 .gitignore）
         ├── gpu/
         ├── wifi/
+        ├── bluetooth/
         ├── video/
         └── uefi/
 ```
@@ -96,7 +97,7 @@ git clone https://github.com/Kizashi3/uefi-houji.git
 
 ### 3.1 自动化下载并流式提取小米 14 原厂固件
 
-本仓库内置的下载与流式解包脚本可直接从官方 HyperOS 线刷包及 `linux-firmware` 提取 GPU / DTB / Wi-Fi / Iris33 固件，无需 `root` 挂载且会自动校验哈希：
+本仓库内置的下载与流式解包脚本可直接从官方 HyperOS 线刷包及 `linux-firmware` 提取 GPU / DTB / Wi-Fi / 蓝牙 / Iris33 固件，无需 `root` 挂载且会自动校验哈希：
 
 ```bash
 cd ~/houji-workspace/UniXNU-houji
@@ -116,6 +117,7 @@ python3 scripts/extract-houji-firmware.py --delete-archive
 | `uefi/houji.dtb` | 小米 14 原厂合并后板级 DTB（供 `mkbootimg` 与 ADT 生成） | **必需** |
 | `uefi/SILICIUM_UEFI-arm64e.fd` | 预编译 DarwinBoot/Silicium `arm64e` UEFI 固件卷 | 可选（提供后可跳过 EDK II 编译，极大提速） |
 | `wifi/houji-wcn7850.gwfw` | 封装后的 WCN7850 Wi-Fi 固件包（嵌入 `__WIFI_FW` 只读段） | 推荐（无此文件时跳过 Wi-Fi 固件嵌入） |
+| `bluetooth/hmtbtfw20.tlv`、`bluetooth/hmtnv20.bin` | WCN7850 原生蓝牙固件（提取自原厂 `bluetooth.img`） | 推荐（提供即启用原生蓝牙与 A2DP 音频） |
 | `video/vpu33_4v.mbn` | Iris33 VPU3.3 硬件视频解码固件（嵌入 `__IRIS_FW` 只读段） | 推荐（无此文件时跳过视频固件嵌入） |
 
 ### 3.2 Apple iOS 18.6.2（`22G100`）供体资产与 Data 种子
@@ -175,13 +177,13 @@ python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 
 看到 `READY: .../UniXNU is configured for Xiaomi 14 iOS 18.6.2 (22G100).` 即表示工作区准备完成（可安全重复运行）。
 
-### 步骤 2：预检配置与 108 项 XNU 补丁序列（不触发编译）
+### 步骤 2：预检配置与 109 项 XNU 补丁序列（不触发编译）
 
 ```bash
 bash scripts/package.sh --no-deps --check
 ```
 
-此步骤会验证 `board.toml`、`houji_ios18_defconfig` 以及全部 108 项 `patches/xnu-11417/` 补丁均可无冲突应用。
+此步骤会验证 `board.toml`、`houji_ios18_defconfig` 以及全部 109 项 `patches/xnu-11417/` 补丁均可无冲突应用。
 
 ### 步骤 3：全量一键构建并打包 `boot.img`
 
@@ -201,8 +203,8 @@ bash scripts/package.sh --no-deps
 | 阶段 | 执行内容 | 预计耗时（首次 / 增量） |
 | :--- | :--- | :--- |
 | **`deps` / `preflight`** | 检查工具链、加载 `houji_ios18_defconfig` 与本地路径配置 | < 5 秒 |
-| **`patches`** | 按 `series` 顺序校验并应用 108 项 `xnu-11417` 内核补丁 | ~10 秒 |
-| **`runtime`**（`build-houji-runtime.py`） | 编译 Mesa IR3 编译器归档、`NativeMetal` V2（4 KiB 签名 `arm64e`）、`HoujiAudio.driver` CoreAudio HAL、键盘几何修正库，封装 `NGPUADD2` 与合并版 TrustCache | ~6–10 分钟 / ~30 秒 |
+| **`patches`** | 按 `series` 顺序校验并应用 109 项 `xnu-11417` 内核补丁 | ~10 秒 |
+| **`runtime`**（`build-houji-runtime.py`） | 编译 Mesa IR3 编译器归档、`NativeMetal` V2（4 KiB 签名 `arm64e`）、`HoujiAudio.driver` CoreAudio HAL、键盘几何修正库、GPS Eureka 及蓝牙 Type0/BlueTool 适配组件，封装 `NGPUADD2` 与合并版 TrustCache | ~6–10 分钟 / ~30 秒 |
 | **`kernel`** | 编译 10 项板级静态库（`corecrypto`、`ArmDTPlatform`、`ArmCpu`、`libpthread`、`houji-source-storage`、`houji-display-hid`、`houji-gpu`、`houji-usb`、`houji-iris`）及 `xnu-11417.140.69` 内核 | ~10–15 分钟 / ~1 分钟 |
 | **`prelink`**（`prelink-and-postprocess-houji.py`） | 首次自动构建 `iOS 18.6 / Darwin 24.6.0` RELEASE LTO 参考内核（含 `LC_DYLD_CHAINED_FIXUPS`），随后执行 34-root `XnuPrelink`（零未解析）、4K AMFI + CoreTrust 补丁、全面屏边缘手势锁存补丁（硬断言 `PASS:`）及 WCN7850 / Iris33 固件只读段嵌入 | ~15–20 分钟（仅首次参考内核） / ~2 分钟 |
 | **`payload` / `pack` / `verify`** | 编译 `houji.dts` -> `hardware.dtb` -> Apple DeviceTree（ADT），封装 `176 MiB` `HOUJIXNU` FAT32 载荷并锁定整卷 `CRC32 = 0x0525501f`，按实机 v0 内存布局打包 `boot.img` 并输出 SHA-256 与清单 | ~15 秒 |
@@ -232,7 +234,7 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 正常启动表现：
 - 约 15–30 秒内经过 UEFI 与白苹果进度条进入 iOS 18.6.2 主屏幕；
 - USB 连接电脑可识别 `iPhone15,2 / D73AP / 18.6.2 (22G100)`；
-- 120 Hz DPU 10.0 UBWC 4.0 直出、`NativeMetal` V2 渲染、WCN7850 Wi-Fi、S3910 触控、实体按键、立体声扬声器、手电筒与线性马达均可正常使用。
+- 120 Hz DPU 10.0 UBWC 4.0 直出、`NativeMetal` V2 渲染、WCN7850 Wi-Fi / 蓝牙、S3910 触控、实体按键、立体声扬声器、麦克风、手电筒与线性马达均可正常使用。
 
 ---
 

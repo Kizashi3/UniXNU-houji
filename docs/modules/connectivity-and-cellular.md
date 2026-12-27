@@ -1,6 +1,6 @@
-# 无线局域网、个人热点、5G/4G 蜂窝基带与 GPS 定位
+# 无线局域网、个人热点、原生蓝牙、5G/4G 蜂窝基带与 GPS 定位
 
-本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点**、**MPSS 5G/4G 蜂窝基带 / IPA v5.5** 与 **MPSS `QMI_LOC` GPS 定位服务** 的架构、本地固件准备、启用方式、实机验收日志与故障排查。
+本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点**、**WCN7850 原生蓝牙与 A2DP 音频**、**MPSS 5G/4G 蜂窝基带 / IPA v5.5** 与 **MPSS `QMI_LOC` GPS 定位服务** 的架构、本地固件准备、启用方式、实机验收日志与故障排查。
 
 ---
 
@@ -17,7 +17,16 @@
 | `patches/uefi/darwinboot-houji-arm64e.patch` | `HoujiWifiBindAdt()` 在 UEFI 引导期向 ADT 写入 WCN7850 PCIe 硬件拓扑与 MAC 地址 |
 | `scripts/embed-wifi-firmware.py` | 打包后处理阶段将本地 `houji-wcn7850.gwfw`（魔数 `GWFWPK1\0`）写入内核 `__WIFI_FW` 只读段并校验摘要 |
 
-### 2. SM8650 MPSS 5G/4G 蜂窝基带与 IPA v5.5
+### 2. WCN7850 原生蓝牙与 A2DP 音频
+
+| 组件 / 补丁 | 作用说明 |
+| :--- | :--- |
+| `drivers/HoujiBluetooth/`（`HoujiBluetoothProbe.cpp`、`HoujiGeniUart.cpp`、`HoujiBtHciShim.c`、`qbt/`） | SM8650 `QUP2_SE6` 3 Mbaud GENI UART DMA（`0x898000`、GIC SPI 461、APPS SMMU 旁路 SID `0x423`）、`btqca` WCN7850 固件引导（`hmtbtfw20.tlv` + `hmtnv20.bin`，Board ID `0x0000`）、Qualcomm IBS 低功耗休眠唤醒（Host RTS 保持 + GPIO 27 下降沿唤醒中断 + `0xFD` 唤醒字节回注）与 Skywalk `com.apple.uart.sk.bluetooth` H4 传输通道 |
+| `userland/HoujiBlueTool.c` + `userland/HoujiBtType0.c` + `scripts/patch-22G100-bluetoothd.py` | 洁净室 Type0 标准 BT 5.x HCI 能力适配与 H4 预停机桥接，使 22G100 `bluetoothd` 无需专有 Broadcom VSC 即可完成 Classic/BLE 发现、配对与断连复启（零 Apple 二进制入库） |
+| `patches/xnu-11417/zzzb-houji-bluetooth.patch` | 解除 `disabled.plist` 对 `bluetoothd` 的禁用，蓝牙启用时默认开放 `BTAudioHALPlugin.driver` 以支持 A2DP 音频路由，并联合挂载 `gpuaddon` 中的 `/usr/lib/HoujiBtType0.dylib` 与修补后的 `/usr/sbin/bluetoothd` |
+| `scripts/extract-houji-firmware.py` + `scripts/build-houji-runtime.py` | 从原厂 `bluetooth.img`（`bluetooth_a`）提取并校验 WCN7850 蓝牙固件至 `.cache/firmware/bluetooth/`，打包期自动构建并签名蓝牙用户态组件入 `NGPUADD2` 与 TrustCache |
+
+### 3. SM8650 MPSS 5G/4G 蜂窝基带与 IPA v5.5
 
 | 组件 / 补丁 | 作用说明 |
 | :--- | :--- |
@@ -36,9 +45,12 @@
 1. **WCN7850 Wi-Fi 固件包**（`.cache/firmware/wifi/houji-wcn7850.gwfw`）
    - 来源：小米 14 原厂 `/vendor/firmware_mnt/image/kiwi/` 中的 `amss20.bin`、`regdb.bin`（`regdb_xiaomi.bin`）、`bdwlan.e*`（`bd_n3.elf`）、`phy_ucode20.elf`（SHA-256 校验值见 [proprietary-files.txt](../../proprietary-files.txt)）。
    - 可通过 `scripts/download-houji-firmware.py` 与 `scripts/extract-houji-firmware.py` 从官方线刷包自动提取原始文件。
-2. **MPSS / IPA 底层基带镜像**
+2. **WCN7850 原生蓝牙固件**（`.cache/firmware/bluetooth/`）
+   - 来源：小米 14 原厂 `bluetooth.img`（`bluetooth_a`）中的 `hmtbtfw20.tlv`（`266,260 B`）与 `hmtnv20.bin`（`9,492 B`，Board ID `0x0000`），SHA-256 校验值见 [proprietary-files.txt](../../proprietary-files.txt)。
+   - 运行 `scripts/extract-houji-firmware.py` 时会自动从官方线刷包中的 `bluetooth.img` 提取并校验；构建时由 `scripts/build-houji-runtime.py` 自动打包进运行时插件。
+3. **MPSS / IPA 底层基带镜像**
    - 无需拷贝至宿主机或内核镜像，系统运行时由内核驱动直接从设备原厂只读分区按需加载。
-3. **可选 Stage B 蜂窝用户态扩展**（仅启用完整蜂窝数据/短信时需要）
+4. **可选 Stage B 蜂窝用户态扩展**（仅启用完整蜂窝数据/短信时需要）
    - 需在本地目录（通过环境变量 `HOUJI_EXTRA_ADDON_DIR` 指定）提供 `baseband/Mav22/...` 与 `compat/CommCenter`（严禁提交至 Git）。
 
 ### 2. 关键内核启动参数与 ADT 配置（`board.toml`）
@@ -98,6 +110,7 @@
 | Wi-Fi 固件与 PCIe 初始化 | `HOUJI WIFI: firmware pack mapped read-only and digest verified`、`HOUJI WIFI: PCIe/MHI/QMI/WMI ready;` | 摘要校验通过且 `en0` 出现 |
 | Wi-Fi 吞吐与 VHT80 | `HOUJI WIFI PERF: phy=10 nss=2 rx=... tx=... rxk=346800 txk=346800` | 5 GHz 2×2 协商速率正常、无连续丢包 |
 | Wi-Fi 扫描与自动回连 | `HOUJI WIFI: scan queued`、`HOUJI WIFI REQ #... (wifid)` | 重启后无需手动点击即可自动回连已知网络 |
+| 原生蓝牙与 A2DP 音频 | `HOUJI-BT: WCN7850 ready`、`HOUJI-BT-STATS: ... err=0/0/0` | 设置页与关于本机正常显示蓝牙开关与 `02:48:4F:55:4A:4A` 地址；Classic/BLE 扫描配对、蓝牙音箱/耳机 A2DP 播放与开关复启正常，无串口/DMA 报错 |
 | MPSS / QRTR / SIM 槽位 | `HOUJI CELL: QRTR servers=... dms=1 uim=1 nas=1 wds=1 UIM slots=2 first_slot_state=1` | 核心 QMI 服务全部上线、SIM 卡识别正常 |
 | RMTFS / TFTP 服务 | `HOUJI CELL: TFTP RRQ path=readonly/firmware/image/modem_pr/...` | 基带正常拉取运营商配置文件且无重启循环 |
 | GPS 定位服务 | `HOUJI-LOC-EUREKA: ready=1`、`@ClxGps, state, 1, Eureka`、`COACHZ gps: LOC resp err=0` | 地图与指南针出现准确蓝标与经纬度，`locationd` 零崩溃 |
@@ -114,3 +127,4 @@
 | 卡死在白苹果且电脑完全识别不到 USB | 在未通过 `HOUJI_EXTRA_ADDON_DIR` 打包 `compat/CommCenter` 的情况下启用了 `coachz-baseband = 1` | 洁净室保持 `coachz-baseband = 0`；启用蜂窝时必须通过 `HOUJI_EXTRA_ADDON_DIR` 完整签名打包 |
 | 蜂窝有信号但运行几分钟后断流重启 | 缺少 QMI `0x423` Smart Transmit 应答或 MPSS 内存窗口未对齐 | 确认保留 `houji-mpss-low=1`、`houji-rmtfs=1` 与 `darwinboot-houji-mpss-low.patch` |
 | 热点第一台设备能连但无网，或第二台设备报“密码错误” | 旧版 SoftAP 补丁的 WPA2 密钥安装或 NAT 转发状态异常 | 确认完整合入最新 `zzyz9-houji-wifi-softap.patch` 并开启蜂窝数据（`pdp_ip0` 就绪）后再开热点 |
+| 蓝牙开关无法打开、扫描为空或 A2DP 无声 | 缺少 `.cache/firmware/bluetooth/`（`hmtbtfw20.tlv` / `hmtnv20.bin`）、未合入 `zzzb-houji-bluetooth.patch` 或未运行 `patch-22G100-bluetoothd.py` | 运行 `extract-houji-firmware.py` 补齐蓝牙固件并重跑一键打包，确认 `HOUJI-BT-STATS` 报错计数为 `0/0/0` 且 `BTAudioHALPlugin.driver` 已放行 |

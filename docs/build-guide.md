@@ -35,7 +35,7 @@
 按 [proprietary-files.txt](../proprietary-files.txt) 在本地准备以下输入文件（均被 `.gitignore` 忽略）：
 
 1. **Adreno 750 GPU 固件**（`.cache/firmware/gpu/`）：`gmu_gen70900.bin`、`gen70900_sqe.fw`、`gen70900_aqe.fw`、`gen70900_zap.mbn`（可通过 `scripts/download-houji-firmware.py` 与 `scripts/extract-houji-firmware.py` 从官方固件流式提取）。
-2. **WCN7850 Wi-Fi 固件**：从原厂 `/vendor/firmware_mnt/image/kiwi/` 提取 `amss20.bin`、`regdb.bin`、`bdwlan.e*`、`phy_ucode20.elf` 并本地封装为 `houji-wcn7850.gwfw`。
+2. **WCN7850 Wi-Fi 与蓝牙固件**：从原厂 `/vendor/firmware_mnt/image/kiwi/` 提取 `amss20.bin`、`regdb.bin`、`bdwlan.e*`、`phy_ucode20.elf` 并本地封装为 `houji-wcn7850.gwfw`；从原厂 `bluetooth.img` 提取 `hmtbtfw20.tlv`、`hmtnv20.bin` 至 `.cache/firmware/bluetooth/`（可由 `scripts/extract-houji-firmware.py` 自动提取并校验）。
 3. **Iris33 视频固件**：从原厂 `/vendor/firmware/vpu33_4v.mbn` 提取供 Stage 4b 只读段嵌入。
 4. **iOS 18.6.2 (`22G100`) 供体资产**：从官方 `iPhone15,2_18.6.2_22G100_Restore.ipsw` 本地提取 `kernelcache.release.iphone15`（及解压后的 `arm64e` Mach-O）、`DeviceTree.d73ap.im4p`、三枚 TrustCache 与解密后的 OS / SystemOS DMG。
 
@@ -61,7 +61,7 @@ cd UniXNU
 
 ### 4.2 构建驱动归档与内核
 
-`board.toml` 自动调度所有板级静态库（`ArmDTPlatform`、`ArmCpu`、`libpthread`、`NativeUfs`/`RamBlock`/`ADSP`/`Baseband`/`Audio`/`Torch`/`Haptics`、`HoujiDisplayHid`/`GopFramebuffer`/`HoujiDpu10Backend`、`HoujiGpu`/`Adreno740`、`HoujiUsb`、`HoujiIris`）并按 `patches/xnu-11417/series` 补丁序列编译 `xnu-11417.140.69`：
+`board.toml` 自动调度所有板级静态库（`ArmDTPlatform`、`ArmCpu`、`libpthread`、`NativeUfs`/`RamBlock`/`ADSP`/`Baseband`/`Audio`/`Torch`/`Haptics`/`HoujiBluetooth`、`HoujiDisplayHid`/`GopFramebuffer`/`HoujiDpu10Backend`、`HoujiGpu`/`Adreno740`、`HoujiUsb`、`HoujiIris`）并按 `patches/xnu-11417/series` 补丁序列编译 `xnu-11417.140.69`：
 
 ```bash
 ./unixnu build kernel -D ../device
@@ -87,7 +87,7 @@ python3 device/scripts/build-houji-nativemetal.py \
 
 该脚本自动完成：
 1. 安装 `patches/mesa/*.patch`（Adreno IR3 编译器优化）与 `patches/unixnu/` iOS 18 构建支持；
-2. 对 `UniXNU/NativeMetal` 应用 `patches/drivers/NativeMetal/0001..0006` 补丁序列；
+2. 对 `UniXNU/NativeMetal` 应用 `patches/drivers/NativeMetal/0001..0007` 补丁序列；
 3. 编译 4 KiB 页签名的 `arm64e` `NativeAdrenoMetal.bundle`（启用 Fat LTO）。
 
 ### 5.2 生成本地离线着色器种子包（可选，强烈推荐）
@@ -108,7 +108,7 @@ python3 device/scripts/build-houji-air-seed.py
 
 ## 6. 编译配套用户态组件
 
-- **键盘几何 / 手电筒 / 触觉时钟桥接库**：编译 `userland/HoujiKeyboardGeometry.mm` 为 `arm64e` 动态库并执行 4 KiB ad-hoc 签名。
+- **键盘几何 / 手电筒 / 触觉时钟、GPS 与蓝牙适配库**：由 `scripts/build-houji-runtime.py` 自动编译并 4 KiB ad-hoc 签名 `userland/HoujiKeyboardGeometry.mm`、`userland/HoujiLocationEureka.c`、`userland/HoujiBlueTool.c`、`userland/HoujiBtType0.c` 及 `scripts/patch-22G100-bluetoothd.py` 生成的 Type0 `bluetoothd`。
 - **CoreAudio 音频与线性马达 HAL 插件**：运行 `python3 tools/audio/build-houji-audio-hal.py` 生成 `HoujiAudio.driver`。
 - **账号与端侧解密工具**（可选）：运行 `bash tools/sapd/build-macos-ios.sh` 编译 `sapd-ios`、`redwood_anisetted` 与 `libhouji-mescal.dylib`。
 - **100 GiB APFS Data 种子**：通过 `UniXNU/scripts/make-data-seed.py` 本地生成 `data-22G100-100g.dbr`。
@@ -167,7 +167,7 @@ fastboot boot houji-ios18-22G100-<tag>.img
 # 第一步：一键向干净的 ../UniXNU 检出注入 iOS 18.6.2 配置、覆盖脚本与补丁（幂等可重复运行）
 python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 
-# 第二步：检查配置与 108 项 XNU 补丁序列（不触发编译）
+# 第二步：检查配置与 109 项 XNU 补丁序列（不触发编译）
 scripts/package.sh --no-deps --check
 
 # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json
