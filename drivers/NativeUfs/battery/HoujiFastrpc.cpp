@@ -184,8 +184,10 @@ bool setupDmaAndSmmu() {
     };
     const houji_smmu_io io = { &smmu, smmuRd, smmuWr };
     for (uint16_t sid : kSnsSids) {
+        houji_hw_lock();
         const houji_smmu_plan plan = houji_smmu_plan_bypass(&io, sid, gRpc.arenaPa, kArenaBytes);
         const char *err = houji_smmu_configure_bypass(&io, &plan, sid);
+        houji_hw_unlock();
         if (err) {
             IOLog("HOUJI FASTRPC: SMMU bypass sid=0x%x failed: %s\n", sid, err);
             map->release(); mem->release();

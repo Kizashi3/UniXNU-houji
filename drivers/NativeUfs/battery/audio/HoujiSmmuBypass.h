@@ -101,4 +101,13 @@ static inline const char *houji_smmu_configure_bypass(
     return 0;
 }
 
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void houji_hw_lock(void);
+void houji_hw_unlock(void);
+#ifdef __cplusplus
+}
+#endif
 #endif

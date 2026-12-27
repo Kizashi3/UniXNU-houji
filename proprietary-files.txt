@@ -34,6 +34,11 @@ wifi/regdb_xiaomi.bin | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/regdb.bi
 wifi/bd_n3.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/bdwlan.e* (houji board data) | 866c520d8f3546af587801e2f98e9280c9eeea55fd0d8be9aca76b4790d6f0c7 | scripts/embed-wifi-firmware.py
 wifi/phy_ucode20.elf | Xiaomi 14 stock /vendor/firmware_mnt/image/kiwi/phy_ucode20.elf | 97c6accd597026a116a36ed2a167a1d229bd00d62653bbe381c2ec814cbbe3a7 | scripts/embed-wifi-firmware.py
 #
+# === 3b. Qualcomm WCN7850 (SM8650) Native Bluetooth Firmware ===
+# Extracted from Xiaomi 14 stock bluetooth.img (bluetooth_a) into `.cache/firmware/bluetooth/`.
+bluetooth/hmtbtfw20.tlv | Xiaomi 14 stock bluetooth_a /image/hmtbtfw20.tlv (266260 B) | 1f4948c6656268edd2ac872b2c00e8197201f90b6f5153709bece5f63f1bace9 | scripts/build-houji-runtime.py
+bluetooth/hmtnv20.bin | Xiaomi 14 stock bluetooth_a /image/hmtnv20.bin (9492 B, board ID 0x0000) | d2efc2ea06d7b69a42255d5a9294840f58ea4c9aad8a7f8c07ca033f2e2f1975 | scripts/build-houji-runtime.py
+#
 # === 4. Qualcomm Iris33 (VPU3.3) Video Firmware & On-Device Partitions ===
 # Video firmware is embedded read-only into __IRIS_FW by scripts/embed-iris-firmware.py.
 # ADSP / MPSS / IPA firmware images are read directly at runtime from the device's stock read-only partitions.

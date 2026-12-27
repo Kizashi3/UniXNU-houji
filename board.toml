@@ -203,6 +203,9 @@ air_seed_tool = "scripts/build-houji-air-seed.py"
 audio_tool = "scripts/build-houji-audio-hal.py"
 kb_source = "userland/HoujiKeyboardGeometry.mm"
 loc_source = "userland/HoujiLocationEureka.c"
+bt_source = "userland/HoujiBlueTool.c"
+bt_type0_source = "userland/HoujiBtType0.c"
+bt_patch_tool = "scripts/patch-22G100-bluetoothd.py"
 sapd_tool = "tools/sapd/build-macos-ios.sh"
 
 [adt.pram.bytes]

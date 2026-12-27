@@ -18,6 +18,9 @@ bool houji_native_ufs_start(IOService *provider);
 IOService *native_keyevents_allocate(void);
 void houji_usb_probe(void);
 void houji_iris33_start(void);
+void houji_bluetooth_start(void);
+void houji_hw_lock(void);
+void houji_hw_unlock(void);
 extern volatile uint32_t native_ufs_blocks_published;
 extern volatile uint32_t native_ufs_publish_done;
 extern volatile uint32_t native_ram_block_ready;
@@ -146,6 +149,9 @@ extern "C" void native_source_storage_start(void)
     // Launch SM8650 Iris33 VPU3.3 hardware video codec bring-up thread (boot-arg houji-iris33=0 disables)
     houji_iris33_start();
 
+    // Launch SM8650 WCN7850 Bluetooth bring-up thread (boot-arg houji-bt=0 disables)
+    houji_bluetooth_start();
+
     if (ok && rootMode && !probe) {
         unsigned waited = 0;
         while (waited < 2000 && !__atomic_load_n(&native_ufs_publish_done, __ATOMIC_ACQUIRE)) {
@@ -155,4 +161,14 @@ extern "C" void native_source_storage_start(void)
         IOLog("HoujiSourceStorage: post-settle waited=%ums blocks_published=%u publish_done=%u ram_ready=%u\n",
               waited, native_ufs_blocks_published, native_ufs_publish_done, native_ram_block_ready);
     }
+}
+
+static volatile uint32_t gHoujiHwSpin = 0;
+extern "C" void houji_hw_lock(void) {
+    while (__atomic_exchange_n(&gHoujiHwSpin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+extern "C" void houji_hw_unlock(void) {
+    __atomic_store_n(&gHoujiHwSpin, 0u, __ATOMIC_RELEASE);
 }

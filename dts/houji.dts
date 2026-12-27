@@ -14,6 +14,14 @@
         status = "okay";
     };
 
+    // Export /arm-io/bluetooth and IOService("bluetooth") for iOS 18 bluetoothd + WCN7850 UART.SK.
+    bluetooth {
+        compatible = "qcom,wcn7850-bt";
+        device_type = "bluetooth";
+        unixnu,adt-name = "bluetooth";
+        status = "okay";
+    };
+
     memory@80000000 {
         device_type = "memory";
         reg = <0x0 0x80000000 0x2 0x0>;

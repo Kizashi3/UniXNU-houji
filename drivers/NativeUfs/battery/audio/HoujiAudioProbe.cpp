@@ -27,6 +27,7 @@ extern "C" {
 #include "HoujiAudioReach.h"
 #include "HoujiGeniI2c.h"
 #include "HoujiSmmuBypass.h"
+extern "C" { void houji_hw_lock(void); void houji_hw_unlock(void); }
 #include "HoujiCs35l41.h"
 #include "HoujiAudioAbi.h"
 #include "QcomRpmh.h"
@@ -416,8 +417,10 @@ bool setupSmmu() {
     const struct houji_smmu_io io = { reinterpret_cast<void *>(gAudio.smmu.va), smmuRd, smmuWr };
     int32_t result = 0;
     for (unsigned i = 0; i < sizeof(kAudioStreams) / sizeof(kAudioStreams[0]); ++i) {
+        houji_hw_lock();
         struct houji_smmu_plan plan = houji_smmu_plan_bypass(&io, kAudioStreams[i], gAudio.bufferPa, kBufferBytes);
         const char *err = plan.error ? plan.error : houji_smmu_configure_bypass(&io, &plan, kAudioStreams[i]);
+        houji_hw_unlock();
         if (!err) {
             result |= 1 << i;
             IOLog("HOUJI-AUDIO: SMMU bypass sid=0x%x bank=%u slot=%u reuse=%d\n",
@@ -490,10 +493,14 @@ bool setupClocks() {
         !mapRegion(kGccBase + 0x52000, 0x1000u, gAudio.gccVote))
         return false;
 
+    houji_hw_lock();
     wr32(gAudio.gccVote.va, kGccGpll0Enable & 0xfffu, rd32(gAudio.gccVote.va, kGccGpll0Enable & 0xfffu) | 1u);
+    houji_hw_unlock();
     for (unsigned i = 0; i < 10000 && !(rd32(gAudio.gccLow.va, kGccGpll0Mode) & (1u << 31)); ++i) IODelay(10);
 
+    houji_hw_lock();
     wr32(gAudio.gccVote.va, kGccWrap2Vote & 0xfffu, rd32(gAudio.gccVote.va, kGccWrap2Vote & 0xfffu) | kGccWrap2Bits);
+    houji_hw_unlock();
     auto rdHalt = [](uint32_t reg) -> uint32_t {
         const uintptr_t page = ((reg >> 12) == 0x1eu) ? gAudio.gcc1e.va : gAudio.gcc23.va;
         return rd32(page, reg & 0xfffu);

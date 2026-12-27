@@ -362,7 +362,16 @@ static uint64_t gLanRxPkts = 0, gModemRxPkts = 0, gModemRxIpPkts = 0, gModemRxDr
 static uint64_t gModemTxPkts = 0, gModemTxBytes = 0, gModemTxDrops = 0;
 
 /* ---------------- 1. APPS SMMU Configuration for IPA Streams (0x4a0..0x4a7) ---------------- */
+extern "C" void houji_hw_lock(void);
+extern "C" void houji_hw_unlock(void);
+
+struct HoujiIpaHwGuard {
+    HoujiIpaHwGuard() { houji_hw_lock(); }
+    ~HoujiIpaHwGuard() { houji_hw_unlock(); }
+};
+
 static int configureIpaSmmu() {
+    HoujiIpaHwGuard smmuGuard;
     if (gSmmuBank != 0xffffffffu) return 0;
     if (!mapMmio(gSmmuW, kSmmuBase, kSmmuSize)) return -ENOMEM;
 

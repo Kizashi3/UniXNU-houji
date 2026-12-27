@@ -261,6 +261,42 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                 else:
                     objects.append(obj)
 
+    bt_dir = device / "drivers/HoujiBluetooth"
+    if not (bt_dir / "HoujiBluetoothProbe.cpp").is_file():
+        bt_dir = ROOT / "drivers/HoujiBluetooth"
+    if (bt_dir / "HoujiBluetoothProbe.cpp").is_file():
+        bsd_recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json"
+        bsd_record = json.loads(bsd_recipe.read_text().strip().rstrip(","))
+        bt_includes = [
+            "-I", str(bt_dir),
+            "-I", str(bt_dir / "qbt/include"),
+            "-I", str(bt_dir / "qbt/src"),
+            "-I", str(bt_dir / "qbt/shim"),
+            "-I", str(bt_dir / "qbt/linux"),
+            *includes,
+        ]
+        bt_c_sources = [
+            bt_dir / "qbt/src/qbt_core.c",
+            bt_dir / "qbt/src/qbt_geni.c",
+            bt_dir / "qbt/src/qbt_linux.c",
+            bt_dir / "qbt/src/qbt_transport.c",
+            bt_dir / "qbt/linux/btqca.c",
+            bt_dir / "HoujiBluetoothFirmware.c",
+            bt_dir / "HoujiBtHciShim.c",
+        ]
+        for unit in bt_c_sources:
+            obj = out / (unit.stem + ".bt.o")
+            compile_c(bsd_record, unit, obj, bt_includes, [*extra, "-DKERNEL", "-Oz"])
+            objects.append(obj)
+        bt_cpp_sources = [
+            bt_dir / "HoujiGeniUart.cpp",
+            bt_dir / "HoujiBluetoothProbe.cpp",
+        ]
+        for unit in bt_cpp_sources:
+            obj = out / (unit.stem + ".bt.o")
+            compile_cpp(record, unit, obj, bt_includes, [*extra, "-Oz"])
+            objects.append(obj)
+
     archive = out / "libHoujiSourceStorage.a"
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)

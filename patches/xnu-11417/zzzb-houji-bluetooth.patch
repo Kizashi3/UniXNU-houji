@@ -1,0 +1,273 @@
+Enable com.apple.bluetoothd in disabled.plist when houji_bluetooth_enabled() is active,
+and inject /System/Library/Extensions/HoujiBlueTool.dylib into /usr/sbin/BlueTool when staged.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -196,6 +196,7 @@
+ extern volatile int houji_sapd_ready;
+ volatile int houji_sapd_ready = 0;
+ volatile int houji_loc_eureka_ready = 0;
++volatile int houji_bluetool_ready = 0;
+ 
+ int houji_sapd_target_name(const char *name);
+ int houji_sapd_proc_match(proc_t p);
+@@ -6223,7 +6224,7 @@
+ 				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
+ 			}
+ 		}
+-		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready) {
++		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready || houji_bluetool_ready) {
+ 			const char *ep = imgp->ip_strings;
+ 			size_t elen = slen;
+ 			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
+@@ -6233,6 +6234,7 @@
+ 			bool want_kb = false;
+ 			bool want_sapd = false;
+ 			bool want_loc = false;
++			bool want_bt = false;
+ 			if (houji_kb_geom_ready) {
+ 				if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
+ 				    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
+@@ -6268,6 +6270,9 @@
+ 			if (houji_loc_eureka_ready && elen >= 10 && memcmp(ep + elen - 10, "/locationd", 10) == 0) {
+ 				want_loc = true;
+ 			}
++			if (houji_bluetool_ready && elen >= 9 && memcmp(ep + elen - 9, "/BlueTool", 9) == 0) {
++				want_bt = true;
++			}
+ 			user_addr_t dyld_env = USER_ADDR_NULL;
+ 			if (want_kb && want_sapd) {
+ 				static const char kInsertBoth[] =
+@@ -6285,6 +6290,10 @@
+ 				static const char kInsertLoc[] =
+ 				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiLocationEureka.dylib";
+ 				dyld_env = CAST_USER_ADDR_T(kInsertLoc);
++			} else if (want_bt) {
++				static const char kInsertBt[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiBlueTool.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertBt);
+ 			}
+ 			if (dyld_env != USER_ADDR_NULL) {
+ 				error = exec_add_user_string(imgp, dyld_env, UIO_SYSSPACE, TRUE);
+@@ -6314,6 +6323,9 @@
+ 				if (want_loc) {
+ 					printf("HOUJI-LOC-INJECT: %.*s\n", (int)elen, ep);
+ 				}
++				if (want_bt) {
++					printf("HOUJI-BT-INJECT: %.*s\n", (int)elen, ep);
++				}
+ 			}
+ 		}
+ 		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
+@@ -8281,7 +8292,8 @@
+ 	/* HOUJI-BTAUDIO: mask BTAudioHALPlugin.driver with an empty read-only non-union bindfs mount
+ 	 * so mediaserverd does not spin at 3100+ calls/s and Settings Audio/BT pages do not hang. */
+ 	{
+-		uint32_t hide_bt = 1;
++		extern int houji_bluetooth_enabled(void);
++		uint32_t hide_bt = houji_bluetooth_enabled() ? 0u : 1u;
+ 		PE_parse_boot_argn("houji-hide-btaudio", &hide_bt, sizeof(hide_bt));
+ 		if (hide_bt) {
+ 			static const char empty_src[] = "/private/var/empty";
+@@ -8314,47 +8327,38 @@
+ 			static const char disabled_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ 			static const char disabled_501_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
+ 			extern int coachz_baseband_enabled(void);
++			extern int houji_bluetooth_enabled(void);
+ 			const int bb_on = coachz_baseband_enabled() != 0;
+-			static const char disabled_xml[] =
+-			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+-			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+-			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+-			    "<plist version=\"1.0\"><dict>\n"
+-			    "\t<key>com.apple.fairplayd.H2</key><true/>\n"
+-			    "\t<key>com.apple.cameracaptured</key><true/>\n"
+-			    "\t<key>com.apple.bluetoothd</key><true/>\n"
+-			    "\t<key>com.apple.CommCenter</key><true/>\n"
+-			    "\t<key>com.apple.CommCenterMobileHelper</key><true/>\n"
+-			    "\t<key>com.apple.CommCenterRootHelper</key><true/>\n"
+-			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
+-			    "\t<key>com.apple.wifip2pd</key><true/>\n"
+-			    "\t<key>com.apple.filesystems.fskitd</key><true/>\n"
+-			    "\t<key>com.apple.fskit.fskit_helper</key><true/>\n"
+-			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+-			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+-			    "</dict></plist>\n";
+-			static const char disabled_cell_xml[] =
++			const int bt_on = houji_bluetooth_enabled() != 0;
++			char xml_buf[1024];
++			int xml_n = snprintf(xml_buf, sizeof(xml_buf),
+ 			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+ 			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ 			    "<plist version=\"1.0\"><dict>\n"
+ 			    "\t<key>com.apple.fairplayd.H2</key><true/>\n"
+ 			    "\t<key>com.apple.cameracaptured</key><true/>\n"
+-			    "\t<key>com.apple.bluetoothd</key><true/>\n"
++			    "%s"
++			    "%s"
+ 			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
+ 			    "\t<key>com.apple.wifip2pd</key><true/>\n"
+ 			    "\t<key>com.apple.filesystems.fskitd</key><true/>\n"
+ 			    "\t<key>com.apple.fskit.fskit_helper</key><true/>\n"
+ 			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+ 			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+-			    "</dict></plist>\n";
+-			const char *xml = bb_on ? disabled_cell_xml : disabled_xml;
+-			const size_t xml_len = bb_on ? (sizeof(disabled_cell_xml) - 1) : (sizeof(disabled_xml) - 1);
++			    "</dict></plist>\n",
++			    bt_on ? "" : "\t<key>com.apple.bluetoothd</key><true/>\n",
++			    bb_on ? "" :
++			        "\t<key>com.apple.CommCenter</key><true/>\n"
++			        "\t<key>com.apple.CommCenterMobileHelper</key><true/>\n"
++			        "\t<key>com.apple.CommCenterRootHelper</key><true/>\n");
++			const size_t xml_len = (xml_n > 0 && (size_t)xml_n < sizeof(xml_buf)) ? (size_t)xml_n : 0;
+ 			vfs_context_t ctx = vfs_context_current();
+ 			int perr = native_gpu_addon_parents(p, scratch, disabled_path);
+-			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)xml, xml_len, 0644, ctx);
+-			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)xml, xml_len, 0644, ctx);
+-			printf("HOUJI-DAEMONS: disabled.plist bb=%d parents=%d write=%d w501=%d\n", bb_on, perr, werr, w501);
++			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)xml_buf, xml_len, 0644, ctx);
++			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)xml_buf, xml_len, 0644, ctx);
++			printf("HOUJI-DAEMONS: disabled.plist bb=%d bt=%d parents=%d write=%d w501=%d\n",
++			    bb_on, bt_on, perr, werr, w501);
+ 		}
+ 	}
+ 
+@@ -8697,6 +8701,41 @@
+ 				houji_loc_eureka_ready = 1;
+ 			}
+ 			printf("HOUJI-LOC-EUREKA: ready=%d\n", houji_loc_eureka_ready);
++		}
++		{
++			vfs_context_t btctx = vfs_context_current();
++			vnode_t btvp = NULLVP;
++			if (!vnode_lookup("/System/Library/Extensions/HoujiBlueTool.dylib",
++			    VNODE_LOOKUP_NOFOLLOW, &btvp, btctx)) {
++				vnode_put(btvp);
++				houji_bluetool_ready = 1;
++			}
++			printf("HOUJI-BT-BLUETOOL: ready=%d\n", houji_bluetool_ready);
++		}
++		{
++			extern int houji_bluetooth_enabled(void);
++			if (houji_bluetooth_enabled()) {
++				volatile int btlib_stage = 0, btlib_err = -1;
++				static const char btlib_src[] = "/private/var/ngpu/bt-lib";
++				static const char btlib_dst[] = "/usr/lib";
++				native_gpu_addon_mount(p, scratch, 0x800, btlib_src, sizeof(btlib_src),
++				    btlib_dst, sizeof(btlib_dst),
++				    "/usr/lib/dyld",
++				    "/usr/lib/HoujiBtType0.dylib",
++				    &btlib_stage, &btlib_err);
++				printf("HOUJI-BT-LIB: mount stage=%d err=%d\n", btlib_stage, btlib_err);
++				if (btlib_stage == 5 && btlib_err == 0) {
++					volatile int btsbin_stage = 0, btsbin_err = -1;
++					static const char btsbin_src[] = "/private/var/ngpu/bt-sbin";
++					static const char btsbin_dst[] = "/usr/sbin";
++					native_gpu_addon_mount(p, scratch, 0x800, btsbin_src, sizeof(btsbin_src),
++					    btsbin_dst, sizeof(btsbin_dst),
++					    "/usr/sbin/BlueTool",
++					    "/usr/sbin/bluetoothd",
++					    &btsbin_stage, &btsbin_err);
++					printf("HOUJI-BT-SBIN: mount stage=%d err=%d\n", btsbin_stage, btsbin_err);
++				}
++			}
+ 		}
+ 		{
+ 				extern int coachz_baseband_enabled(void);
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -243,3 +243,8 @@
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
++
++# Compile Houji Wi-Fi C++ sources with -Oz to preserve 22G100 __TEXT_EXEC headroom
++HoujiWiFi.cpo_CFLAGS_ADD += -Oz
++HoujiPlatformResources.cpo_CFLAGS_ADD += -Oz
++HoujiPlatformQmp.cpo_CFLAGS_ADD += -Oz
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -182,42 +182,42 @@
+ # HOUJI Wi-Fi BearSSL rules
+ HOUJI_WIFI_BEARSSL = $(SRCROOT)/libkern/crypto/houji_wifi_bearssl
+ houji_wifi_sae_crypto.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_crypto.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_ec_p256_m31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_ec_p256_m31.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_ec_p256_m31.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_sha2small.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_sha2small.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_sha2small.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_ccopy.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_ccopy.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_ccopy.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_add.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_add.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_add.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_sub.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_sub.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_sub.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_bitlen.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_bitlen.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_bitlen.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_decmod.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_decmod.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decmod.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_decode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_decode.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decode.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_decred.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_decred.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_decred.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_encode.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_encode.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_encode.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_ninv31.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_ninv31.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_ninv31.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_montmul.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_montmul.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_montmul.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_muladd.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_muladd.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_muladd.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_tmont.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_tmont.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_tmont.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_modpow.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_modpow.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_modpow.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i31_rshift.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i31_rshift.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i31_rshift.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_i32_div32.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_i32_div32.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_i32_div32.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_dec32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_dec32be.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_dec32be.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+ houji_wifi_sae_enc32be.o_INCFLAGS = -I$(HOUJI_WIFI_BEARSSL)/inc -I$(HOUJI_WIFI_BEARSSL)/src
+-houji_wifi_sae_enc32be.o_CFLAGS_ADD += -mgeneral-regs-only
++houji_wifi_sae_enc32be.o_CFLAGS_ADD += -mgeneral-regs-only -Oz
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -178,14 +178,14 @@
+ 		static char vmm_hide[384];
+ 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 ready */
+ 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
+-		const char *active_list = "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow";
++		const char *active_list = "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool";
+ 		char fallback[384];
+ 		if (state < 2) {
+ 			int expected = 0;
+ 			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
+ 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 				if (!PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide))) {
+-					strlcpy(vmm_hide, "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow", sizeof(vmm_hide));
++					strlcpy(vmm_hide, "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool", sizeof(vmm_hide));
+ 				}
+ 				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
+ 				__atomic_store_n(&vmm_hide_state, 2, __ATOMIC_RELEASE);

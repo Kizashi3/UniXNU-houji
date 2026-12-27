@@ -47,6 +47,10 @@ EXPECTED_WIFI_SHA256 = {
     "bd_n3.elf": "866c520d8f3546af587801e2f98e9280c9eeea55fd0d8be9aca76b4790d6f0c7",
     "phy_ucode20.elf": "97c6accd597026a116a36ed2a167a1d229bd00d62653bbe381c2ec814cbbe3a7",
 }
+EXPECTED_BT_SHA256 = {
+    "hmtbtfw20.tlv": "1f4948c6656268edd2ac872b2c00e8197201f90b6f5153709bece5f63f1bace9",
+    "hmtnv20.bin": "d2efc2ea06d7b69a42255d5a9294840f58ea4c9aad8a7f8c07ca033f2e2f1975",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -568,6 +572,37 @@ def extract_wifi_from_modem(modem_path: Path, wifi_out_dir: Path) -> list[dict]:
     return results
 
 
+
+def extract_bluetooth_from_img(bt_img_path: Path, bt_out_dir: Path) -> list[dict]:
+    bt_out_dir.mkdir(parents=True, exist_ok=True)
+    mdir = find_tool("mdir")
+    mcopy = find_tool("mcopy")
+    m_env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+
+    res = subprocess.run([mdir, "-b", "-i", str(bt_img_path), "::/image"], env=m_env, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"Failed to list {bt_img_path.name}:/image via mdir: {res.stderr.strip()}")
+    candidates = [line.strip().removeprefix("::/") for line in res.stdout.splitlines() if line.strip()]
+    results: list[dict] = []
+    for remote in sorted(candidates):
+        name = Path(remote).name.lower()
+        if not (name.startswith("hmtbtfw") or name.startswith("hmtnv")):
+            continue
+        dst = bt_out_dir / name
+        dst.unlink(missing_ok=True)
+        subprocess.run([mcopy, "-n", "-i", str(bt_img_path), f"::/{remote.lstrip('/')}", str(dst)], env=m_env, check=True)
+        digest = sha256_file(dst)
+        exp = EXPECTED_BT_SHA256.get(name)
+        status = ("exact-match" if digest == exp else "rom-variant") if exp else "nvm-variant"
+        if name in EXPECTED_BT_SHA256:
+            print(f"[OK] BT {name}: {dst.stat().st_size} B sha256={digest[:16]}... ({status})", flush=True)
+        results.append({"file": name, "source": remote, "bytes": dst.stat().st_size, "sha256": digest, "status": status})
+    for req_name in EXPECTED_BT_SHA256:
+        if not (bt_out_dir / req_name).is_file():
+            raise SystemExit(f"Required WCN7850 Bluetooth firmware {req_name} missing in {bt_img_path.name}")
+    print(f"[OK] Bluetooth firmware extracted: {len(results)} files -> {bt_out_dir}", flush=True)
+    return results
+
 # ---------------------------------------------------------------------------
 # 4. houji.dtb extraction & merge from vendor_boot.img + dtbo.img
 # ---------------------------------------------------------------------------
@@ -675,7 +710,7 @@ def build_houji_dtb(vendor_boot_path: Path, dtbo_path: Path, out_dtb: Path) -> d
 # ---------------------------------------------------------------------------
 # 5. Main streaming extraction pipeline
 # ---------------------------------------------------------------------------
-WANTED_TAR_RE = re.compile(r"^(uefi|vendor_boot|dtbo|modem|non-hlos|super)\.(img|elf|bin)$")
+WANTED_TAR_RE = re.compile(r"^(uefi|vendor_boot|dtbo|modem|non-hlos|bluetooth|super)\.(img|elf|bin)$")
 
 
 def main() -> int:
@@ -718,6 +753,7 @@ def main() -> int:
             and out_dtb.is_file()
             and all((device / ".cache/firmware/gpu" / f).is_file() for f in EXPECTED_GPU_SHA256)
             and all((device / ".cache/firmware/wifi" / f).is_file() for f in EXPECTED_WIFI_SHA256)
+            and all((device / ".cache/firmware/bluetooth" / f).is_file() for f in EXPECTED_BT_SHA256)
         ):
             print("[OK] All Xiaomi 14 firmware inputs already extracted; skipping")
             return 0
@@ -771,7 +807,7 @@ def main() -> int:
                     if length != member.size:
                         raise SystemExit(f"Truncated tar member {member.name}")
                     part.replace(dst)
-                    key = "uefi" if low.startswith("uefi.") else ("modem" if low in ("modem.img", "non-hlos.bin") else low)
+                    key = "uefi" if low.startswith("uefi.") else ("modem" if low in ("modem.img", "non-hlos.bin") else ("bluetooth" if low in ("bluetooth.img", "bluetooth.bin") else low))
                     kept[key] = dst
                     selected_meta.append({"file": base, "tar_path": member.name, "bytes": length, "sha256": h.hexdigest()})
                     print(f"  extracted {base} ({length / 1024**2:.1f} MiB)", flush=True)
@@ -795,6 +831,10 @@ def main() -> int:
 
         dtb_meta = build_houji_dtb(kept["vendor_boot.img"], kept["dtbo.img"], out_dtb)
         wifi_meta = extract_wifi_from_modem(kept["modem"], device / ".cache/firmware/wifi")
+        bt_meta = []
+        if "bluetooth" in kept:
+            bt_meta = extract_bluetooth_from_img(kept["bluetooth"], device / ".cache/firmware/bluetooth")
+            kept["bluetooth"].unlink(missing_ok=True)
         if args.mpss:
             if "modemfirmware.img" not in kept:
                 raise SystemExit("Missing MPSS image. Use --mpss-dir with the extracted modemfirmware_a image/ directory.")
@@ -815,6 +855,7 @@ def main() -> int:
         "gpu": gpu_meta,
         "video": video_meta,
         "wifi": wifi_meta,
+        **({"bluetooth": bt_meta} if bt_meta else {}),
         **({"mpss": mpss_meta} if args.mpss else {}),
         "seconds": round(time.monotonic() - started, 2),
         "archive_deleted": False,

@@ -208,6 +208,80 @@ def main() -> None:
             "--identifier", "org.unixnu.HoujiLocationEureka", str(loc_dylib),
         ], check=True)
 
+    bt_src = device / req.get("bt_source", "userland/HoujiBlueTool.c")
+    bt_dylib = out_dir / "HoujiBlueTool.dylib"
+    if bt_src.is_file():
+        subprocess.run([
+            "xcrun", "--sdk", "iphoneos", "clang",
+            "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
+            "-dynamiclib", "-O2", "-Wall", "-fblocks", "-Wl,-not_for_dyld_shared_cache",
+            "-install_name", "/System/Library/Extensions/HoujiBlueTool.dylib",
+            str(bt_src),
+            "-o", str(bt_dylib),
+        ], check=True)
+        subprocess.run(["strip", "-x", str(bt_dylib)], check=True)
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+            "--identifier", "org.unixnu.HoujiBlueTool", str(bt_dylib),
+        ], check=True)
+
+    bt_type0_src = device / req.get("bt_type0_source", "userland/HoujiBtType0.c")
+    bt_type0_dylib = out_dir / "HoujiBtType0.dylib"
+    if bt_type0_src.is_file():
+        subprocess.run([
+            "xcrun", "--sdk", "iphoneos", "clang",
+            "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
+            "-dynamiclib", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-not_for_dyld_shared_cache",
+            "-install_name", "/usr/lib/HoujiBtType0.dylib",
+            str(bt_type0_src),
+            "-o", str(bt_type0_dylib),
+        ], check=True)
+        subprocess.run(["strip", "-x", str(bt_type0_dylib)], check=True)
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+            "--identifier", "org.unixnu.HoujiBtType0", str(bt_type0_dylib),
+        ], check=True)
+
+    bt_patch_tool = device / req.get("bt_patch_tool", "scripts/patch-22G100-bluetoothd.py")
+    patched_btd = out_dir / "bluetoothd"
+    if bt_type0_dylib.is_file() and bt_patch_tool.is_file():
+        stock_btd_env = os.environ.get("HOUJI_STOCK_BLUETOOTHD", "")
+        stock_btd = Path(stock_btd_env).resolve() if stock_btd_env and Path(stock_btd_env).is_file() else None
+        mnt_bt = None
+        try:
+            if stock_btd is None and req.get("os_image") and Path(req["os_image"]).is_file():
+                mnt_bt = out_dir / "os-mount-bt"
+                mnt_bt.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mnt_bt), str(Path(req["os_image"]).resolve())], check=True)
+                cand = mnt_bt / "usr/sbin/bluetoothd"
+                if cand.is_file():
+                    stock_btd = cand
+            if stock_btd is not None and stock_btd.is_file():
+                ent_plist = out_dir / "bluetoothd.entitlements.plist"
+                ent_res = subprocess.run(
+                    ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(stock_btd)],
+                    capture_output=True, check=True,
+                )
+                ent_plist.write_bytes(ent_res.stdout)
+                subprocess.run([
+                    sys.executable, str(bt_patch_tool),
+                    "--input", str(stock_btd),
+                    "--output", str(patched_btd),
+                ], check=True)
+                subprocess.run([
+                    "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+                    "--identifier", "com.apple.bluetoothd",
+                    "--entitlements", str(ent_plist),
+                    "--generate-entitlement-der",
+                    str(patched_btd),
+                ], check=True)
+                print(f"Runtime patched 22G100 Type0 bluetoothd from {stock_btd}", flush=True)
+            else:
+                print("NOTE: stock 22G100 bluetoothd not supplied (os_image/HOUJI_STOCK_BLUETOOTHD); skipping Type0 bluetoothd patch", flush=True)
+        finally:
+            if mnt_bt is not None:
+                subprocess.run(["hdiutil", "detach", str(mnt_bt), "-force"], check=False)
+
     audio_out = out_dir / "audio-hal"
     audio_out.mkdir(parents=True, exist_ok=True)
     subprocess.run([
@@ -228,6 +302,25 @@ def main() -> None:
     if loc_dylib.is_file():
         entries.append(("addons/HoujiLocationEureka.dylib", 0o755, loc_dylib.read_bytes()))
         cdhashes.append(extract_cdhash(loc_dylib))
+    if bt_dylib.is_file():
+        entries.append(("addons/HoujiBlueTool.dylib", 0o755, bt_dylib.read_bytes()))
+        cdhashes.append(extract_cdhash(bt_dylib))
+    if bt_type0_dylib.is_file():
+        entries.append(("bt-lib/HoujiBtType0.dylib", 0o755, bt_type0_dylib.read_bytes()))
+        cdhashes.append(extract_cdhash(bt_type0_dylib))
+    if patched_btd.is_file():
+        entries.append(("bt-sbin/bluetoothd", 0o755, patched_btd.read_bytes()))
+        cdhashes.append(extract_cdhash(patched_btd))
+
+    bt_fw_dir = Path(os.environ.get("HOUJI_BT_FW_DIR", str(device / ".cache/firmware/bluetooth")))
+    if bt_fw_dir.is_dir():
+        bt_fw_count = 0
+        for fp in sorted(bt_fw_dir.iterdir()):
+            if fp.is_file() and (fp.name.startswith("hmtbtfw") or fp.name.startswith("hmtnv")):
+                entries.append((f"firmware/qca/{fp.name}", 0o644, fp.read_bytes()))
+                bt_fw_count += 1
+        if bt_fw_count:
+            print(f"Runtime BT firmware staged: {bt_fw_count} files from {bt_fw_dir}", flush=True)
 
     for fp in sorted(nm_bundle.rglob("*")):
         if not fp.is_file():
