@@ -86,7 +86,7 @@
 | :--- | :---: | :--- |
 | CPU | ✅ 可用 | SM8650 8 核（`1×X4 + 5×A720 + 2×A520`），`arm64e` PAC，Edge 调度，4 域 DVFS，TSENS 温控 |
 | GPU | ✅ 可用 | Adreno 750（`NativeMetal` V2），GMEM / MSAA / UBWC 4.0，一致性内存，着色器预编译种子 |
-| 蜂窝、短信与通话 | ✅ 可用 | SM8650 MPSS 基带 + IPA v5.5 硬件聚合，5G NR / 4G LTE 数据与短信，**5G SA VoNR / 4G VoLTE 双向通话**（`VoiceOnAP`、听筒/免提秒切、贴耳灭屏、飞行模式恢复） |
+| 蜂窝、短信与通话 | ✅ 可用 | SM8650 MPSS 基带 + IPA v5.5 硬件聚合，**实体双卡双待（DSDS）5G NR / 4G LTE 数据自由切换**与短信，**5G SA VoNR / 4G VoLTE 双向通话**（`VoiceOnAP`、听筒/免提秒切、贴耳灭屏、飞行模式恢复） |
 | Wi-Fi 与热点 | ✅ 可用 | WCN7850 2.4/5 GHz（VHT80 2×2 MIMO），开机自连，5 GHz 个人热点多设备共享 |
 | 屏幕显示 | ✅ 可用 | 120 Hz，DPU 10.0 UBWC 4.0 硬件直扫，硬件 VSync，自动旋转与横屏/壁纸模糊适配，D73AP 灵动岛与圆角 |
 | 存储 | ✅ 可用 | 原生 UFS 4.0（32 槽零拷贝 DMA），独立 `sda34` 根分区，100 GiB 持久化 APFS Data |
@@ -96,12 +96,12 @@
 | 视频硬解 | ✅ 可用 | `Iris33`（VPU3.3）+ `VideoToolbox` 硬解（H.264 / HEVC） |
 | 扬声器与听筒音频 | ✅ 可用 | ADSP AudioReach + 双 CS35L41 立体声外放与 `GPIO 70` 原生听筒切换，`HoujiAudio` HAL（`Speaker`/`Receiver`）与按键/静音联动 |
 | 背光与电源 | ✅ 可用 | 原生 `CoreBrightness` 自动亮度（屏下漏光补偿）与滑块联动，自动息屏/休眠唤醒，PMIC 电量遥测 |
-| 物理按键 | ✅ 可用 | 电源键锁屏与低延迟亮屏，音量键调节与 UEFI 启动菜单选择 |
+| 物理按键 | ✅ 可用 | 电源键锁屏与单次点按稳定低延迟亮屏（带抬起唤醒双向互锁），音量键调节与 UEFI 启动菜单选择 |
 | 线性马达 | ✅ 可用 | PM8550B 高压线性马达，原生 `Actuator` 触觉（长按 / 打字 / 充电 / 开关） |
 | 手电筒 | ✅ 可用 | PM8550 闪光灯 + `AVFlashlight`，锁屏 / 控制中心 / 灵动岛多档位调光 |
 | USB 通信 | ✅ 可用 | DWC3 Device，Apple `usbmuxd` / `lockdownd`，主机信任配对与低延迟调试 |
 | 键盘适配 | ✅ 可用 | 系统与第三方应用全面屏键盘几何校准与居中对齐 |
-| 定位与传感器 | ✅ 可用 | MPSS `QMI_LOC` GPS 定位；ADSP `sensorspd` + SSC 传感器集群（自动旋转、小米 14 `akm_rotv` 25 Hz 指南针、原生自动亮度、抬起唤醒、通话贴耳熄屏距感） |
+| 定位与传感器 | ✅ 可用 | MPSS `QMI_LOC` GPS 定位；ADSP `sensorspd` + SSC 传感器集群（自动旋转、小米 14 `akm_rotv` 25 Hz 指南针、原生自动亮度、防误触低通滤波抬起唤醒、通话贴耳熄屏距感） |
 | 麦克风 | ✅ 可用 | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz 采集，独立内置 `Codec` HAL 输入（语音备忘录录音与播放正常） |
 | 蓝牙 | ✅ 可用 | WCN7850 原生蓝牙 5.x（QUP2_SE6 3 Mbaud UART DMA + IBS 低功耗唤醒），Classic/BLE 扫描配对、A2DP 蓝牙音箱/耳机音频与开关复启 |
 | 锁屏密码 | ⏳ 待适配 | 持久化 Keybag 与锁屏认证 |

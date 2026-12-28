@@ -86,7 +86,7 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | :--- | :---: | :--- |
 | CPU | ✅ Working | SM8650 8-core (`1×X4 + 5×A720 + 2×A520`), `arm64e` PAC, Edge sched, 4-domain DVFS, TSENS thermal |
 | GPU | ✅ Working | Adreno 750 (`NativeMetal` V2), GMEM / MSAA / UBWC 4.0, coherent memory, precompiled shader seed |
-| Cellular, SMS &amp; Voice | ✅ Working | SM8650 MPSS baseband + IPA v5.5 aggregation, 5G NR / 4G LTE data &amp; SMS, **5G SA VoNR / 4G VoLTE two-way calls** (`VoiceOnAP`, instant earpiece/speaker switch, in-call ear blanking, Airplane Mode recovery) |
+| Cellular, SMS &amp; Voice | ✅ Working | SM8650 MPSS baseband + IPA v5.5 aggregation, **Dual-SIM (DSDS) 5G NR / 4G LTE switchable data** &amp; SMS, **5G SA VoNR / 4G VoLTE two-way calls** (`VoiceOnAP`, instant earpiece/speaker switch, in-call ear blanking, Airplane Mode recovery) |
 | Wi-Fi &amp; Hotspot | ✅ Working | WCN7850 2.4/5 GHz (VHT80 2×2 MIMO), auto-join, 5 GHz multi-client Personal Hotspot |
 | Display | ✅ Working | 120 Hz, DPU 10.0 UBWC 4.0 direct scanout, hardware VSync, landscape rotation &amp; wallpaper blur fix, D73AP Dynamic Island &amp; corners |
 | Storage | ✅ Working | Native UFS 4.0 (32-slot zero-copy DMA), dedicated `sda34` root, 100 GiB persistent APFS Data |
@@ -96,12 +96,12 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | Video Decode | ✅ Working | `Iris33` (VPU3.3) + `VideoToolbox` hardware decode (H.264 / HEVC) |
 | Speaker &amp; Earpiece Audio | ✅ Working | ADSP AudioReach + dual CS35L41 stereo speakers &amp; `GPIO 70` native earpiece switch, `HoujiAudio` HAL (`Speaker`/`Receiver`) with volume &amp; mute sync |
 | Backlight &amp; Power | ✅ Working | Native `CoreBrightness` auto-brightness (OLED leakage compensation) &amp; slider sync, auto-sleep/wake, PMIC telemetry |
-| Physical Buttons | ✅ Working | Power lock &amp; low-latency single-press wake, volume control &amp; UEFI menu navigation |
+| Physical Buttons | ✅ Working | Power lock &amp; reliable single-press wake (with bidirectional RTW interlock), volume control &amp; UEFI menu navigation |
 | Haptics | ✅ Working | PM8550B linear actuator, native `Actuator` feedback (long-press / typing / charging / toggles) |
 | Flashlight | ✅ Working | PM8550 flash + `AVFlashlight`, multi-step brightness via Lock Screen, Control Center &amp; Island |
 | USB | ✅ Working | DWC3 Device, Apple `usbmuxd` / `lockdownd`, host trust pairing &amp; low-latency debugging |
 | Keyboard Layout | ✅ Working | Full-screen width calibration &amp; centering across system and third-party apps |
-| Location &amp; Sensors | ✅ Working | MPSS `QMI_LOC` GPS; ADSP `sensorspd` + SSC hub (auto-rotation, Xiaomi 14 `akm_rotv` 25 Hz compass, native auto-brightness, raise-to-wake, in-call proximity ear-blanking) |
+| Location &amp; Sensors | ✅ Working | MPSS `QMI_LOC` GPS; ADSP `sensorspd` + SSC hub (auto-rotation, Xiaomi 14 `akm_rotv` 25 Hz compass, native auto-brightness, low-pass filtered raise-to-wake, in-call proximity ear-blanking) |
 | Microphone | ✅ Working | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz capture, dedicated built-in `Codec` HAL input (Voice Memos record &amp; playback) |
 | Bluetooth | ✅ Working | Native WCN7850 BT 5.x (QUP2_SE6 3 Mbaud UART DMA + IBS wake), Classic/BLE discovery &amp; pairing, A2DP speaker/headphone playback &amp; OFF/ON power cycle |
 | Passcode | ⏳ Planned | Persistent Keybag &amp; lock-screen authentication |
