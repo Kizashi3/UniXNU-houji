@@ -455,7 +455,9 @@ extern "C" IOReturn houji_native_touch_consumer_report(uint8_t mask)
     if (!buffer) {
         return kIOReturnNoMemory;
     }
+    if (gTouchSubmitLock) IOLockLock(gTouchSubmitLock);
     const IOReturn status = touchDevice->handleReport(buffer, kIOHIDReportTypeInput, 0);
+    if (gTouchSubmitLock) IOLockUnlock(gTouchSubmitLock);
     buffer->release();
     return status;
 }

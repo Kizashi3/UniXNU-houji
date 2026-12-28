@@ -13,6 +13,8 @@ IOReturn houji_native_touch_consumer_report(uint8_t mask);
 void houji_pmic_buttons_start(void);
 int houji_panel_is_blank(void);
 void houji_cpu_hotplug_wake_hint(void);
+void houji_sensors_note_power_press(void);
+int houji_sensors_rtw_suppress_power(int panel_blank);
 }
 
 static volatile uint32_t gHoujiSpmiBusLock = 0;
@@ -177,8 +179,8 @@ void sampleKeys(void *, wait_result_t)
         /* Allow IOHIDEventDriver to finish attaching before emitting key reports. */
         IOSleep(14000);
 
-        unsigned previous = 0, repeats = 0, reported = 0;
-        bool armed = false;
+        unsigned previous = 0, prevPhysical = 0, repeats = 0, reported = 0;
+        bool armed = false, suppressPower = false;
         for (;;) {
             const int ponStatus = readStatusByte(obs, pon);
             const int gpioStatus = ponStatus < 0 ? -3 : readStatusByte(obs, gpio);
@@ -193,38 +195,54 @@ void sampleKeys(void *, wait_result_t)
             const unsigned state = ((ponStatus & 0x80) ? kPower : 0u) |
                                    ((gpioStatus & 1) ? 0u : kVolumeUp) |
                                    ((ponStatus & 0x40) ? kVolumeDown : 0u);
-            if (previous != state) {
-                previous = state;
+            if (armed) {
+                const bool pwrRising = ((state & kPower) != 0u) && ((prevPhysical & kPower) == 0u);
+                if (pwrRising) {
+                    houji_sensors_note_power_press();
+                    const int isBlank = houji_panel_is_blank();
+                    if (houji_sensors_rtw_suppress_power(isBlank)) {
+                        suppressPower = true;
+                        IOLog("HOUJI-PMICBTN: suppressed redundant kPower press within RTW wake window (blank=%d)\n", isBlank);
+                    }
+                } else if ((state & kPower) == 0u) {
+                    suppressPower = false;
+                }
+            }
+            prevPhysical = state;
+            const unsigned effState = suppressPower ? (state & ~kPower) : state;
+
+            if (previous != effState) {
+                previous = effState;
                 repeats = 0;
             } else if (repeats < 1) {
                 ++repeats;
             }
             if (!armed) {
-                if (repeats == 1 && state == 0) {
+                if (repeats == 1 && effState == 0) {
                     armed = true;
-                    IOLog("HOUJI-PMICBTN: ready (10ms prio=81 instant-press), kPower=1 kVolumeUp=2 kVolumeDown=4\n");
+                    IOLog("HOUJI-PMICBTN: ready (10ms prio=81 instant-press + RTW-interlock), kPower=1 kVolumeUp=2 kVolumeDown=4\n");
                 }
-            } else if (reported != state) {
+            } else if (reported != effState) {
                 /* PM8550 PON_HLOS (KPDPWR/RESIN) and PMIC GPIO already hardware-debounce presses.
                  * Report press edges on the very first sample for instant short-tap response, and
                  * require 1 extra 10ms confirmation tick on release so quick taps always emit a
                  * clean >= 20ms HID pulse without mechanical release bounce. */
-                const bool hasNewPress = (state & ~reported) != 0u;
+                const bool hasNewPress = (effState & ~reported) != 0u;
                 if (hasNewPress || repeats == 1) {
-                    if ((state & kPower) && houji_panel_is_blank()) {
+                    if ((effState & kPower) && houji_panel_is_blank()) {
                         houji_cpu_hotplug_wake_hint();
                     }
-                    const IOReturn status = houji_native_touch_consumer_report((uint8_t)state);
+                    const IOReturn status = houji_native_touch_consumer_report((uint8_t)effState);
                     IOLog("HOUJI-PMICBTN: old=%x new=%x HID-return=%x\n",
-                          reported, state, (unsigned)status);
+                          reported, effState, (unsigned)status);
                     if (status != kIOReturnSuccess) {
                         IOSleep(50);
                         continue;
                     }
-                    reported = state;
+                    reported = effState;
                 }
             }
-            IOSleep((houji_panel_is_blank() && state == 0u && reported == 0u) ? kBlankPeriodMs : kPeriodMs);
+            IOSleep((houji_panel_is_blank() && effState == 0u && reported == 0u) ? kBlankPeriodMs : kPeriodMs);
         }
         if (reported && houji_native_touch_consumer_report(0) != kIOReturnSuccess) {
             IOLog("HOUJI-PMICBTN: final key release failed\n");

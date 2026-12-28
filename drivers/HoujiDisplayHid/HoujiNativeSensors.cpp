@@ -50,6 +50,7 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void houji_native_sensors_static_init(void) __asm__("__GLOBAL__sub_I_HoujiNativeSensors.cpp");
 extern "C" int houji_panel_is_blank(void);
 extern "C" void houji_panel_als_update(uint32_t lux);
+extern "C" void houji_cpu_hotplug_wake_hint(void);
 extern "C" IOReturn houji_native_touch_consumer_report(uint8_t mask);
 
 namespace {
@@ -446,7 +447,16 @@ uint8_t gCandOrient = 0;
 uint64_t gCandSinceNs = 0;
 uint64_t gOrientLastTs = 0;
 bool gWasFlatOrDown = false;
+bool gPrevBlank = false;
+bool gHaveAccelLp = false;
+int32_t gAccelLpX = 0, gAccelLpY = -1000, gAccelLpZ = 0;
+uint64_t gAccelLpLastNs = 0;
+uint64_t gBlankedAtNs = 0;
+uint64_t gRestSinceNs = 0;
+uint64_t gRaiseSinceNs = 0;
 uint64_t gLastRtwNs = 0;
+volatile uint64_t gLastRtwWakeNs = 0;
+volatile uint64_t gLastPowerBtnNs = 0;
 uint64_t gProxUncoverNs = 0;
 uint32_t gRtwEnabled = 1u;
 int32_t gLastAx = 0, gLastAy = -1000, gLastAz = 0;
@@ -661,21 +671,82 @@ __attribute__((noinline)) void updateOrientationAndRtw(int32_t ax, int32_t ay, i
     const int32_t absZ = az < 0 ? -az : az;
     const uint64_t t = nowNs();
 
-    /* Raise-to-Wake when screen is blanked and proximity is NOT covered. */
-    if (gRtwEnabled && houji_panel_is_blank()) {
-        if (absZ > 750 || ay > -250) {
-            gWasFlatOrDown = true;
-        } else if (gWasFlatOrDown && ay < -550 && absX < 450 && gLastProx != 1u &&
-                   (t - gLastRtwNs) > 2500000000ULL) {
+    /* Low-pass filter accelerometer for Raise-to-Wake (alpha = 1/4, ~60ms tau at 50Hz)
+     * so table-impact / set-down linear acceleration spikes cannot false-trigger wake. */
+    if (!gHaveAccelLp || (gAccelLpLastNs && t > gAccelLpLastNs && (t - gAccelLpLastNs) > 500000000ULL)) {
+        gAccelLpX = ax; gAccelLpY = ay; gAccelLpZ = az;
+        gHaveAccelLp = true;
+        gRaiseSinceNs = 0;
+    } else {
+        gAccelLpX += (ax - gAccelLpX + ((ax >= gAccelLpX) ? 2 : -2)) / 4;
+        gAccelLpY += (ay - gAccelLpY + ((ay >= gAccelLpY) ? 2 : -2)) / 4;
+        gAccelLpZ += (az - gAccelLpZ + ((az >= gAccelLpZ) ? 2 : -2)) / 4;
+    }
+    gAccelLpLastNs = t;
+
+    const bool isBlank = (houji_panel_is_blank() != 0);
+    if (isBlank && !gPrevBlank) {
+        gBlankedAtNs = t;
+        gWasFlatOrDown = false;
+        gRestSinceNs = 0;
+        gRaiseSinceNs = 0;
+    }
+    gPrevBlank = isBlank;
+
+    /* Raise-to-Wake when screen is blanked, past post-blank/power-button lockout, and uncovered. */
+    if (gRtwEnabled && isBlank) {
+        const uint64_t lastPwr = __atomic_load_n(&gLastPowerBtnNs, __ATOMIC_ACQUIRE);
+        const bool inBlankLockout = (gBlankedAtNs != 0ULL && t >= gBlankedAtNs && (t - gBlankedAtNs) < 1500000000ULL);
+        const bool inPwrLockout = (lastPwr != 0ULL && t >= lastPwr && (t - lastPwr) < 2000000000ULL);
+        if (inBlankLockout || inPwrLockout) {
             gWasFlatOrDown = false;
-            gLastRtwNs = t;
-            IOLog("HOUJI-SENSORS: raise-to-wake triggered (ax=%d ay=%d az=%d)\n", ax, ay, az);
-            houji_native_touch_consumer_report(1u);
-            IOSleep(40);
-            houji_native_touch_consumer_report(0u);
+            gRestSinceNs = 0;
+            gRaiseSinceNs = 0;
+        } else {
+            const int32_t axLp = gAccelLpX, ayLp = gAccelLpY, azLp = gAccelLpZ;
+            const int32_t absXLp = axLp < 0 ? -axLp : axLp;
+            const int32_t absZLp = azLp < 0 ? -azLp : azLp;
+            const bool inRest = (absZLp > 820 || ayLp > -180);
+            if (inRest) {
+                gRaiseSinceNs = 0;
+                if (!gRestSinceNs) gRestSinceNs = t;
+                else if (t >= gRestSinceNs && (t - gRestSinceNs) >= 450000000ULL) {
+                    gWasFlatOrDown = true;
+                }
+            } else {
+                gRestSinceNs = 0;
+                const int64_t magSq = (int64_t)axLp * axLp + (int64_t)ayLp * ayLp + (int64_t)azLp * azLp;
+                const bool inView = (ayLp < -620) && (azLp >= -780 && azLp <= 150) && (absXLp < 320) &&
+                                    (magSq >= 650000LL && magSq <= 1500000LL) && (gLastProx != 1u);
+                if (gWasFlatOrDown && inView) {
+                    if (!gRaiseSinceNs) {
+                        gRaiseSinceNs = t;
+                    } else if (t >= gRaiseSinceNs && (t - gRaiseSinceNs) >= 220000000ULL &&
+                               (gLastRtwNs == 0ULL || (t >= gLastRtwNs && (t - gLastRtwNs) >= 3000000000ULL))) {
+                        const uint64_t pwrNow = __atomic_load_n(&gLastPowerBtnNs, __ATOMIC_ACQUIRE);
+                        if (pwrNow == 0ULL || t < pwrNow || (t - pwrNow) >= 2000000000ULL) {
+                            gWasFlatOrDown = false;
+                            gRestSinceNs = 0;
+                            gRaiseSinceNs = 0;
+                            gLastRtwNs = t;
+                            __atomic_store_n(&gLastRtwWakeNs, t, __ATOMIC_RELEASE);
+                            IOLog("HOUJI-SENSORS: raise-to-wake triggered (lp=%d,%d,%d raw=%d,%d,%d)\n",
+                                  axLp, ayLp, azLp, ax, ay, az);
+                            houji_cpu_hotplug_wake_hint();
+                            houji_native_touch_consumer_report(1u);
+                            IOSleep(40);
+                            houji_native_touch_consumer_report(0u);
+                        }
+                    }
+                } else {
+                    gRaiseSinceNs = 0;
+                }
+            }
         }
     } else {
         gWasFlatOrDown = false;
+        gRestSinceNs = 0;
+        gRaiseSinceNs = 0;
     }
 
     uint8_t cand = 0;
@@ -853,6 +924,19 @@ extern "C" void houji_sensors_akm_rotv(int32_t qx_q16, int32_t qy_q16, int32_t q
     int32_t gzC = gLastGz - (int32_t)(gGyroBiasQ8[2] >> 8);
     sendDeviceMotionReport(gLastRawMx, gLastRawMy, gLastRawMz, bx, by, bz,
                            q, R, gxC, gyC, gzC, headDegQ16, status);
+}
+
+extern "C" void houji_sensors_note_power_press(void) {
+    __atomic_store_n(&gLastPowerBtnNs, nowNs(), __ATOMIC_RELEASE);
+}
+
+extern "C" int houji_sensors_rtw_suppress_power(int panel_blank) {
+    const uint64_t lastRtw = __atomic_load_n(&gLastRtwWakeNs, __ATOMIC_ACQUIRE);
+    if (!lastRtw) return 0;
+    const uint64_t t = nowNs();
+    if (t < lastRtw) return 0;
+    const uint64_t windowNs = panel_blank ? 1200000000ULL : 500000000ULL;
+    return (t - lastRtw) < windowNs ? 1 : 0;
 }
 
 extern "C" void houji_sensors_prox(uint8_t near) {

@@ -250,8 +250,11 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
  *
  * The same indication carries the service provisioned state. Without it CommCenter keeps baseband_service_provisioned_states at
  * kUnknown and gives up the operator name ("not provisioned"), and the interface shows no service while the modem is registered.
- * TLV 0x4f (one byte, parseLegacyTlvs): 2 is kProvisioned, 3 kNotProvisioned. TLV 0x50 and 0x51 (one byte each, slot one and two,
- * parseMutableTlvs): 2 is kCardProvisionedStateProvisioned. Slot two has no card here, so 0x51 is left out.
+ * TLV 0x4f (one byte, parseLegacyTlvs): 2 is kProvisioned (maps 2->2), 3 kNotProvisioned (3->1). TLV 0x50 and 0x51 (one byte each,
+ * slot one and two, parseMutableTlvs): mapped through {0, 3, 1, 2, 4}, so wire 3 -> 2 (kCardProvisionedStateProvisioned), while wire
+ * 2 -> 1 (kCardProvisionedStateProvisioningFailed). TLV 0x53 (one byte, DualSimCapable) and TLV 0x54 (one byte, 5GCapable)
+ * populate ActivationInfo+0x200/+0x202 so ActivationController::getDualSimCapability / kSubscriberGetDualSimCapability report DSDS
+ * capable instead of kUnknown (without 0x53 SpringBoard keeps dual SIM disabled and ignores slot two).
  *
  * TLV 0x56 and 0x57 (Slot1IsAccepted, Slot2IsAccepted, one byte, nonzero true) are the activation's verdict on each slot's SIM, the
  * SIM lock. While slot one is not accepted CommCenter logs "Baseband activation result is unexpected!" and "BB activated, but there
@@ -261,33 +264,46 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
  * Whether a slot holds a SIM at all is the slot's own record in ActivationInfo (slot one at +0x60, its present flag at +0x110; slot
  * two at +0x110, flag at +0x1c0). parseMutableTlvs fills slot one's record, and sets the flag, from TLV 0x42 (ActivationIccidSlot1,
  * 10 bytes); 0x43 is its IMSI (8 bytes), 0x44 and 0x45 its GIDs, 0x46 to 0x49 the same for slot two. ActivationInfo +0x1c8 is the OR of
- * the two flags, and pp reads it: without 0x42 every activation query ends in "BB activated, but there is no SIM". pp then hands the
+ * the two flags, and pp reads it: without 0x42 every activation query ends in "BB activated, but there is no SIM". pp then hands each
  * slot's ICCID and IMSI to carrier bundle matching (kCTPostponementInfoICCID, kCTPostponementInfoIMSI) through
  * createActivationStringFromData, which prints the bytes as hex and drops a trailing F: both are BCD in reading order, padded with F.
  * With the ICCID alone matching answers "There is no CarrierID or SIM Info present", the bundle technology stays kUnknown and the
- * carrier bundle is never set up (no APN, no data context). So both, as read from the card, go into the indication once known.
+ * carrier bundle is never set up (no APN, no data context). So each slot's ICCID and IMSI, as read from its card, go into the
+ * indication once known, and TLV 0x51 is emitted once slot two has a SIM.
  */
 #define CBD_SVC_BSP 0xe2u
 #define CBD_BSP_ACTIVATION_REGISTER 0xb00cu
 #define CBD_ACTIVATED 0u
 #define CBD_PROVISIONED 2u
+#define CBD_CARD_PROVISIONED 3u
 #define CBD_ACCEPTED 1u
 #define CBD_ICCID_BYTES 10u
 #define CBD_IMSI_BYTES 8u
-#define CBD_ACTIVATION_TLVS 20u
-#define CBD_ACTIVATION_SIM_TLVS (CBD_ACTIVATION_TLVS + 3u + CBD_ICCID_BYTES + 3u + CBD_IMSI_BYTES)
-static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room, const uint8_t *iccid, const uint8_t *imsi)
+#define CBD_ACTIVATION_TLVS 32u
+#define CBD_ACTIVATION_SIM_TLVS (CBD_ACTIVATION_TLVS + 2u * (3u + CBD_ICCID_BYTES + 3u + CBD_IMSI_BYTES))
+static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room,
+    const uint8_t *iccid1, const uint8_t *imsi1,
+    const uint8_t *iccid2, const uint8_t *imsi2)
 {
-    const uint8_t state = CBD_ACTIVATED, provisioned = CBD_PROVISIONED, accepted = CBD_ACCEPTED;
-    const uint32_t need = CBD_ACTIVATION_TLVS + (iccid ? 3u + CBD_ICCID_BYTES : 0u) + (iccid && imsi ? 3u + CBD_IMSI_BYTES : 0u);
+    const uint8_t state = CBD_ACTIVATED, legacy_prov = CBD_PROVISIONED, card_prov = CBD_CARD_PROVISIONED, accepted = CBD_ACCEPTED, enabled = 1u;
+    const uint32_t need = CBD_ACTIVATION_TLVS
+        + (iccid1 ? 3u + CBD_ICCID_BYTES : 0u)
+        + (iccid1 && imsi1 ? 3u + CBD_IMSI_BYTES : 0u)
+        + (iccid2 ? 3u + CBD_ICCID_BYTES : 0u)
+        + (iccid2 && imsi2 ? 3u + CBD_IMSI_BYTES : 0u);
     if (room < need) return 0;
     uint32_t w = cbd_tlv(tlvs, room, 0x01, &state, 1);
-    w += cbd_tlv(tlvs + w, room - w, 0x4f, &provisioned, 1);
-    w += cbd_tlv(tlvs + w, room - w, 0x50, &provisioned, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x4f, &legacy_prov, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x50, &card_prov, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x51, &card_prov, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x53, &enabled, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x54, &enabled, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
-    if (iccid) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid, CBD_ICCID_BYTES);
-    if (iccid && imsi) w += cbd_tlv(tlvs + w, room - w, 0x43, imsi, CBD_IMSI_BYTES);
+    if (iccid1) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid1, CBD_ICCID_BYTES);
+    if (iccid1 && imsi1) w += cbd_tlv(tlvs + w, room - w, 0x43, imsi1, CBD_IMSI_BYTES);
+    if (iccid2) w += cbd_tlv(tlvs + w, room - w, 0x46, iccid2, CBD_ICCID_BYTES);
+    if (iccid2 && imsi2) w += cbd_tlv(tlvs + w, room - w, 0x47, imsi2, CBD_IMSI_BYTES);
     return w;
 }
 
@@ -300,24 +316,26 @@ static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room, const 
  * takes them as an Apple modem would and drops them, as it drops the images sahara sends. */
 #define CBD_BSP_SEND_FILE 0xa000u
 #define CBD_BSP_SET_CONFIG 0xe00du
-struct cbd_file_segment { uint16_t type, segment, count; uint32_t bytes; };
+struct cbd_file_segment { uint16_t type, segment, count; uint32_t bytes; uint8_t subscription; };
 static inline int cbd_bsp_file_segment(const uint8_t *sdu, uint32_t n, struct cbd_file_segment *f)
 {
-    uint32_t len = 0;
+    uint32_t len = 0, slen = 0;
     if (!cbd_sdu_ok(sdu, n) || sdu[0] != 0u || cbd_rd16(sdu + 3) != CBD_BSP_SEND_FILE) return 0;
     const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
     if (!v || len < 6u) return 0;
+    const uint8_t *sub = cbd_find(sdu, n, 0x10, &slen);
     f->type = cbd_rd16(v); f->segment = cbd_rd16(v + 2); f->count = cbd_rd16(v + 4); f->bytes = len - 6u;
+    f->subscription = (sub && slen == 1u && sub[0] != 0u) ? sub[0] : 1u;
     return f->count && f->segment < f->count;
 }
 /* When a file's last segment is answered CommCenter logs "complete, waiting for indication from baseband" and waits 22 seconds for
  * FileTransferStatus, BSP indication 0xa001 (QMIBasebandSettingsDriver::bootstrap): TLV 0x01 {u8 QMIFileType, the type the segments
- * carried; u8 QMIFileTransferResult, 0 success}, TLV 0x10 SubscriptionID (one byte, 1 for slot one, as the BSP requests carry it).
+ * carried; u8 QMIFileTransferResult, 0 success}, TLV 0x10 SubscriptionID (echoed from the BSP request: 1 for slot one, 2 for slot two).
  * Without it the push times out as failed and the configuration is not cached. */
 #define CBD_BSP_FILE_TRANSFER_STATUS 0xa001u
 static inline uint32_t cbd_bsp_file_done(const struct cbd_file_segment *f, uint8_t *tlvs, uint32_t room)
 {
-    const uint8_t status[2] = { (uint8_t)f->type, 0 }, subscription = 1;
+    const uint8_t status[2] = { (uint8_t)f->type, 0 }, subscription = f->subscription ? f->subscription : 1u;
     if (room < 9u) return 0;
     uint32_t w = cbd_tlv(tlvs, room, 0x01, status, 2);
     w += cbd_tlv(tlvs + w, room - w, 0x10, &subscription, 1);
@@ -370,6 +388,17 @@ static inline uint32_t cbd_uim_read_file(const uint8_t *sdu, uint32_t n)
     if (!cbd_sdu_ok(sdu, n) || sdu[0] != 0u || cbd_rd16(sdu + 3) != CBD_UIM_READ_TRANSPARENT) return 0;
     const uint8_t *file = cbd_find(sdu, n, 0x02, &len);
     return file && len >= 3u ? cbd_rd16(file) : 0u;
+}
+/* QMI_UIM TLV 0x01 Session Information byte 0 (qmi-enums-uim.h):
+ * Slot 1 (0): 0=PriGW, 1=Pri1x, 4=Nonprov1, 6=Card1, 8=Logical1
+ * Slot 2 (1): 2=SecGW, 3=Sec1x, 5=Nonprov2, 7=Card2, 9=Logical2 */
+static inline uint8_t cbd_uim_read_slot(const uint8_t *sdu, uint32_t n, uint8_t *sess_out)
+{
+    uint32_t len = 0;
+    const uint8_t *sess = cbd_find(sdu, n, 0x01, &len);
+    const uint8_t st = (sess && len >= 1u) ? sess[0] : 0u;
+    if (sess_out) *sess_out = st;
+    return (st == 2u || st == 3u || st == 5u || st == 7u || st == 9u) ? 1u : 0u;
 }
 /* The content of a successful read, at most room bytes: its length, or 0. */
 static inline uint32_t cbd_uim_read_content(const uint8_t *sdu, uint32_t n, uint8_t *out, uint32_t room)

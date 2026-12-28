@@ -70,8 +70,9 @@ struct bb_heap_state {
   struct cbe esim;
   uint64_t trace_key[BB_TRACE_KINDS];
   uint32_t trace_count[BB_TRACE_KINDS];
-  struct cbd_nas_pref nas_pref;
-  struct cbd_dsd_ui dsd_ui;
+  struct cbd_nas_pref nas_pref[2];
+  struct cbd_dsd_ui dsd_ui[2];
+  uint8_t dsd_sub[CBQ_MAX_CLIENTS];
   struct cbn_mux nasmux;
   struct cbg_state gps;
   uint8_t nas_out[4096];
@@ -98,6 +99,7 @@ static bb_heap_state *bb_s;
 #define bb_trace_count (bb_s->trace_count)
 #define bb_nas         (bb_s->nas_pref)
 #define bb_dsd_ui      (bb_s->dsd_ui)
+#define bb_dsd_sub     (bb_s->dsd_sub)
 #define bb_nasmux      (bb_s->nasmux)
 #define bb_gps         (bb_s->gps)
 #define bb_nas_out     (bb_s->nas_out)
@@ -192,7 +194,8 @@ static void bb_init(void)
   cbe_set_cache(&bb_esim, cache, cache ? cache_bytes : 0);
   cbc_init(&bb_control);
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
-  cbd_nas_pref_init(&bb_nas);
+  cbd_nas_pref_init(&bb_nas[0]);
+  cbd_nas_pref_init(&bb_nas[1]);
 }
 
 // Probe: QMI header fields of each message (service, type, message, transaction, length, QMI error), never TLV contents, so no APN,
@@ -488,12 +491,13 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
       uint32_t rm_len = 0;
       const uint8_t *rm = cbd_find(sdu, r.len, 0x01u, &rm_len);
       const uint16_t rat_mask = (rm && rm_len >= 2u) ? cbd_rd16(rm) : 0u;
+      const uint32_t nsub = (pool == CBN_POOL_SUB1) ? 1u : 0u;
       if ((rat_mask & CBD_NAS_MODE_LTE) && !(rat_mask & CBD_NAS_MODE_NR5G)) {
         const uint16_t saved = bb_s->lte_reselect_active
             ? bb_s->lte_reselect_saved_pref
-            : (bb_nas.cur_mode_pref ? bb_nas.cur_mode_pref
-               : (bb_nas.base_mode_pref ? bb_nas.base_mode_pref : CBD_NAS_MODE_DEFAULT));
-        if ((saved & CBD_NAS_MODE_NR5G) && bb_nas.nr != 0) {
+            : (bb_nas[nsub].cur_mode_pref ? bb_nas[nsub].cur_mode_pref
+               : (bb_nas[nsub].base_mode_pref ? bb_nas[nsub].base_mode_pref : CBD_NAS_MODE_DEFAULT));
+        if ((saved & CBD_NAS_MODE_NR5G) && bb_nas[nsub].nr != 0) {
           const uint16_t lte_pref = (uint16_t)((saved & ~CBD_NAS_MODE_NR5G) | CBD_NAS_MODE_LTE);
           if (!bb_s->lte_reselect_active) {
             bb_s->lte_reselect_saved_pref = saved;
@@ -504,15 +508,15 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
             bb_nas_send_mode_pref(pool, lte_pref, "NAS 0x00e2 LTE reselect");
           } else {
             bb_s->lte_reselect_restore_at = bb_now_ms() + 45000u;
-            if ((bb_nas.cur_mode_pref & CBD_NAS_MODE_NR5G) != 0u) {
+            if ((bb_nas[nsub].cur_mode_pref & CBD_NAS_MODE_NR5G) != 0u) {
               bb_nas_send_mode_pref(pool, lte_pref, "NAS 0x00e2 LTE reselect retry");
             } else {
               printf("COACHZ nas: NAS 0x00e2 answered ok (LTE fallback already active, extended 45s)\n");
             }
           }
         } else {
-          printf("COACHZ nas: NAS 0x00e2 rat=0x%04x answered ok (NR5G already off, cur=0x%04x)\n",
-                 (unsigned)rat_mask, (unsigned)bb_nas.cur_mode_pref);
+          printf("COACHZ nas: NAS 0x00e2 rat=0x%04x answered ok (sub=%u NR5G already off, cur=0x%04x)\n",
+                 (unsigned)rat_mask, nsub, (unsigned)bb_nas[nsub].cur_mode_pref);
         }
       } else if (rat_mask == 0u || (rat_mask & CBD_NAS_MODE_NR5G)) {
         if (bb_s->lte_reselect_active) {
@@ -545,7 +549,22 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
       }
     }
   }
-  const struct cbd_nas_fix nf = cbd_nas_sys_sel_fix(&bb_nas, r.service, sdu, r.len, bb_fix, sizeof bb_fix);
+  if (r.service == CBD_SVC_DSD && cbd_sdu_ok(sdu, r.len) && sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == 0x0034u) {
+    uint32_t blen = 0;
+    const uint8_t *bv = cbd_find(sdu, r.len, 0x01u, &blen);
+    const uint32_t dslot = r.local_port - CBQ_PORT_BASE;
+    if (bv && blen >= 4u && dslot < CBQ_MAX_CLIENTS) {
+      const uint32_t bsub = cbd_rd32(bv);
+      bb_dsd_sub[dslot] = (bsub == 2u) ? 1u : 0u;
+    }
+  }
+  uint32_t nas_sub = 0u;
+  if (r.service == CBN_SVC_NAS) {
+    const uint32_t nslot = r.local_port - CBQ_PORT_BASE;
+    if (nslot < CBQ_MAX_CLIENTS && bb_nasmux.client[nslot].active && bb_nasmux.client[nslot].pool == CBN_POOL_SUB1)
+      nas_sub = 1u;
+  }
+  const struct cbd_nas_fix nf = cbd_nas_sys_sel_fix(&bb_nas[nas_sub], r.service, sdu, r.len, bb_fix, sizeof bb_fix);
   if (bb_s->lte_reselect_active && r.service == CBN_SVC_NAS && cbd_sdu_ok(sdu, r.len) &&
       sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == CBD_NAS_SET_SYS_SEL_PREF) {
     uint32_t mp_len = 0;
@@ -558,9 +577,9 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
   const uint8_t *nas_payload = sdu;
   uint32_t nas_len = r.len;
   if (nf.len) {
-    printf("COACHZ baseband: NAS 0x33 translated: apple(nr=%d lte=%d 3g=%d 2g=%d) -> mode_pref 0x%04x (base 0x%04x) nr_dis=%u(%u)\n",
-           (int)bb_nas.nr, (int)bb_nas.lte, (int)bb_nas.umts, (int)bb_nas.gsm,
-           (unsigned)nf.mode_pref, (unsigned)bb_nas.base_mode_pref,
+    printf("COACHZ baseband: NAS 0x33 translated (sub=%u): apple(nr=%d lte=%d 3g=%d 2g=%d) -> mode_pref 0x%04x (base 0x%04x) nr_dis=%u(%u)\n",
+           nas_sub, (int)bb_nas[nas_sub].nr, (int)bb_nas[nas_sub].lte, (int)bb_nas[nas_sub].umts, (int)bb_nas[nas_sub].gsm,
+           (unsigned)nf.mode_pref, (unsigned)bb_nas[nas_sub].base_mode_pref,
            (unsigned)nf.has_nr_disable, (unsigned)nf.nr_disable_val);
     nas_payload = bb_fix;
     nas_len = nf.len;
@@ -590,6 +609,10 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
 
 // eSIM control runs on the same QRTR owner as the other QMI traffic (bb_lock held).
 // Only explicit VINYL commands may switch slots or send an APDU. Idle discovery reads slot status.
+static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_iccid_known[2], bb_imsi_known[2];
+static uint8_t bb_act_known, bb_act_channel, bb_act_cid;
+static void bb_activation_indicate(void);
+
 static void bb_esim_step(void)
 {
   if (!bb_esim_in || !bb_esim_resp) return;
@@ -640,31 +663,46 @@ static void bb_esim_step(void)
     if (bb_ch[channel].count == queued) { bb_esim.done_chunk = chunk; bb_esim.done_pending = (uint8_t)pending; break; }
   }
   struct cbe_event event;
-  while (cbe_take_event(&bb_esim, &event))
+  while (cbe_take_event(&bb_esim, &event)) {
     printf("COACHZ baseband: esim event %u a%u b%u c%u d%u e%u\n", event.kind, event.a, event.b, event.c, event.d, event.e);
+    if (event.kind == CBE_EV_SLOTS) {
+      printf("COACHZ baseband: UIM slot_status n=%u s1(pres=%u act=%u log=%u) s2(pres=%u act=%u log=%u)\n",
+             bb_esim.slots.count,
+             bb_esim.slots.present[0], bb_esim.slots.is_active[0], bb_esim.slots.logical_of[0],
+             bb_esim.slots.present[1], bb_esim.slots.is_active[1], bb_esim.slots.logical_of[1]);
+    }
+  }
 }
 
-// The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot one's ICCID and IMSI once the card gave them.
-static uint8_t bb_iccid[CBD_ICCID_BYTES], bb_imsi[CBD_IMSI_BYTES], bb_iccid_known, bb_imsi_known, bb_act_known, bb_act_channel, bb_act_cid;
+// The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot 1 & slot 2 ICCID/IMSI once read.
 static void bb_activation_indicate(void)
 {
   if (!bb_act_known) return;
   uint8_t tlvs[CBD_ACTIVATION_SIM_TLVS];
-  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs, bb_iccid_known ? bb_iccid : nullptr, bb_imsi_known ? bb_imsi : nullptr);
+  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs,
+      bb_iccid_known[0] ? bb_iccid[0] : nullptr, bb_imsi_known[0] ? bb_imsi[0] : nullptr,
+      bb_iccid_known[1] ? bb_iccid[1] : nullptr, bb_imsi_known[1] ? bb_imsi[1] : nullptr);
   const uint32_t n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, bb_act_cid, tlvs, t, bb_out, sizeof bb_out);
   if (n) bb_push(bb_act_channel, bb_out, n);
 }
 
-// CommCenter's own EF_ICCID and EF_IMSI reads: the request's client, transaction and file, so the answer can be recognized. Never logged.
-struct bb_sim_read { uint8_t used, channel, cid; uint16_t txn, file; };
-static bb_sim_read bb_sim_reads[8];
+// CommCenter's own EF_ICCID and EF_IMSI reads: the request's client, transaction, slot and file. Never logs card values.
+struct bb_sim_read { uint8_t used, channel, cid, slot, sess; uint16_t txn, file; };
+static bb_sim_read bb_sim_reads[16];
 static uint32_t bb_sim_next;
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu)
 {
   if (r.service != CBD_SVC_UIM) return;
   const uint32_t file = cbd_uim_read_file(sdu, r.len);
   if (file != CBD_EF_ICCID && file != CBD_EF_IMSI) return;
-  bb_sim_reads[bb_sim_next++ % 8] = { 1, r.channel, r.cid, cbd_rd16(sdu + 1), (uint16_t)file };
+  uint8_t sess = 0;
+  const uint8_t slot = cbd_uim_read_slot(sdu, r.len, &sess);
+  static uint32_t uim_req_log = 0;
+  if (uim_req_log++ < 12u) {
+    printf("COACHZ baseband: UIM 0x0020 req file=0x%04x cid=%u sess=%u -> slot=%u\n",
+           file, (unsigned)r.cid, (unsigned)sess, (unsigned)(slot + 1u));
+  }
+  bb_sim_reads[bb_sim_next++ % 16u] = { 1, r.channel, r.cid, slot, sess, cbd_rd16(sdu + 1), (uint16_t)file };
 }
 static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
@@ -676,39 +714,96 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
     const uint32_t len = cbd_uim_read_content(sdu, n, ef, sizeof ef);
     const bool iccid = q.file == CBD_EF_ICCID;
     if (iccid ? !cbd_iccid_from_ef(ef, len, value) : !cbd_imsi_from_ef(ef, len, value)) return;
-    uint8_t *have = iccid ? bb_iccid : bb_imsi, *known = iccid ? &bb_iccid_known : &bb_imsi_known;
+    const uint8_t s = q.slot < 2u ? q.slot : 0u;
+    uint8_t *have = iccid ? bb_iccid[s] : bb_imsi[s];
+    uint8_t *known = iccid ? &bb_iccid_known[s] : &bb_imsi_known[s];
     const uint32_t size = iccid ? CBD_ICCID_BYTES : CBD_IMSI_BYTES;
     if (*known && !memcmp(value, have, size)) return;
     memcpy(have, value, size); *known = 1;
-    printf("COACHZ baseband: slot one %s read from the card, activation indication %s\n", iccid ? "ICCID" : "IMSI",
+    printf("COACHZ baseband: slot %u %s read from the card (sess=%u), activation indication %s\n",
+           (unsigned)(s + 1u), iccid ? "ICCID" : "IMSI", (unsigned)q.sess,
            bb_act_known ? "sent again with it" : "waits for registration");
     bb_activation_indicate();
     return;
   }
 }
 
-static void bb_dsd_emit_clear(void)
+// Zero-PII diagnostic summary of QMI_UIM 0x002f (GetCardStatus resp) and 0x0032 (CardStatusChange ind) TLV 0x10.
+static void bb_uim_diag_rx(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
-  if (!bb_dsd_ui.known || !bb_dsd_ui.last_ui_5g) return;
-  if (cbq_client_find(&bb_qmux, bb_dsd_ui.channel, CBD_SVC_DSD, bb_dsd_ui.cid) < 0) {
-    bb_dsd_ui.known = 0;
+  if (r.service != CBD_SVC_UIM || !cbd_sdu_ok(sdu, n)) return;
+  const uint32_t msg = cbd_rd16(sdu + 3);
+  if (!((sdu[0] == CBQ_QMI_RESPONSE && msg == CBE_UIM_GET_CARD_STATUS && !cbd_error(sdu, n)) ||
+        (sdu[0] == CBQ_QMI_INDICATION && msg == CBE_UIM_CARD_STATUS_CHANGE))) return;
+  uint32_t len = 0;
+  const uint8_t *cs = cbd_find(sdu, n, 0x10, &len);
+  if (!cs || len < 9u) return;
+  const uint16_t gw_pri = cbd_rd16(cs + 0);
+  const uint16_t gw_sec = cbd_rd16(cs + 4);
+  const uint8_t cards = cs[8];
+  uint8_t st[2] = { 0xffu, 0xffu }, err[2] = { 0xffu, 0xffu }, apps[2] = { 0u, 0u };
+  uint32_t at = 9u;
+  for (uint32_t c = 0; c < cards && at + 6u <= len; c++) {
+    const uint8_t c_st = cs[at], c_err = cs[at + 4], c_apps = cs[at + 5];
+    if (c < 2u) { st[c] = c_st; err[c] = c_err; apps[c] = c_apps; }
+    at += 6u;
+    for (uint32_t a = 0; a < c_apps; a++) {
+      if (at + 7u > len) { at = len; break; }
+      const uint8_t aid_len = cs[at + 6];
+      if (at + 14u + aid_len > len) { at = len; break; }
+      at += 14u + aid_len;
+    }
+  }
+  static uint64_t last_sig = ~0ULL;
+  static uint32_t log_cnt = 0;
+  const uint64_t sig = ((uint64_t)gw_pri) | ((uint64_t)gw_sec << 16) | ((uint64_t)cards << 32) |
+      ((uint64_t)st[0] << 40) | ((uint64_t)err[0] << 44) | ((uint64_t)st[1] << 48) | ((uint64_t)err[1] << 52) |
+      ((uint64_t)(apps[0] & 0xfu) << 56) | ((uint64_t)(apps[1] & 0xfu) << 60);
+  if (sig != last_sig || log_cnt < 2u) {
+    last_sig = sig;
+    log_cnt++;
+    printf("COACHZ baseband: UIM 0x%04x gw_pri=0x%04x gw_sec=0x%04x cards=%u c0(st=%u err=%u apps=%u) c1(st=%u err=%u apps=%u)\n",
+           msg, gw_pri, gw_sec, cards, st[0], err[0], apps[0], st[1], err[1], apps[1]);
+  }
+}
+
+static uint32_t bb_sub_for_client(uint8_t channel, uint32_t service, uint8_t cid)
+{
+  const int idx = cbq_client_find(&bb_qmux, channel, service, cid);
+  if (idx < 0 || (uint32_t)idx >= CBQ_MAX_CLIENTS) return 0u;
+  if (service == CBN_SVC_NAS) {
+    return (bb_nasmux.client[idx].active && bb_nasmux.client[idx].pool == CBN_POOL_SUB1) ? 1u : 0u;
+  }
+  if (service == CBD_SVC_DSD) {
+    return bb_dsd_sub[idx] ? 1u : 0u;
+  }
+  return 0u;
+}
+
+static void bb_dsd_emit_clear(uint32_t sub)
+{
+  struct cbd_dsd_ui &du = bb_dsd_ui[sub & 1u];
+  if (!du.known || !du.last_ui_5g) return;
+  if (cbq_client_find(&bb_qmux, du.channel, CBD_SVC_DSD, du.cid) < 0) {
+    du.known = 0;
     return;
   }
   uint8_t tlvs[32];
-  const uint32_t t = cbd_dsd_ui_tlv_clear(bb_dsd_ui.last_tech, bb_dsd_ui.last_rat, bb_dsd_ui.last_so_lo, bb_dsd_ui.last_so_hi, tlvs, sizeof tlvs);
-  const uint32_t m = cbq_private_indication(CBD_DSD_UI_INFO_IND, CBD_SVC_DSD, bb_dsd_ui.cid, tlvs, t, bb_out, sizeof bb_out);
-  if (m) bb_push(bb_dsd_ui.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, m);
-  bb_dsd_ui.last_ui_5g = 0;
-  printf("COACHZ baseband: DSD 0x6a cleared stale 5G ui_mask on rat=%u (5G disabled)\n", bb_dsd_ui.last_rat);
+  const uint32_t t = cbd_dsd_ui_tlv_clear(du.last_tech, du.last_rat, du.last_so_lo, du.last_so_hi, tlvs, sizeof tlvs);
+  const uint32_t m = cbq_private_indication(CBD_DSD_UI_INFO_IND, CBD_SVC_DSD, du.cid, tlvs, t, bb_out, sizeof bb_out);
+  if (m) bb_push(du.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, m);
+  du.last_ui_5g = 0;
+  printf("COACHZ baseband: DSD 0x6a cleared stale 5G ui_mask (sub=%u rat=%u, 5G disabled)\n", sub & 1u, du.last_rat);
 }
 
 static void bb_nas_dsd_after_rx(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
   if (r.service == CBD_SVC_NAS) {
-    if (cbd_nas_pref_observe(&bb_nas, r.service, sdu, n)) {
-      if (bb_nas.nr == 0 && (bb_nas.cur_mode_pref & CBD_NAS_MODE_NR5G) == 0u &&
-          bb_dsd_ui.known && bb_dsd_ui.last_ui_5g && bb_dsd_ui.last_rat != CBD_DSD_RAT_5G) {
-        bb_dsd_emit_clear();
+    const uint32_t sub = bb_sub_for_client(r.channel, CBD_SVC_NAS, r.cid);
+    if (cbd_nas_pref_observe(&bb_nas[sub], r.service, sdu, n)) {
+      if (bb_nas[sub].nr == 0 && (bb_nas[sub].cur_mode_pref & CBD_NAS_MODE_NR5G) == 0u &&
+          bb_dsd_ui[sub].known && bb_dsd_ui[sub].last_ui_5g && bb_dsd_ui[sub].last_rat != CBD_DSD_RAT_5G) {
+        bb_dsd_emit_clear(sub);
       }
     }
     return;
@@ -717,15 +812,17 @@ static void bb_nas_dsd_after_rx(const struct cbq_result &r, const uint8_t *sdu, 
     uint32_t len = 0;
     const uint8_t *v = cbd_find(sdu, n, 0x10, &len);
     if (v && len >= 17u && v[0] >= 1u) {
-      bb_dsd_ui.known = 1;
-      bb_dsd_ui.channel = r.channel;
-      bb_dsd_ui.cid = r.cid;
-      bb_dsd_ui.last_tech = cbd_rd32(v + 1);
-      bb_dsd_ui.last_rat = cbd_rd32(v + 5);
-      bb_dsd_ui.last_so_lo = cbd_rd32(v + 9);
-      bb_dsd_ui.last_so_hi = cbd_rd32(v + 13);
-      if (bb_nas.nr == 0 && bb_dsd_ui.last_rat != CBD_DSD_RAT_5G && (bb_dsd_ui.last_so_hi & 0x0000ff00u) == 0u && bb_dsd_ui.last_ui_5g) {
-        bb_dsd_emit_clear();
+      const uint32_t sub = bb_sub_for_client(r.channel, CBD_SVC_DSD, r.cid);
+      struct cbd_dsd_ui &du = bb_dsd_ui[sub];
+      du.known = 1;
+      du.channel = r.channel;
+      du.cid = r.cid;
+      du.last_tech = cbd_rd32(v + 1);
+      du.last_rat = cbd_rd32(v + 5);
+      du.last_so_lo = cbd_rd32(v + 9);
+      du.last_so_hi = cbd_rd32(v + 13);
+      if (bb_nas[sub].nr == 0 && du.last_rat != CBD_DSD_RAT_5G && (du.last_so_hi & 0x0000ff00u) == 0u && du.last_ui_5g) {
+        bb_dsd_emit_clear(sub);
       }
     }
   }
@@ -757,7 +854,7 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
       const uint32_t d = cbd_bsp_file_done(&f, done, sizeof done);
       const uint32_t m = cbq_private_indication(CBD_BSP_FILE_TRANSFER_STATUS, r.service, r.cid, done, d, bb_out, sizeof bb_out);
       if (m) bb_push(channel, bb_out, m);
-      printf("COACHZ baseband: carrier file type %u taken (%u segments, last %u bytes), dropped, transfer status sent\n", f.type, f.count, f.bytes);
+      printf("COACHZ baseband: carrier file type %u sub %u taken (%u segments, last %u bytes), dropped, transfer status sent\n", f.type, f.subscription, f.count, f.bytes);
     }
     return 1;
   }
@@ -779,9 +876,9 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     if (n) bb_push(channel, bb_out, n);
     bb_act_known = 1; bb_act_channel = (uint8_t)channel; bb_act_cid = r.cid;
     bb_activation_indicate();
-    if (bb_activations++ < 4)
-      printf("COACHZ baseband: activation register answered, state activated, slot one ICCID %s, IMSI %s\n", bb_iccid_known ? "included" : "not read yet",
-             bb_imsi_known ? "included" : "not read yet");
+    if (bb_activations++ < 6)
+      printf("COACHZ baseband: activation register answered, dsds=1 5g=1 card_prov=3, s1(iccid=%u imsi=%u) s2(iccid=%u imsi=%u)\n",
+             bb_iccid_known[0], bb_imsi_known[0], bb_iccid_known[1], bb_imsi_known[1]);
     return 1;
   }
   if (r.service == CBD_SVC_MFSE && message == CBD_MFSE_REGISTER_SYNC_IND) {
@@ -1020,7 +1117,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (!data[4] && cbq_rd16(data + CBQ_HDR + 2) == CBQ_CTL_SYNC) {
       if (bb_act_known && bb_act_channel == channel) bb_act_known = 0;
       for (auto &q : bb_sim_reads) if (q.used && q.channel == qmux) q.used = 0;
-      if (bb_dsd_ui.known && bb_dsd_ui.channel == qmux) bzero(&bb_dsd_ui, sizeof bb_dsd_ui);
+      for (uint32_t si = 0; si < 2u; si++)
+        if (bb_dsd_ui[si].known && bb_dsd_ui[si].channel == qmux) bzero(&bb_dsd_ui[si], sizeof bb_dsd_ui[si]);
       if (bb_gps.pds_client_valid && bb_gps.pds_channel == qmux) bb_gps.pds_client_valid = 0u;
     }
     // The first WDS client ABM takes: set the data port up as ModemManager does before its first bind.
@@ -1577,7 +1675,8 @@ public:
       bzero(bb_sim_reads, sizeof bb_sim_reads);
       bzero(bb_pdp_clients, sizeof bb_pdp_clients);
       bzero(bb_pdp_owners, sizeof bb_pdp_owners);
-      bzero(&bb_dsd_ui, sizeof bb_dsd_ui);
+      bzero(bb_dsd_ui, sizeof bb_dsd_ui);
+      bzero(bb_dsd_sub, sizeof bb_dsd_sub);
     }
     IOLockUnlock(bb_lock);
     if (selector == CBC_RESET_MODEM || selector == CBC_POWER || selector == CBC_POWERCYCLE)
@@ -1894,14 +1993,16 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     uint32_t fixed = cbe_card_status_fix(&bb_esim, r.service,
       static_cast<const uint8_t *>(body), size, bb_fix, sizeof bb_fix);
     if (!fixed && r.service == CBD_SVC_DSD) {
-      fixed = cbd_dsd_ui_fix(&bb_nas, &bb_dsd_ui, r.service, r.channel, r.cid, sdu, size, bb_fix, sizeof bb_fix);
-      if (fixed) printf("COACHZ baseband: DSD 0x6a clamped 5G ui_mask=0 on rat=%u (5G disabled)\n", bb_dsd_ui.last_rat);
+      const uint32_t dsub = bb_sub_for_client(r.channel, CBD_SVC_DSD, r.cid);
+      fixed = cbd_dsd_ui_fix(&bb_nas[dsub], &bb_dsd_ui[dsub], r.service, r.channel, r.cid, sdu, size, bb_fix, sizeof bb_fix);
+      if (fixed) printf("COACHZ baseband: DSD 0x6a clamped 5G ui_mask=0 (sub=%u rat=%u, 5G disabled)\n", dsub, bb_dsd_ui[dsub].last_rat);
     }
     if (fixed) {
       cbq_frame_header(bb_out, fixed, r.service, r.cid);
       memcpy(bb_out + CBQ_HDR, bb_fix, fixed);
       bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, CBQ_HDR + fixed);
     } else bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, r.len);
+    bb_uim_diag_rx(r, sdu, size);
     bb_sim_answer(r, sdu, size);   // after the answer itself: bb_activation_indicate reuses bb_out
     bb_nas_dsd_after_rx(r, sdu, size);
     bb_pdp_after_rx(dst_port, r, sdu, size);

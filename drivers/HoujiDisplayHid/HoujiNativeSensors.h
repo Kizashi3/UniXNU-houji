@@ -17,6 +17,8 @@ void houji_sensors_gyro(int32_t gx_cdps, int32_t gy_cdps, int32_t gz_cdps);
 void houji_sensors_mag(int32_t mx_dut, int32_t my_dut, int32_t mz_dut);
 void houji_sensors_als(uint32_t lux);
 void houji_sensors_prox(uint8_t near);
+void houji_sensors_note_power_press(void);
+int houji_sensors_rtw_suppress_power(int panel_blank);
 
 #ifdef __cplusplus
 }

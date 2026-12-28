@@ -285,6 +285,7 @@ static void bb_pdp_report(unsigned second)
   IOLockLock(bb_pdp_lock);
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
     const auto &p = bb_pdp_ifaces[i];
+    if (i >= 4u && !p.families && !p.tx && !p.rx && !p.requested) continue;
     printf("COACHZ pdp: %u s unit %u families %u blocked %u queued %u tx %llu rx %llu drop %llu busy %llu\n",
       second, i, p.families, p.blocked, p.queued, p.tx, p.rx, p.dropped, p.busy);
     if (p.ifp && (p.requested || p.rx)) printf("COACHZ pdp stack: %u s unit %u requested %llu flags 0x%x mtu %u\n",
