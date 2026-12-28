@@ -30,8 +30,9 @@
 #define CBN_POOL_UNBOUND    2u
 #define CBN_POOLS           3u
 
-#define CBN_INFLIGHT        128u
-#define CBN_TXN_EXPIRE_MS   30000u
+#define CBN_INFLIGHT          128u
+#define CBN_TXN_EXPIRE_MS     30000u
+#define CBN_INTERNAL_TXN_BASE 0xff00u
 
 struct cbn_client {
     uint8_t active;
@@ -197,15 +198,15 @@ static inline int cbn_txn_in_use(const struct cbn_mux *m, uint32_t pool, uint16_
 static inline uint16_t cbn_alloc_txn(struct cbn_mux *m, uint32_t pool, uint8_t channel, uint8_t host_cid,
                                      uint16_t host_txn, uint16_t msg_id, uint32_t now_ms)
 {
-    /* Pick a unique non-zero modem transaction id for this pool. */
+    /* Pick a unique non-zero modem transaction id below CBN_INTERNAL_TXN_BASE for this pool. */
     uint16_t mtxn = m->next_txn;
-    for (unsigned tries = 0; tries < 0xfffeu; tries++) {
-        if (!mtxn || mtxn == 0xffffu) mtxn = 1u;
+    for (unsigned tries = 0; tries < (CBN_INTERNAL_TXN_BASE - 1u); tries++) {
+        if (!mtxn || mtxn >= CBN_INTERNAL_TXN_BASE) mtxn = 1u;
         if (!cbn_txn_in_use(m, pool, mtxn)) break;
         mtxn++;
     }
     m->next_txn = (uint16_t)(mtxn + 1u);
-    if (!m->next_txn || m->next_txn == 0xffffu) m->next_txn = 1u;
+    if (!m->next_txn || m->next_txn >= CBN_INTERNAL_TXN_BASE) m->next_txn = 1u;
 
     /* Find a free or expired slot; otherwise evict the oldest entry. */
     int pick = -1;

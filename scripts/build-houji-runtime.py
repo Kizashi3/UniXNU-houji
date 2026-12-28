@@ -282,6 +282,59 @@ def main() -> None:
             if mnt_bt is not None:
                 subprocess.run(["hdiutil", "detach", str(mnt_bt), "-force"], check=False)
 
+    voap_src = device / req.get("voap_source", "userland/HoujiVoiceOnAp.cpp")
+    voap_dylib = out_dir / "HoujiVoiceOnAp.dylib"
+    if voap_src.is_file():
+        (out_dir / "libCommCenterBase.tbd").write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ arm64e-ios, arm64-ios ]\n"
+            "install-name:    '/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ arm64e-ios, arm64-ios ]\n"
+            "    symbols:         [ __ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb ]\n"
+            "...\n"
+        )
+        (out_dir / "libSystemDetermination.tbd").write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ arm64e-ios, arm64-ios ]\n"
+            "install-name:    '/System/Library/Frameworks/CoreTelephony.framework/Support/libSystemDetermination.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ arm64e-ios, arm64-ios ]\n"
+            "    symbols:         [ __ZNK2sd19IMSSubscriberConfig12isAPOnlyModeEb ]\n"
+            "...\n"
+        )
+        (out_dir / "libCarrierBundleUtilities.tbd").write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            "targets:         [ arm64e-ios, arm64-ios ]\n"
+            "install-name:    '/usr/lib/CarrierBundleUtilities.dylib'\n"
+            "exports:\n"
+            "  - targets:         [ arm64e-ios, arm64-ios ]\n"
+            "    symbols:\n"
+            "      - __Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE\n"
+            "      - __Z28VerifyCarrierBundleSignatureRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType16SignatureKeyType\n"
+            "      - __Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType\n"
+            "      - __Z50VerifyCarrierBundleVersionsXMLSignatureWithKeyTypePK14__CFDictionary16CBVersionsFormat15CBSignatureType16SignatureKeyType\n"
+            "...\n"
+        )
+        subprocess.run([
+            "xcrun", "--sdk", "iphoneos", "clang++",
+            "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
+            "-std=c++17", "-dynamiclib", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-not_for_dyld_shared_cache",
+            "-install_name", "/System/Library/Extensions/HoujiVoiceOnAp.dylib",
+            str(voap_src),
+            "-framework", "CoreFoundation",
+            f"-L{out_dir}", "-lCommCenterBase", "-lSystemDetermination", "-lCarrierBundleUtilities",
+            "-o", str(voap_dylib),
+        ], check=True)
+        subprocess.run(["strip", "-x", str(voap_dylib)], check=True)
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
+            "--identifier", "org.unixnu.HoujiVoiceOnAp", str(voap_dylib),
+        ], check=True)
+
     audio_out = out_dir / "audio-hal"
     audio_out.mkdir(parents=True, exist_ok=True)
     subprocess.run([
@@ -305,6 +358,9 @@ def main() -> None:
     if bt_dylib.is_file():
         entries.append(("addons/HoujiBlueTool.dylib", 0o755, bt_dylib.read_bytes()))
         cdhashes.append(extract_cdhash(bt_dylib))
+    if voap_dylib.is_file():
+        entries.append(("addons/HoujiVoiceOnAp.dylib", 0o755, voap_dylib.read_bytes()))
+        cdhashes.append(extract_cdhash(voap_dylib))
     if bt_type0_dylib.is_file():
         entries.append(("bt-lib/HoujiBtType0.dylib", 0o755, bt_type0_dylib.read_bytes()))
         cdhashes.append(extract_cdhash(bt_type0_dylib))

@@ -23,6 +23,8 @@ HoujiAdspChannel *houji_adsp_channel(const char *name, uint32_t intent_size, uin
                                      const HoujiAdspClient *client, void *context);
 /* Queues one message (at most HOUJI_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int houji_adsp_send(HoujiAdspChannel *channel, const void *data, uint32_t length);
+/* Read-only diagnostic snapshot of ADSP SMP2P + GLINK FIFO + channel queues/intents. */
+void houji_adsp_log_state(const char *tag);
 
 #ifdef __cplusplus
 }

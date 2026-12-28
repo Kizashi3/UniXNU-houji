@@ -783,6 +783,15 @@ bool ubwcStoreEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t to
     }
     IOLockUnlock(gUbwcLock);
     if (addedComp && compDesc) compDesc->retain();
+    if (ok && compDesc) {
+        static uint32_t sUbwcStoreLogs = 0;
+        if (sUbwcStoreLogs < 16u) {
+            ++sUbwcStoreLogs;
+            IOLog("HOUJI-DPU10: ubwcStore#%u anchor=0x%llx comp=%p replaced=%p bytes=%u off=%u pp=%u fp=%u cnt=%u\n",
+                  sUbwcStoreLogs, physical, compDesc, replacedComp, totalBytes, pixelOffset, pixelPitch, flagPitch,
+                  __atomic_load_n(&gUbwcCompCount, __ATOMIC_ACQUIRE));
+        }
+    }
     if (replacedComp) replacedComp->release();
     return ok;
 }
@@ -980,9 +989,11 @@ void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
 void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
     if (!companion_desc || !gUbwcLock) return;
     bool found = false;
+    uint64_t clearedPa = 0;
     IOLockLock(gUbwcLock);
     for (auto &e : gUbwcEntries) {
         if (e.compDesc == companion_desc) {
+            clearedPa = e.physical;
             e = {};
             if (gUbwcEntryCount) --gUbwcEntryCount;
             __atomic_fetch_sub(&gUbwcCompCount, 1u, __ATOMIC_RELEASE);
@@ -991,7 +1002,16 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
         }
     }
     IOLockUnlock(gUbwcLock);
-    if (found) static_cast<IOMemoryDescriptor *>(companion_desc)->release();
+    if (found) {
+        static uint32_t sUbwcClearLogs = 0;
+        if (sUbwcClearLogs < 16u) {
+            ++sUbwcClearLogs;
+            IOLog("HOUJI-DPU10: ubwcClear#%u anchor=0x%llx comp=%p cnt=%u\n",
+                  sUbwcClearLogs, clearedPa, companion_desc,
+                  __atomic_load_n(&gUbwcCompCount, __ATOMIC_ACQUIRE));
+        }
+        static_cast<IOMemoryDescriptor *>(companion_desc)->release();
+    }
 }
 
 void native_adreno_invalidate_ubwc_companion_for_anchor(uint64_t anchor_pa) {

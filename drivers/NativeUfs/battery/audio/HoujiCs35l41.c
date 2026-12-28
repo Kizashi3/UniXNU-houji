@@ -272,3 +272,10 @@ int cs35l41_read_status(const Cs35l41Io *io, uint32_t *irq1, uint32_t *irq3)
     if (irq3) *irq3 = s3;
     return 0;
 }
+
+int cs35l41_set_gain(const Cs35l41Io *io, unsigned gain_idx)
+{
+    if (!io) return -1;
+    if (gain_idx > 20u) gain_idx = 20u;
+    return upd(io, CS35L41_AMP_GAIN_CTRL, 0x000003e0u, gain_idx << 5);
+}

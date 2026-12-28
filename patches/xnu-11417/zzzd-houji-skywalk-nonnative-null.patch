@@ -1,0 +1,34 @@
+From: Kizashi3 <322671141+Kizashi3@users.noreply.github.com>
+Subject: [PATCH] skywalk: guard NULL NA(ifp) on non-Skywalk ifnets in traffic-rule/event notify
+
+During VoLTE/VoNR call setup on a BSD cellular interface (pdp_ip1 with
+PSVoiceOnApUseSkywalk=0), CommCenter installs an inet traffic rule after
+receiving QMI_QOS_GLOBAL_QOS_FLOW_IND. inet_traffic_rule_notify() and
+__notif_dest_by_ifp() dereferenced NA(ifp)->nifna_netif without checking
+whether ifp has a Skywalk netif adapter attached, causing a kernel data
+abort at FAR=0x458. Return ENOTSUP / skip cleanly when NA(ifp) is NULL.
+---
+--- a/bsd/skywalk/channel/kern_channel_event.c
++++ b/bsd/skywalk/channel/kern_channel_event.c
+@@ -70,7 +70,7 @@
+ 		return 0;
+ 	}
+ 
+-	if ((netif = NA(ifp)->nifna_netif) != NULL) {
++	if (NA(ifp) != NULL && (netif = NA(ifp)->nifna_netif) != NULL) {
+ 		dest->dest_type =  __NOTIF_DEST_NETIF;
+ 		dest->dest_netif = netif;
+ 		dest->dest_desc = if_name(ifp);
+--- a/bsd/skywalk/nexus/nexus_traffic_rule.c
++++ b/bsd/skywalk/nexus/nexus_traffic_rule.c
+@@ -1082,8 +1082,8 @@
+ 		err = ENXIO;
+ 		goto done;
+ 	}
+-	nif = NA(ifp)->nifna_netif;
+-	if (!NX_LLINK_PROV(nif->nif_nx)) {
++	if (!SKYWALK_CAPABLE(ifp) || (nif = NA(ifp)->nifna_netif) == NULL ||
++	    nif->nif_nx == NULL || !NX_LLINK_PROV(nif->nif_nx)) {
+ 		DTRACE_SKYWALK1(llink__not__enabled, struct ifnet *, ifp);
+ 		err = ENOTSUP;
+ 		goto done;

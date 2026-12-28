@@ -24,6 +24,7 @@ extern "C" {
 #include "HoujiAdsp.h"
 int houji_fw_open(const char *path, void **handle, uint64_t *size);
 void houji_qrtr_start(void);
+void houji_qrtr_poll(void) __attribute__((weak));
 void houji_fastrpc_start(void);
 void houji_fastrpc_launch(void);
 int houji_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -171,7 +172,7 @@ uint32_t waitEvents(uint32_t ms) {
     return __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
 }
 
-void ring(uint32_t client, uint32_t signal) {wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc_id(client, signal));}
+void ring(uint32_t client, uint32_t signal) {__asm__ volatile("dsb sy" ::: "memory"); wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc_id(client, signal));}
 void kickAop(void *) {ring(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP);}
 void kickMpssGlink(void *) {ring(kMpssIpcc, QCOM_IPCC_SIGNAL_GLINK_QMP);}
@@ -295,10 +296,10 @@ int submitProxyVotes(const uint32_t *addresses, const uint32_t *values, unsigned
     for(unsigned i=0;i<m;i++)wr(gRsc,kRscTcs+writes[i].offset,writes[i].value);
     return 0;
 }
-int vote(uint32_t lcx,uint32_t lmx) {
+int vote(uint32_t lcx,uint32_t lmx,bool keepXo=false) {
     const uint32_t addresses[]={gLcx.address,gLmx.address,gXo.address};
     // Stock pineapple XO ARC has offset 0 and on value 3, not an aux index.
-    const uint32_t values[]={lcx,lmx,(lcx||lmx)?3u:0u};
+    const uint32_t values[]={lcx,lmx,(lcx||lmx||keepXo)?3u:0u};
     const int rc = submitProxyVotes(addresses, values);
     if (rc) return rc;
     native_adsp_stats[15]=(native_adsp_stats[15]&~0xffff)|(int32_t)(lcx|lmx<<8);
@@ -2261,19 +2262,55 @@ void adspWorker() {
     if (gMpssRequested) startMpss();
     houji_audio_start(gMpssLowBase);
     houji_fastrpc_launch();
+    bool adspDead = false;
+    uint64_t nextAdspReport = 0;
+    uint32_t adspReportSec = 0;
+    clock_interval_to_deadline(5000, kMillisecondScale, &nextAdspReport);
     for(;;) {
-        if((gSlave&kFatal) || gGlink.broken) {
-            IOLog("HOUJI ADSP: loop exit slave=0x%x broken=%d text='%s'\n", gSlave, gGlink.broken, native_adsp_text);
-            for(unsigned i=0;i<gClientCount;i++)clientState(&gClients[i],gClients[i].glink,0);
-            fail(StChannel,-5);return;
+        if (!adspDead) {
+            serviceSmp2p();
+            applyClients();
+            serviceGlink();
+            if (&houji_qrtr_poll) houji_qrtr_poll();
+            if ((gSlave & kFatal) || gGlink.broken) {
+                readCrashReason();
+                houji_adsp_log_state("fatal");
+                IOLog("HOUJI ADSP: loop exit slave=0x%x broken=%d text='%s'\n", gSlave, gGlink.broken, native_adsp_text);
+                for (unsigned i = 0; i < gClientCount; i++) clientState(&gClients[i], gClients[i].glink, 0);
+                fail(StChannel, -5);
+                adspDead = true;
+                if (!gMpssChannel) return;
+            }
+            if (!adspDead && gHandedOver && gProxyHeld) {
+                int rc = vote(0, 0, gMpssRequested);
+                if (rc) {
+                    fail(StRails, rc);
+                    adspDead = true;
+                    if (!gMpssChannel) return;
+                }
+            }
+            if (!adspDead && mach_absolute_time() >= nextAdspReport) {
+                adspReportSec += (adspReportSec < 60u) ? 5u : 60u;
+                if (adspReportSec <= 60u || (adspReportSec % 60u) == 0u) {
+                    char tag[16];
+                    snprintf(tag, sizeof(tag), "t=%us", adspReportSec);
+                    houji_adsp_log_state(tag);
+                }
+                clock_interval_to_deadline(adspReportSec < 60u ? 5000u : 60000u, kMillisecondScale, &nextAdspReport);
+            }
         }
-        if(gHandedOver && gProxyHeld) {
-            int rc=vote(0,0);if(rc){fail(StRails,rc);return;}
+        bool pending = false;
+        if (!adspDead) {
+            IOLockLock(gClientLock);
+            for (unsigned i = 0; i < gClientCount; i++) pending |= gClients[i].count != 0;
+            IOLockUnlock(gClientLock);
         }
-        bool pending=false;IOLockLock(gClientLock);
-        for(unsigned i=0;i<gClientCount;i++)pending|=gClients[i].count!=0;
-        IOLockUnlock(gClientLock);
-        service(waitEvents(gMpssChannel ? (gMpssBasebandEnabled ? 2u : ((gMpssQueued || gMpssDataEnabled) ? 10u : 250u)) : (pending ? 1000u : 3600000u)) | (pending ? kEvSend : 0));
+        const uint32_t waitMs = gMpssChannel
+            ? (gMpssBasebandEnabled ? 2u : ((gMpssQueued || gMpssDataEnabled) ? 10u : 250u))
+            : (pending ? 10u : 250u);
+        const uint32_t ev = waitEvents(waitMs) | ((!adspDead && pending) ? kEvSend : 0u);
+        if (!adspDead) service(ev);
+        else if (ev & kEvAop) qcom_qmp_step(&gQmp);
         if (gMpssChannel) serviceMpssGlink();
     }
 }
@@ -2301,6 +2338,41 @@ extern "C" HoujiAdspChannel *houji_adsp_channel(const char *name, uint32_t inten
     }
     wake(kEvSend);
     return c;
+}
+
+extern "C" void houji_adsp_log_state(const char *tag) {
+    uint32_t liveSlave = gSlave;
+    if (gP2p.in && !qcom_smp2p_check_in(gP2p.in, 0, kRemotePid)) {
+        const int idx = qcom_smp2p_find_in(&gP2p, "slave-kernel");
+        if (idx >= 0) liveSlave = qcom_smp2p_in_value(&gP2p, idx);
+    }
+    const uint32_t txH = gGlink.tx.head ? *gGlink.tx.head : 0u;
+    const uint32_t txT = gGlink.tx.tail ? *gGlink.tx.tail : 0u;
+    const uint32_t rxH = gGlink.rx.head ? *gGlink.rx.head : 0u;
+    const uint32_t rxT = gGlink.rx.tail ? *gGlink.rx.tail : 0u;
+    uint32_t upMask = 0u, q[4] = {}, rint[4] = {}, lpend[4] = {};
+    if (gClientLock) {
+        IOLockLock(gClientLock);
+        const unsigned n = gClientCount < 4u ? gClientCount : 4u;
+        for (unsigned i = 0; i < n; ++i) {
+            q[i] = gClients[i].count;
+            if (gClients[i].online) upMask |= (1u << i);
+            QcomGlinkChannel *gc = gClients[i].glink;
+            if (gc) {
+                for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
+                    if (gc->remote[k].valid && !gc->remote[k].busy) rint[i]++;
+                for (unsigned k = 0; k < gc->intent_count && k < QCOM_GLINK_MAX_LOCAL_INTENTS; ++k)
+                    if (gc->local[k].rx_done_pending) lpend[i]++;
+            }
+        }
+        IOLockUnlock(gClientLock);
+    }
+    IOLog("HOUJI ADSP LINK(%s): st=%d slave=0x%x(live=0x%x) brk=%u irqs=%d tx(h=%u t=%u msg=%u) rx(h=%u t=%u msg=%u data=%u drop=%u rxd=%u ireq=%u) ch(up=0x%x q=%u/%u/%u/%u rint=%u/%u/%u/%u rxdp=%u/%u/%u/%u) text='%s'\n",
+          tag ? tag : "?", native_adsp_stats[0], gSlave, liveSlave, (unsigned)gGlink.broken, native_adsp_stats[2],
+          txH, txT, gGlink.tx_messages, rxH, rxT, gGlink.rx_messages, gGlink.rx_data,
+          gGlink.dropped, gGlink.rx_done_retried, gGlink.intent_reqs,
+          upMask, q[0], q[1], q[2], q[3], rint[0], rint[1], rint[2], rint[3],
+          lpend[0], lpend[1], lpend[2], lpend[3], native_adsp_text);
 }
 
 extern "C" int houji_adsp_send(HoujiAdspChannel *c, const void *data, uint32_t length) {

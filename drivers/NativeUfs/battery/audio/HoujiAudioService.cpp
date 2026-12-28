@@ -10,6 +10,8 @@
 
 extern "C" IOBufferMemoryDescriptor *houji_audio_memory(uint32_t type);
 extern "C" int houji_audio_request(uint32_t selector);
+extern "C" int houji_audio_set_route(uint32_t route);
+extern "C" int houji_audio_set_voice_mode(uint32_t mode);
 extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
 
@@ -108,6 +110,10 @@ public:
                             IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override {
         if (selector == HoujiAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize)
             return setHostClock(owner, args->scalarInput[0]);
+        if (selector == HoujiAudioSetRoute && args->scalarInputCount == 1 && !args->structureInputSize)
+            return houji_audio_set_route((uint32_t)args->scalarInput[0]) == 0 ? kIOReturnSuccess : kIOReturnNotReady;
+        if (selector == HoujiAudioSetVoiceMode && args->scalarInputCount == 1 && !args->structureInputSize)
+            return houji_audio_set_voice_mode((uint32_t)args->scalarInput[0]) == 0 ? kIOReturnSuccess : kIOReturnNotReady;
         if (selector > HoujiAudioStopInput || args->scalarInputCount || args->structureInputSize)
             return kIOReturnBadArgument;
         houji_audio_service_stats[3] = houji_audio_service_stats[3] + 1;

@@ -935,6 +935,7 @@
   "__ZN28AppleEmbeddedHIDEventServiceD2Ev": "0xfffffff009c4ce28",
   "__ZN28AppleEmbeddedHIDEventService10gMetaClassE": "0xfffffff00a7829a0",
   "__ZTV28AppleEmbeddedHIDEventService": "0xfffffff007da80d0",
-  "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffff009c4111c"
+  "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffff009c4111c",
+  "__ZN10IOHIDEvent14proximityEventEyjjj": "0xfffffff009c41338"
  }
 }

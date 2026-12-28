@@ -97,6 +97,7 @@ int cs35l41_init_device(const Cs35l41Io *io, unsigned slot, unsigned gain_idx, C
 int cs35l41_power_up(const Cs35l41Io *io);
 int cs35l41_power_down(const Cs35l41Io *io);
 int cs35l41_read_status(const Cs35l41Io *io, uint32_t *irq1, uint32_t *irq3);
+int cs35l41_set_gain(const Cs35l41Io *io, unsigned gain_idx);
 
 #ifdef __cplusplus
 }

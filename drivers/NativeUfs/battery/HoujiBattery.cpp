@@ -89,7 +89,7 @@ class HoujiBatteryManager:public OSObject {
     struct Packet {unsigned generation,length;uint8_t data[kMessage];};
     Packet ring[kRing];unsigned head=0,count=0,generation=0,handledGeneration=0;
     bool up=false,wasUp=false,faulted=false,loggedOnce=false;
-    unsigned disabled=0;
+    unsigned disabled=0,consecutiveTimeouts=0;
     uint64_t deadline=0,nextRefresh=0,lastLogMs=0;
     int32_t lastLogPct=-1,lastLogStatus=-1,lastLogUsb=-1,lastUsbVbus=-1;
     int32_t wantBlank=0,sentBlank=-1;
@@ -165,13 +165,13 @@ class HoujiBatteryManager:public OSObject {
             // Refused send and stale channel are not a successful sample.
             ++houji_battery_stats[11];faulted=true;houji_battmgr_disconnect(&bm);withdraw();return;
         }
-        deadline=now+2000;
+        deadline=now+5000;
     }
     void service() {
         const uint64_t now=nowMs();unsigned gen;bool online;int32_t targetBlank;
         IOSimpleLockLock(lock);gen=generation;online=up;targetBlank=wantBlank;IOSimpleLockUnlock(lock);
         if(gen!=handledGeneration) {
-            handledGeneration=gen;wasUp=online;faulted=false;disabled=0;sentBlank=-1;
+            handledGeneration=gen;wasUp=online;faulted=false;disabled=0;consecutiveTimeouts=0;sentBlank=-1;
             houji_battmgr_disconnect(&bm);withdraw();
             if(online) {
                 uint8_t subscribe[28];houji_battmgr_subscribe(subscribe);
@@ -203,14 +203,20 @@ class HoujiBatteryManager:public OSObject {
                 continue;
             }
             if(result==HoujiBmNotification && !bm.active)houji_battmgr_begin(&bm);
-            if(result){publish(now);pump(now);}
+            if(result){consecutiveTimeouts=0;publish(now);pump(now);}
         }
         if(wasUp && !faulted && bm.awaiting && now>=deadline) {
             unsigned field=bm.cursor;houji_battmgr_timeout(&bm,now);
             if(HOUJI_BM_REQUIRED&(1u<<field)) {
-                // No transaction ID: a late essential reply cannot be matched
-                // safely to a new refresh. Require a new transport generation.
-                faulted=true;houji_battmgr_disconnect(&bm);withdraw();
+                ++consecutiveTimeouts;
+                IOLog("HOUJI BATTERY: required field=%u timeout #%u cyc=%u\n", field, consecutiveTimeouts, (unsigned)bm.cycles);
+                houji_adsp_log_state("batt-tmo");
+                if(consecutiveTimeouts>=3u) {
+                    faulted=true;houji_battmgr_disconnect(&bm);withdraw();
+                } else {
+                    // Abort this cycle and allow stale reply to drain before retrying.
+                    bm.active=0;bm.awaiting=0;nextRefresh=now+2000;
+                }
             }else {disabled|=1u<<field;pump(now);}
         }
         if(wasUp && !faulted && !bm.active && now>=nextRefresh){houji_battmgr_begin(&bm);pump(now);}

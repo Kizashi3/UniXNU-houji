@@ -19,4 +19,6 @@ These patches apply in sorted order on top of upstream [`UniXNU/NativeMetal`](ht
 
 7. `0007-houji-b3a8-rt-shadow.patch` — 2-plane `RGB10A8_2P_XR10` (`'b3a8'`, `MTLPixelFormat` `550`/`551`) `RenderTarget`/`ShaderWrite` `IOSurface` shadow backing (`RGBA16Float` GMEM-padded shadow BO with 6-band LUT pack/unpack, fixing solid-black WebKit/Safari pages such as `cn.bing.com` while preserving full Display P3 + `A8` alpha and `MTLBlit`/`replaceRegion`/`getBytes` coherency).
 
+8. `0008-houji-ubwc-companion-repair.patch` — Prevent wake-from-blank UBWC4 companion desynchronization: untag `Opd2404UbwcSurfId` before kernel `BO_FREE` clears `gUbwcEntries[]`, track `_ubwcKernelPaired` on `NMV2IoSurfaceRoot`, and re-pair via `nm_v2_resource_pair_ubwc_companion` / `nm_v2_link_scanout_address` whenever a RW producer reuses an existing companion ID whose root is not yet kernel-paired.
+
 Apply automatically via [`scripts/build-houji-nativemetal.py`](../../../scripts/build-houji-nativemetal.py).

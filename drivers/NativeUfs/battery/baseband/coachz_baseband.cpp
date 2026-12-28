@@ -78,6 +78,13 @@ struct bb_heap_state {
   bb_tx txq[BB_TX];
   bb_tx uim_held[BB_TX];
   uint8_t uim_cid[BB_TX];
+  /* Temporary LTE fallback state when Apple CommCenter issues QMI_NAS 0x00e2 ("Re-selecting LTE"). */
+  uint8_t  lte_reselect_active;
+  uint8_t  lte_reselect_in_call;
+  uint8_t  lte_reselect_pool;
+  uint16_t lte_reselect_saved_pref;
+  uint16_t lte_reselect_txn;
+  uint32_t lte_reselect_restore_at;
 };
 static bb_heap_state *bb_s;
 #define bb_qmux        (bb_s->qmux)
@@ -361,7 +368,85 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   }
 }
 
+static void bb_pdp_after_rx(uint32_t local_port, const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+  // Apple Mav22 CommCenter ignores QMI WDS Start Network (0x0020) 3GPP (type 6, e.g. code 51
+  // ONLY_IPV6_ALLOWED on IMS) and MobileIP (type 1) failures in handleActivateResponse(),
+  // waiting for a follow-up WDS_PKT_SRVC_STATUS_IND (0x0022) DISCONNECTED indication to release
+  // the pending IP family; stock SM8650 MPSS never sends 0x0022 on a Start Network failure,
+  // leaving IPv6-only IMS stuck in "qmiOnline: pend" after Airplane Mode toggles.
+  if (r.service != CBD_SVC_WDS || !cbd_sdu_ok(sdu, n)) return;
+  if (sdu[0] != 2u || cbd_rd16(sdu + 3) != CBP_START || !cbd_error(sdu, n)) return;
+  uint32_t reason_size = 0, verbose_size = 0;
+  const uint8_t *reason = cbd_find(sdu, n, 0x10u, &reason_size);
+  const uint8_t *verbose = cbd_find(sdu, n, 0x11u, &verbose_size);
+  if (!verbose || verbose_size != 4u) return;
+  const uint16_t vtype = cbd_rd16(verbose);
+  const uint16_t vcode = cbd_rd16(verbose + 2);
+  if (vtype != 1u && vtype != 6u) return;
+  const uint32_t slot = local_port - CBQ_PORT_BASE;
+  const uint8_t family = (slot < CBQ_MAX_CLIENTS && (bb_pdp_clients[slot].family == 4u || bb_pdp_clients[slot].family == 6u))
+    ? bb_pdp_clients[slot].family : 4u;
+  uint8_t tlvs[21];
+  uint32_t w = 0;
+  tlvs[w++] = 0x01u; tlvs[w++] = 2u; tlvs[w++] = 0u; tlvs[w++] = 1u; tlvs[w++] = 0u;
+  tlvs[w++] = 0x10u; tlvs[w++] = 2u; tlvs[w++] = 0u;
+  if (reason && reason_size == 2u) { tlvs[w++] = reason[0]; tlvs[w++] = reason[1]; }
+  else { tlvs[w++] = 1u; tlvs[w++] = 0u; }
+  tlvs[w++] = 0x11u; tlvs[w++] = 4u; tlvs[w++] = 0u;
+  tlvs[w++] = verbose[0]; tlvs[w++] = verbose[1]; tlvs[w++] = verbose[2]; tlvs[w++] = verbose[3];
+  tlvs[w++] = 0x12u; tlvs[w++] = 1u; tlvs[w++] = 0u; tlvs[w++] = family;
+  const uint32_t mlen = cbq_private_indication(CBP_STATUS, CBD_SVC_WDS, r.cid, tlvs, w, bb_out, sizeof bb_out);
+  if (mlen) {
+    bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, mlen);
+    printf("COACHZ pdp: synthesized WDS 0x0022 disconnect ind cid %u ch %u fam %u vtype %u vcode %u\n",
+           r.cid, r.channel, family, vtype, vcode);
+  }
+}
+
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
+
+static uint16_t bb_nas_next_int_txn(void)
+{
+  uint16_t t = bb_s->lte_reselect_txn;
+  if (t < CBN_INTERNAL_TXN_BASE || t >= 0xfffeu) t = CBN_INTERNAL_TXN_BASE;
+  bb_s->lte_reselect_txn = (uint16_t)(t + 1u);
+  if (bb_s->lte_reselect_txn >= 0xfffeu) bb_s->lte_reselect_txn = CBN_INTERNAL_TXN_BASE;
+  return t;
+}
+
+static bool bb_nas_send_mode_pref(uint8_t pool, uint16_t mode_pref, const char *reason)
+{
+  const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBN_SVC_NAS);
+  if (!srv || pool >= CBN_POOLS) return false;
+  uint8_t sdu[24];
+  const uint16_t txn = bb_nas_next_int_txn();
+  sdu[0] = CBQ_QMI_REQUEST;
+  cbq_wr16(sdu + 1, txn);
+  cbq_wr16(sdu + 3, CBD_NAS_SET_SYS_SEL_PREF);
+  uint32_t w = CBQ_SDU_HDR;
+  uint8_t mb[2];
+  cbd_wr16(mb, mode_pref);
+  w += cbd_tlv(sdu + w, sizeof sdu - w, 0x11u, mb, 2u);
+  const uint8_t dur = 0u; /* QMI_NAS_CHANGE_DURATION_POWER_CYCLE */
+  w += cbd_tlv(sdu + w, sizeof sdu - w, 0x17u, &dur, 1u);
+  cbq_wr16(sdu + 5, (uint16_t)(w - CBQ_SDU_HDR));
+  bb_nasmux.pool_used[pool] = 1u;
+  bb_queue_tx(CBN_PORT_BASE + (uint32_t)pool, srv->node, srv->port, sdu, w);
+  printf("COACHZ nas: %s -> synthetic NAS 0x0033 mode_pref=0x%04x pool=%u txn=0x%04x\n",
+         reason, (unsigned)mode_pref, (unsigned)pool, (unsigned)txn);
+  return true;
+}
+
+static void bb_nas_lte_reselect_check(void)
+{
+  if (!bb_s || !bb_s->lte_reselect_active || bb_s->lte_reselect_in_call) return;
+  if ((int32_t)(bb_now_ms() - bb_s->lte_reselect_restore_at) < 0) return;
+  const uint16_t restore = bb_s->lte_reselect_saved_pref ? bb_s->lte_reselect_saved_pref : CBD_NAS_MODE_DEFAULT;
+  const uint8_t pool = bb_s->lte_reselect_pool;
+  bb_s->lte_reselect_active = 0u;
+  bb_nas_send_mode_pref(pool, restore, "LTE fallback timer expired, restoring NR5G");
+}
 
 // A request for the modem, with the data port named as this modem has it.
 static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
@@ -387,7 +472,89 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
     }
     return;
   }
+  if (r.service == CBN_SVC_NAS && r.channel < CBQ_CHANNELS && cbd_sdu_ok(sdu, r.len) && sdu[0] == CBQ_QMI_REQUEST) {
+    const uint16_t nas_msg = cbd_rd16(sdu + 3);
+    if (nas_msg == 0x00e2u) {
+      // Apple CommCenter issues QMI_NAS 0x00e2 ("Re-selecting LTE as the current RAT") when a 5G NR
+      // cell lacks VoNR/autonomous EPSFB (EPSInviteResponseTimeout = 6s). Stock SM8650 MPSS always
+      // rejects 0x00e2 with QMI_ERR_INTERNAL (3), aborting the call on NR. Answer QMI_ERR_NONE and
+      // bridge LTE reselection via standard QMI_NAS 0x0033 (SetSystemSelectionPreference) on the
+      // subscription's pooled QRTR port, then auto-restore NR5G after the call ends.
+      const uint32_t ans = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (ans) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, ans);
+      uint8_t pool = CBN_POOL_SUB0;
+      const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+      if (slot < CBQ_MAX_CLIENTS && bb_nasmux.client[slot].active) pool = bb_nasmux.client[slot].pool;
+      uint32_t rm_len = 0;
+      const uint8_t *rm = cbd_find(sdu, r.len, 0x01u, &rm_len);
+      const uint16_t rat_mask = (rm && rm_len >= 2u) ? cbd_rd16(rm) : 0u;
+      if ((rat_mask & CBD_NAS_MODE_LTE) && !(rat_mask & CBD_NAS_MODE_NR5G)) {
+        const uint16_t saved = bb_s->lte_reselect_active
+            ? bb_s->lte_reselect_saved_pref
+            : (bb_nas.cur_mode_pref ? bb_nas.cur_mode_pref
+               : (bb_nas.base_mode_pref ? bb_nas.base_mode_pref : CBD_NAS_MODE_DEFAULT));
+        if ((saved & CBD_NAS_MODE_NR5G) && bb_nas.nr != 0) {
+          const uint16_t lte_pref = (uint16_t)((saved & ~CBD_NAS_MODE_NR5G) | CBD_NAS_MODE_LTE);
+          if (!bb_s->lte_reselect_active) {
+            bb_s->lte_reselect_saved_pref = saved;
+            bb_s->lte_reselect_active = 1u;
+            bb_s->lte_reselect_in_call = 0u;
+            bb_s->lte_reselect_pool = pool;
+            bb_s->lte_reselect_restore_at = bb_now_ms() + 45000u;
+            bb_nas_send_mode_pref(pool, lte_pref, "NAS 0x00e2 LTE reselect");
+          } else {
+            bb_s->lte_reselect_restore_at = bb_now_ms() + 45000u;
+            if ((bb_nas.cur_mode_pref & CBD_NAS_MODE_NR5G) != 0u) {
+              bb_nas_send_mode_pref(pool, lte_pref, "NAS 0x00e2 LTE reselect retry");
+            } else {
+              printf("COACHZ nas: NAS 0x00e2 answered ok (LTE fallback already active, extended 45s)\n");
+            }
+          }
+        } else {
+          printf("COACHZ nas: NAS 0x00e2 rat=0x%04x answered ok (NR5G already off, cur=0x%04x)\n",
+                 (unsigned)rat_mask, (unsigned)bb_nas.cur_mode_pref);
+        }
+      } else if (rat_mask == 0u || (rat_mask & CBD_NAS_MODE_NR5G)) {
+        if (bb_s->lte_reselect_active) {
+          const uint16_t restore = bb_s->lte_reselect_saved_pref ? bb_s->lte_reselect_saved_pref : CBD_NAS_MODE_DEFAULT;
+          const uint8_t rpool = bb_s->lte_reselect_pool;
+          bb_s->lte_reselect_active = 0u;
+          bb_s->lte_reselect_in_call = 0u;
+          bb_nas_send_mode_pref(rpool, restore, "NAS 0x00e2 cleared, restoring NR5G");
+        } else {
+          printf("COACHZ nas: NAS 0x00e2 rat=0x%04x answered ok\n", (unsigned)rat_mask);
+        }
+      }
+      return;
+    }
+    if (nas_msg == 0x00a1u && bb_s->lte_reselect_active) {
+      uint32_t cs_len = 0, ct_len = 0;
+      const uint8_t *cs = cbd_find(sdu, r.len, 0x01u, &cs_len);
+      const uint8_t *ct = cbd_find(sdu, r.len, 0x10u, &ct_len);
+      const bool is_voice = (!ct || ct_len < 1u || (ct[0] & 0x01u) != 0u);
+      if (cs && cs_len >= 4u && is_voice) {
+        const uint32_t st = cbd_rd32(cs);
+        if (st == 0u || st == 2u) {
+          bb_s->lte_reselect_in_call = 1u;
+        } else if (st == 1u) {
+          bb_s->lte_reselect_in_call = 0u;
+          bb_s->lte_reselect_restore_at = bb_now_ms() + 15000u;
+        }
+        printf("COACHZ nas: LTE fallback observed NAS 0x00a1 state=%u -> in_call=%u\n",
+               st, (unsigned)bb_s->lte_reselect_in_call);
+      }
+    }
+  }
   const struct cbd_nas_fix nf = cbd_nas_sys_sel_fix(&bb_nas, r.service, sdu, r.len, bb_fix, sizeof bb_fix);
+  if (bb_s->lte_reselect_active && r.service == CBN_SVC_NAS && cbd_sdu_ok(sdu, r.len) &&
+      sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == CBD_NAS_SET_SYS_SEL_PREF) {
+    uint32_t mp_len = 0;
+    if (nf.has_apple_rat || cbd_find(sdu, r.len, 0x11u, &mp_len)) {
+      bb_s->lte_reselect_active = 0u;
+      bb_s->lte_reselect_in_call = 0u;
+      printf("COACHZ nas: host NAS 0x0033 cancelled pending LTE fallback restore\n");
+    }
+  }
   const uint8_t *nas_payload = sdu;
   uint32_t nas_len = r.len;
   if (nf.len) {
@@ -784,6 +951,15 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     if (n) bb_push(channel, bb_out, n);
     return 1;
   }
+  if (r.service == CBQ_SVC_AUDIO && message == CBQ_AUDIO_NOTIFY_IP_VERSION) {
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    static uint32_t audio_ipver_cnt;
+    if (audio_ipver_cnt++ < 16u) {
+      printf("COACHZ baseband: AUDIO (0xe1) NotifyIpVersion (0x0038) answered ok (#%u)\n", audio_ipver_cnt);
+    }
+    return 1;
+  }
   if (r.service == CBQ_SVC_MS) {
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
     if (n) bb_push(channel, bb_out, n);
@@ -860,6 +1036,23 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       const uint32_t n = cbq_private_answer(data + CBQ_HDR, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (n) bb_push(channel, bb_out, n);
       break;
+    }
+    // Stock SM8650 MPSS hijacks QMI_VOICE (0x09) DialCall (0x0020) normal voice calls (call_type=0) into
+    // modem-side VoLTE (call_type=2 VOICE_IP), whose 0x002e status indications Apple CommCenter ignores
+    // ("Ignoring the indication for Call Type Other"), trapping a zombie call in CurrentCalls and blocking
+    // the switch to IMSCallCommandDriver. Reject normal CS DialCall immediately so CommCenter cleans up
+    // cleanly and switches to AP-owned IMS as soon as SIP REGISTER completes (emergency call_type=9 passes).
+    if (r.service == 0x09u && cbd_sdu_ok(data + CBQ_HDR, r.len) &&
+        data[CBQ_HDR] == CBQ_QMI_REQUEST && cbd_rd16(data + CBQ_HDR + 3) == 0x0020u) {
+      uint32_t ct_len = 0;
+      const uint8_t *ct = cbd_find(data + CBQ_HDR, r.len, 0x10u, &ct_len);
+      const uint8_t call_type = (ct && ct_len >= 1u) ? ct[0] : 0x00u;
+      if (call_type == 0x00u || call_type == 0x02u) {
+        const uint32_t n = cbq_private_answer(data + CBQ_HDR, r.service, r.cid, CBQ_ERR_NOT_SUPPORTED, nullptr, 0, bb_out, sizeof bb_out);
+        if (n) bb_push(channel, bb_out, n);
+        printf("COACHZ voice: rejected CS DialCall 0x0020 (call_type=%u cid=%u; use AP IMS)\n", call_type, r.cid);
+        break;
+      }
     }
     bb_to_modem(r, data + CBQ_HDR);
     break;
@@ -1377,6 +1570,9 @@ public:
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) cbq_client_free(&bb_qmux, i);
       }
       cbn_reset_all(&bb_nasmux);
+      bb_s->lte_reselect_active = 0u;
+      bb_s->lte_reselect_in_call = 0u;
+      bb_s->lte_reselect_saved_pref = 0u;
       bb_act_known = 0;
       bzero(bb_sim_reads, sizeof bb_sim_reads);
       bzero(bb_pdp_clients, sizeof bb_pdp_clients);
@@ -1558,6 +1754,14 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       return 1;
     }
     if (sdu[0] == CBQ_QMI_RESPONSE) {
+      const uint16_t mtxn = cbq_rd16(sdu + 1);
+      if (mtxn >= CBN_INTERNAL_TXN_BASE && mtxn != 0xffffu) {
+        printf("COACHZ nas: internal NAS resp msg=0x%04x txn=0x%04x port=0x%x err=0x%x\n",
+               (unsigned)cbq_rd16(sdu + 3), (unsigned)mtxn, (unsigned)dst_port,
+               (unsigned)cbd_error(sdu, size));
+        IOLockUnlock(bb_lock);
+        return 1;
+      }
       uint8_t ch = 0, cid = 0;
       uint16_t host_txn = 0;
       if (cbn_match_response(&bb_nasmux, dst_port, sdu, size, &ch, &cid, &host_txn) &&
@@ -1570,17 +1774,46 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
         bb_nas_dsd_after_rx(r, sdu, size);
       }
     } else if (sdu[0] == CBQ_QMI_INDICATION) {
+      // Transient LTE<->NR RAT mismatch during post-EPSFB redial makes SM8650 emit QMI NAS Ind 0x00e4
+      // (MMTel UAC response) with TLV 0x01 = 3 (Invalid). Apple CommCenter then stalls in silentRedial
+      // calling QMI NAS 0x00e2 ("Re-selecting LTE") which SM8650 rejects with QMI_ERR_INTERNAL (3).
+      // While the IMS PDP (mux 2) is active, promote transient Invalid(3) -> Success(1) so SIP INVITE
+      // proceeds immediately over pdp_ip1.
+      const uint8_t *ind_sdu = sdu;
+      uint8_t mmtel_buf[128];
+      if (cbd_sdu_ok(sdu, size) && cbd_rd16(sdu + 3) == 0x00e4u && size <= sizeof mmtel_buf) {
+        uint32_t vlen = 0, rlen = 0;
+        const uint8_t *st = cbd_find(sdu, size, 0x01u, &vlen);
+        const uint8_t *rt = cbd_find(sdu, size, 0x03u, &rlen);
+        if (st && vlen == 4u && cbd_rd32(st) == 3u) {
+          bool ims_active = false;
+          for (uint32_t k = 0; k < CBQ_MAX_CLIENTS; k++) {
+            if (bb_pdp_owners[k] && bb_pdp_clients[k].mux == 2u && bb_pdp_clients[k].active) {
+              ims_active = true;
+              break;
+            }
+          }
+          if (ims_active) {
+            memcpy(mmtel_buf, sdu, size);
+            const size_t off = (size_t)(st - sdu);
+            mmtel_buf[off] = 1u; mmtel_buf[off + 1] = 0u; mmtel_buf[off + 2] = 0u; mmtel_buf[off + 3] = 0u;
+            ind_sdu = mmtel_buf;
+            printf("COACHZ nas: promoted MMTel 0x00e4 Invalid(3) -> Success(1) (rat=0x%x, ims_active=1)\n",
+                   (rt && rlen >= 1u) ? rt[0] : 0xffu);
+          }
+        }
+      }
       uint8_t chs[64], cids[64];
-      const uint32_t n = cbn_ind_targets(&bb_nasmux, dst_port, cbq_rd16(sdu + 3), chs, cids, 64u);
+      const uint32_t n = cbn_ind_targets(&bb_nasmux, dst_port, cbq_rd16(ind_sdu + 3), chs, cids, 64u);
       for (uint32_t i = 0; i < n; i++) {
         if (cbq_client_find(&bb_qmux, chs[i], CBN_SVC_NAS, cids[i]) < 0) continue;
         cbq_frame_header(bb_out, size, CBN_SVC_NAS, cids[i]);
-        memcpy(bb_out + CBQ_HDR, sdu, size);
+        memcpy(bb_out + CBQ_HDR, ind_sdu, size);
         bb_push(chs[i] == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, CBQ_HDR + size);
       }
       if (n) {
         struct cbq_result r = { CBQ_TO_HOST, CBQ_HDR + size, src_node, 0, dst_port, chs[0], CBN_SVC_NAS, cids[0] };
-        bb_nas_dsd_after_rx(r, sdu, size);
+        bb_nas_dsd_after_rx(r, ind_sdu, size);
       }
     } else {
       bb_qmux.dropped++;
@@ -1671,6 +1904,7 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     } else bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, r.len);
     bb_sim_answer(r, sdu, size);   // after the answer itself: bb_activation_indicate reuses bb_out
     bb_nas_dsd_after_rx(r, sdu, size);
+    bb_pdp_after_rx(dst_port, r, sdu, size);
   }
   IOLockUnlock(bb_lock);
   return 1;
@@ -1684,6 +1918,7 @@ extern "C" void coachz_baseband_poll(void)
   IOLockLock(bb_lock);
   cbn_sync_freed(&bb_nasmux, &bb_qmux);
   bb_esim_step();
+  bb_nas_lte_reselect_check();
   IOLockUnlock(bb_lock);
 
   bool del_stalled = false;

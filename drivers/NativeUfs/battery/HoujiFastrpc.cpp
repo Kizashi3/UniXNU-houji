@@ -727,10 +727,23 @@ int32_t dispatchReverseRpc(uint32_t handle, uint32_t sc,
                     IOLog("HOUJI FASTRPC: registry load reached json.lst -> scheduling SSC SUID requery (+2s)\n");
                     thread_t th = nullptr;
                     auto delayed = [](void *, wait_result_t) {
+                        auto querySpaced = []() {
+                            if (!houji_ssc_query_next_missing) {
+                                if (houji_ssc_requery_suids) houji_ssc_requery_suids();
+                                return;
+                            }
+                            int next = 0;
+                            while (next < 10) {
+                                int hit = houji_ssc_query_next_missing(next);
+                                if (hit < 0) break;
+                                IOSleep(80);
+                                next = hit + 1;
+                            }
+                        };
                         IOSleep(2000);
-                        if (houji_ssc_requery_suids) houji_ssc_requery_suids();
+                        querySpaced();
                         IOSleep(5000);
-                        if (houji_ssc_requery_suids) houji_ssc_requery_suids();
+                        querySpaced();
                         thread_terminate(current_thread());
                     };
                     if (kernel_thread_start(delayed, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);

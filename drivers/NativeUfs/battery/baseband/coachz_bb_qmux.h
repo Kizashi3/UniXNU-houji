@@ -58,6 +58,8 @@
 #define CBQ_SVC_PDS 0x06u              /* Qualcomm legacy PDS (translated to SM8650 QMI_LOC 0x10 by coachz_bb_gps.h) */
 #define CBQ_SVC_MFSE 0x2cu             /* Apple Remote FS sync service (absent on SM8650 which uses QRTR RMTFS) */
 #define CBQ_SVC_MS 0x52u               /* Apple IMS Media Service (absent on stock SM8650 MPSS; required so SipStack completes IMS registration) */
+#define CBQ_SVC_AUDIO 0xe1u            /* Apple private AUDIO QMI service (AVCRTPStackController NotifyIpVersion 0x0038) */
+#define CBQ_AUDIO_NOTIFY_IP_VERSION 0x0038u
 
 static inline int cbq_private_service(uint32_t service) { return (service >= 0xe1u && service <= 0xeau) || service == CBQ_SVC_PDS || service == CBQ_SVC_MFSE || service == CBQ_SVC_MS; }
 

@@ -10,8 +10,9 @@
 //        - Report 1 (7B): 3D Gyrometer (0x20: 0x0457..0x0459, exp -2 = 0.01 deg/s)
 //   3. Compass / Magnetometer: Primary {0xFF00, 0x01}
 //        - Report 1 (7B): 3D Compass (0x20: 0x0485..0x0487, exp -1 = 0.1 uT)
-//   4. Proximity: Primary {0xFF00, 0x08}, Placement=1 (top)
-//        - Report 1 (2B): Consumer Proximity (0x0C: 0x0109 -> IOHIDEvent::proximityEvent)
+//   4. Proximity: HoujiNativeProx : public AppleEmbeddedHIDEventService, Primary {0xFF00, 0x08}, Placement=1 (top)
+//        - Directly dispatches kIOHIDEventTypeProximity (0x0E) with mask 0x40 (Receiver, bit 6)
+//          so backboardd BKHIDProximityEventProcessor (& 0x440 -> ubfx #6) blanks/unblanks screen during calls.
 //   5. DeviceOrientation: Primary {0x0020, 0x008A}
 //        - Report 1 (10B): Orientation bitmask (0xFF0C: 0x64..0x6A) + child VendorMessage
 //          (0xFF00:0x23 -> 0xFF15:0x0002, 8B monotonic timestamp) required by iOS 18 CoreMotion
@@ -120,15 +121,6 @@ const uint8_t kDescCompass[] = {
     0xC0,
 };
 
-/* 4. Proximity ({0xFF00, 0x08}): Consumer Proximity (0x0C: 0x0109, 8-bit). */
-const uint8_t kDescProx[] = {
-    0x06, 0x00, 0xFF, 0x09, 0x08, 0xA1, 0x01,
-      0x05, 0x0C, 0x85, 0x01,
-      0x0A, 0x09, 0x01,
-      0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
-    0xC0,
-};
-
 /* 5. DeviceOrientation ({0x0020, 0x008A}): 7-bit orientation bitmask (0xFF0C: 0x64..0x6A) + 1 pad bit
  *    + Physical child VendorMessage (0xFF00:0x23 -> 0xFF15:0x0002, 8B monotonic timestamp). */
 const uint8_t kDescOrient[] = {
@@ -163,10 +155,9 @@ enum SensorDevIdx {
     DEV_ACCEL     = 0,
     DEV_GYRO      = 1,
     DEV_COMPASS   = 2,
-    DEV_PROX      = 3,
-    DEV_ORIENT    = 4,
-    DEV_DEVMOTION = 5,
-    DEV_COUNT     = 6,
+    DEV_ORIENT    = 3,
+    DEV_DEVMOTION = 4,
+    DEV_COUNT     = 5,
 };
 
 struct SensorSpec {
@@ -185,12 +176,12 @@ constexpr SensorSpec kSpecs[DEV_COUNT] = {
     { "Houji Accelerometer", 0xFF00u, 0x0003u, 0x4853u, 20000u, 0u, 0u,          kDescAccel,     sizeof kDescAccel     },
     { "Houji Gyroscope",     0xFF00u, 0x0009u, 0x4854u, 20000u, 0u, 0u,          kDescGyro,      sizeof kDescGyro      },
     { "Houji Compass",       0xFF00u, 0x0001u, 0x4855u, 40000u, 0u, 0u,          kDescCompass,   sizeof kDescCompass   },
-    { "Houji Proximity",     0xFF00u, 0x0008u, 0x4856u,     0u, 1u, 0u,          kDescProx,      sizeof kDescProx      },
     { "Houji Orientation",   0x0020u, 0x008Au, 0x4857u,     0u, 0u, 0u,          kDescOrient,    sizeof kDescOrient    },
     { "Houji DeviceMotion",  0xFF0Cu, 0x0004u, 0x4858u, 40000u, 0u, 0xFF0C0004u, kDescDevMotion, sizeof kDescDevMotion },
 };
 
 uint32_t gLastAlsLux = 100u;
+uint8_t  gLastProx = 0xffu;
 
 } // namespace
 
@@ -271,6 +262,7 @@ class HoujiNativeAls : public AppleEmbeddedHIDEventService {
     uint32_t fLastDispatchedLux = 0xffffffffu;
     uint64_t fLastDispatchNs = 0;
     uint32_t fDispatchCount = 0;
+    bool fSuspended = false;
 public:
     bool handleStart(IOService *provider) override;
     UInt32 getPrimaryUsagePage() override { return 0xFF00u; }
@@ -280,6 +272,7 @@ public:
     UInt32 getReportInterval() override { return fReportIntervalUs; }
     IOReturn setProperties(OSObject *properties) override;
     IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) override;
+    void primeWake(uint32_t lux, const char *why);
     void dispatchLux(uint32_t lux, uint64_t nowNanosec);
 };
 
@@ -301,16 +294,38 @@ bool HoujiNativeAls::handleStart(IOService *provider) {
 }
 
 IOReturn HoujiNativeAls::setProperties(OSObject *properties) {
+    bool wantPrime = false;
     if (OSDictionary *dict = OSDynamicCast(OSDictionary, properties)) {
         if (OSNumber *ri = OSDynamicCast(OSNumber, dict->getObject("ReportInterval"))) {
             uint32_t us = ri->unsigned32BitValue();
-            if (us < 50000u) us = 50000u;
-            if (us > 2000000u) us = 2000000u;
-            fReportIntervalUs = us;
-            setProperty("ReportInterval", fReportIntervalUs, 32);
+            if (us == 0u) {
+                fSuspended = true;
+                fReportIntervalUs = 0u;
+                setProperty("ReportInterval", (uint64_t)0u, 32);
+            } else {
+                if (us < 50000u) us = 50000u;
+                if (us > 2000000u) us = 2000000u;
+                if (fSuspended || us <= 50000u) wantPrime = true;
+                fSuspended = false;
+                fReportIntervalUs = us;
+                setProperty("ReportInterval", fReportIntervalUs, 32);
+            }
         }
     }
-    return AppleEmbeddedHIDEventService::setProperties(properties);
+    IOReturn ret = AppleEmbeddedHIDEventService::setProperties(properties);
+    if (wantPrime) {
+        primeWake(gLastAlsLux, "ri");
+    }
+    return ret;
+}
+
+void HoujiNativeAls::primeWake(uint32_t lux, const char *why) {
+    uint64_t now = mach_absolute_time();
+    fLastDispatchedLux = lux;
+    fLastDispatchNs = 0; /* allow normal samples after grace window */
+    fDispatchCount++;
+    dispatchAmbientLightSensorEvent(now, lux, 0u, 0u, 0u, 0u, 0u);
+    IOLog("HOUJI-ALS-HID wake-prime(%s) #%u: lux=%u ri=%uus\n", why, fDispatchCount, lux, fReportIntervalUs);
 }
 
 IOHIDEvent *HoujiNativeAls::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) {
@@ -343,17 +358,96 @@ void HoujiNativeAls::dispatchLux(uint32_t lux, uint64_t nowNanosec) {
     }
 }
 
+/* Native AppleEmbeddedHIDEventService subclass for Proximity Sensor ({0xFF00, 0x08}).
+ * IOHIDEventDriver::handleProximityReport hardcodes kIOHIDProximityDetectionLargeBodyContact (0x01),
+ * which iOS 18 backboardd BKHIDProximityEventProcessor masks out (& 0x440 -> bit 6 Receiver = 0x40).
+ * Dispatching directly via AppleEmbeddedHIDEventService::dispatchProximityEvent supplies exact
+ * Receiver mask 0x40 so in-call ear cover blanks the display and disables touch natively. */
+class HoujiNativeProx : public AppleEmbeddedHIDEventService {
+    OSDeclareDefaultStructors(HoujiNativeProx)
+    static constexpr uint32_t kProxMaskReceiver = 0x40u; /* bit 6: Receiver */
+    uint32_t fDetectionMode = 0u;
+    uint32_t fDispatchCount = 0u;
+public:
+    bool handleStart(IOService *provider) override;
+    UInt32 getPrimaryUsagePage() override { return 0xFF00u; }
+    UInt32 getPrimaryUsage() override { return 0x08u; }
+    IOHIDOrientationType getOrientation() override { return 1u; }
+    IOHIDPlacementType getPlacement() override { return 1u; }
+    IOReturn setProperties(OSObject *properties) override;
+    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) override;
+    bool isActiveMode() const { return fDetectionMode == 2u; }
+    void dispatchProx(uint8_t near);
+};
+
+OSDefineMetaClassAndStructors(HoujiNativeProx, AppleEmbeddedHIDEventService)
+
+bool HoujiNativeProx::handleStart(IOService *provider) {
+    if (!AppleEmbeddedHIDEventService::handleStart(provider)) return false;
+    setProperty("Built-In", true);
+    static const char *const kStrK[] = { "Transport", "Manufacturer", "Product" };
+    static const char *const kStrV[] = { "SPI", "Apple Inc.", "Houji Proximity" };
+    for (int i = 0; i < 3; ++i) setProperty(kStrK[i], kStrV[i]);
+    const struct { const char *k; uint32_t v; } kNum[] = {
+        { "VendorID", 0x05ACu }, { "ProductID", 0x4856u }, { "VersionNumber", 0x0100u },
+        { "PrimaryUsagePage", 0xFF00u }, { "PrimaryUsage", 0x08u },
+        { "Orientation", 1u }, { "Placement", 1u },
+    };
+    for (unsigned i = 0; i < sizeof(kNum) / sizeof(kNum[0]); ++i) setProperty(kNum[i].k, (uint64_t)kNum[i].v, 32);
+    return true;
+}
+
+IOReturn HoujiNativeProx::setProperties(OSObject *properties) {
+    if (OSDictionary *dict = OSDynamicCast(OSDictionary, properties)) {
+        OSNumber *dm = OSDynamicCast(OSNumber, dict->getObject("DetectionMode"));
+        if (!dm) dm = OSDynamicCast(OSNumber, dict->getObject("ProxDetectionMode"));
+        if (!dm) dm = OSDynamicCast(OSNumber, dict->getObject("ProximityDetectionMode"));
+        if (dm) {
+            uint32_t mode = dm->unsigned32BitValue();
+            uint32_t prev = fDetectionMode;
+            fDetectionMode = mode;
+            setProperty("DetectionMode", (uint64_t)mode, 32);
+            if (mode != prev) {
+                IOLog("HOUJI-PROX-HID: DetectionMode %u -> %u (near=%u)\n", prev, mode, (unsigned)(gLastProx == 1u));
+            }
+            /* If call enters active detection (mode 2) while sensor is already covered, re-emit immediately. */
+            if (mode == 2u && prev != 2u && gLastProx == 1u) {
+                dispatchProx(1u);
+            }
+        }
+    }
+    return AppleEmbeddedHIDEventService::setProperties(properties);
+}
+
+IOHIDEvent *HoujiNativeProx::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) {
+    (void)matching;
+    (void)options;
+    if (type == 14u) { /* kIOHIDEventTypeProximity */
+        uint32_t near = (gLastProx == 1u) ? 1u : 0u;
+        return IOHIDEvent::proximityEvent(mach_absolute_time(), near ? kProxMaskReceiver : 0u, near, 0u);
+    }
+    return nullptr;
+}
+
+void HoujiNativeProx::dispatchProx(uint8_t near) {
+    uint32_t mask = near ? kProxMaskReceiver : 0u;
+    fDispatchCount++;
+    dispatchProximityEvent(mach_absolute_time(), mask, near ? 1u : 0u, 0u);
+    IOLog("HOUJI-PROX-HID #%u: near=%u mask=0x%x mode=%u\n", fDispatchCount, (unsigned)near, mask, fDetectionMode);
+}
+
 namespace {
 
-HoujiNativeSensors *gDevs[DEV_COUNT] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+HoujiNativeSensors *gDevs[DEV_COUNT] = { nullptr, nullptr, nullptr, nullptr, nullptr };
 HoujiNativeAls *gAlsSvc = nullptr;
+HoujiNativeProx *gProxSvc = nullptr;
 uint8_t gLastOrient = 0;         /* 1..6 (Portrait..FaceDown) */
 uint8_t gCandOrient = 0;
 uint64_t gCandSinceNs = 0;
 uint64_t gOrientLastTs = 0;
-uint8_t gLastProx = 0xffu;
 bool gWasFlatOrDown = false;
 uint64_t gLastRtwNs = 0;
+uint64_t gProxUncoverNs = 0;
 uint32_t gRtwEnabled = 1u;
 int32_t gLastAx = 0, gLastAy = -1000, gLastAz = 0;
 int32_t gPrevAx = 0, gPrevAy = -1000, gPrevAz = 0;
@@ -660,8 +754,21 @@ extern "C" int houji_native_sensors_start(IOService *provider) {
         }
     }
 
-    IOLog("HOUJI-SENSORS: published %d/%d IOHIDDevices + HoujiNativeAls=%d (0xFF00/0x04, personality=%d)\n",
-          okCount, DEV_COUNT, (int)alsOk, (int)added);
+    /* Publish native AppleEmbeddedHIDEventService Proximity Sensor ({0xFF00, 0x08}) for backboardd. */
+    bool proxOk = false;
+    if (auto *prox = OSTypeAlloc(HoujiNativeProx)) {
+        if (prox->init(nullptr) && prox->attach(provider) && prox->start(provider)) {
+            prox->registerService();
+            gProxSvc = prox;
+            proxOk = true;
+        } else {
+            prox->release();
+            IOLog("HOUJI-SENSORS: failed to start HoujiNativeProx\n");
+        }
+    }
+
+    IOLog("HOUJI-SENSORS: published %d/%d IOHIDDevices + HoujiNativeAls=%d + HoujiNativeProx=%d (personality=%d)\n",
+          okCount, DEV_COUNT, (int)alsOk, (int)proxOk, (int)added);
     return okCount > 0 ? 0 : -1;
 }
 
@@ -752,22 +859,39 @@ extern "C" void houji_sensors_prox(uint8_t near) {
     gCntProx++;
     near = near ? 1u : 0u;
     if (near == gLastProx) return;
+    uint8_t prev = gLastProx;
     gLastProx = near;
-    if (gDevs[DEV_PROX]) {
-        uint8_t rpt[2] = { 1u, near };
-        gDevs[DEV_PROX]->sendReport(rpt, sizeof rpt);
+    if (prev == 1u && near == 0u && gProxSvc && gProxSvc->isActiveMode()) {
+        gProxUncoverNs = nowNs();
     }
-    IOLog("HOUJI-SENSORS: proximity=%u\n", near);
+    if (gProxSvc) {
+        gProxSvc->dispatchProx(near);
+    } else {
+        IOLog("HOUJI-SENSORS: proximity=%u (no prox svc)\n", near);
+    }
+}
+
+extern "C" void houji_sensors_als_wake_prime(void) {
+    if (gAlsSvc) {
+        gAlsSvc->primeWake(gLastAlsLux, "unblank");
+    }
 }
 
 extern "C" void houji_sensors_als(uint32_t lux) {
     gCntAls++;
-    /* Skip updates while phone rests face-down on a surface (o==6), where desk reflection
-     * doubles under-OLED self-illumination. Do NOT gate on prox so covering top sensor dims naturally. */
-    if (gLastOrient == 6u) return;
+    /* Freeze gLastAlsLux while face-down (o==6), while panel is blanked (prevents pocket/ear dark
+     * samples from dimming brightness on wake), or during active-call proximity cover + 600ms uncover
+     * grace window. Outside active calls with screen awake, covering top sensor still dims naturally. */
+    if (gLastOrient == 6u || houji_panel_is_blank()) return;
+    uint64_t t = nowNs();
+    if (gProxSvc && gProxSvc->isActiveMode()) {
+        if (gLastProx == 1u || (gProxUncoverNs && t >= gProxUncoverNs && (t - gProxUncoverNs) < 600000000ULL)) {
+            return;
+        }
+    }
     gLastAlsLux = lux;
-    if (gAlsSvc && !houji_panel_is_blank()) {
-        gAlsSvc->dispatchLux(lux, nowNs());
+    if (gAlsSvc) {
+        gAlsSvc->dispatchLux(lux, t);
     }
 }
 

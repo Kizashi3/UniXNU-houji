@@ -85,6 +85,7 @@ int qbt_geni_start(struct qbt_geni *g) {
     g->ops.irq_mask(g->ops.context,false);return 0;
 }
 void qbt_geni_irq(struct qbt_geni *g) {
+    if (!g || !g->ops.irq_mask || !g->ops.wake_worker) return;
     g->ops.irq_mask(g->ops.context,true);
     __atomic_store_n(&g->irq_pending,true,__ATOMIC_RELEASE);
     g->ops.wake_worker(g->ops.context);

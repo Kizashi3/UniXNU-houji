@@ -107,3 +107,5 @@ zzyz8-houji-fp-seed.patch
 zzyz9-houji-wifi-softap.patch
 zzza-houji-location-eureka.patch
 zzzb-houji-bluetooth.patch
+zzzc-houji-voice-on-ap.patch
+zzzd-houji-skywalk-nonnative-null.patch

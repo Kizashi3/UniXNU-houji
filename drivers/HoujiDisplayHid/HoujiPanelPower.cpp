@@ -552,11 +552,14 @@ extern "C" void houji_panel_wake_frame(uint64_t startedAt, int visible)
     }
 }
 
+extern "C" void houji_sensors_als_wake_prime(void) __attribute__((weak));
+
 static __attribute__((noinline)) void notifyUnblanked(bool unblanked) {
     if (!unblanked) return;
     houji_battery_set_display_blank(0);
     if (&houji_dpu_vblank_suspend) houji_dpu_vblank_suspend(0);
     houji_cpu_hotplug_wake_hint();
+    if (&houji_sensors_als_wake_prime) houji_sensors_als_wake_prime();
 }
 
 extern "C" int houji_panel_try_set_properties(OSObject *obj)

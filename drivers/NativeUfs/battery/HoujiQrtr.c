@@ -226,7 +226,7 @@ static void ssc_send_qmi(uint32_t lport, const uint8_t *pb, uint32_t pl)
     if (pl + 12u > sizeof qmi) return;
     uint16_t tlv_len = (uint16_t)(2u + pl);
     uint16_t sdu_len = (uint16_t)(3u + tlv_len);
-    uint16_t txn = ++gSscTxn;
+    uint16_t txn = __atomic_add_fetch(&gSscTxn, 1u, __ATOMIC_RELAXED);
     qmi[0] = 0u;
     qmi[1] = (uint8_t)txn; qmi[2] = (uint8_t)(txn >> 8);
     qmi[3] = 0x20u; qmi[4] = 0x00u; /* SNS_CLIENT_REQ_V01 */
@@ -792,9 +792,15 @@ void houji_ssc_requery_suids(void)
     }
     if (!missing) return;
     IOLog("HOUJI SSC: re-querying %u/%u sensor SUIDs on node=%u port=%u\n", missing, SNS_PRIMARY_COUNT, gSscNode, gSscRemotePort);
+    if (missing == SNS_PRIMARY_COUNT) houji_adsp_log_state("ssc-requery");
     for (int s = 0; s < SNS_PRIMARY_COUNT; ++s) {
         if (!gSns[s].have_suid) houji_ssc_query_suid(kSnsTypes[s]);
     }
+}
+
+void houji_qrtr_poll(void)
+{
+    if (gQrtr.resume_count) qcom_qrtr_flush_resumes(&gQrtr);
 }
 
 void houji_qrtr_start(void)

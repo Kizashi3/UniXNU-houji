@@ -26,6 +26,13 @@ enum {
     HoujiAudioStartInput    = 2,
     HoujiAudioStopInput     = 3,
     HoujiAudioSetHostClock  = 4,
+    HoujiAudioSetRoute      = 5,   /* scalar[0]: 0 = Speaker (stereo), 1 = Receiver / Earpiece (top mono + GPIO 70) */
+    HoujiAudioSetVoiceMode  = 6,   /* scalar[0]: 0 = normal, 1 = active voice call (DTX hold) */
+};
+
+enum {
+    HoujiAudioRouteSpeaker  = 0u,
+    HoujiAudioRouteReceiver = 1u,
 };
 
 enum {
@@ -39,7 +46,7 @@ typedef struct {
     uint32_t magic, version;
     uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
     volatile uint32_t state;
-    uint32_t reserved0;
+    volatile uint32_t route_flags; /* bit 0 = active_route (0=Spk,1=Rcv), bit 1 = voice_mode */
     uint64_t ticks_per_frame_q32;              /* host ticks per frame, 32.32 fixed point */
     volatile uint64_t out_anchor_host, in_anchor_host;
     volatile uint64_t out_frames, in_frames;

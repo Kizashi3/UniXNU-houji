@@ -517,6 +517,7 @@ static_assert(sizeof(IOHIDDevice) == 0xd0, "22G100 IOHIDDevice instance size");
 class IOHIDEvent : public OSObject {
 public:
     static IOHIDEvent *ambientLightSensorEvent(UInt64 timeStamp, UInt32 level, UInt32 channel0 = 0, UInt32 channel1 = 0, UInt32 channel2 = 0, UInt32 channel3 = 0, IOOptionBits options = 0);
+    static IOHIDEvent *proximityEvent(UInt64 timeStamp, UInt32 mask, UInt32 level = 0, IOOptionBits options = 0);
 };
 struct IOGBounds;
 class OSAction;
@@ -688,23 +689,24 @@ static_assert(sizeof(AppleEmbeddedHIDEventService) == 0xc8, "22G100 AppleEmbedde
         require(slot not in hid_pure, f'{name}: abstract slot')
         hid_bindings[name] = hid_slots[slot][0] + slide
 
-    # Also verify __ZTV14HoujiNativeAls (231-slot AppleEmbeddedHIDEventService subclass) & bind its imports.
+    # Also verify __ZTV14HoujiNativeAls & __ZTV15HoujiNativeProx (231-slot AppleEmbeddedHIDEventService subclasses) & bind imports.
     sensors_raw = sensors_obj.read_bytes()
     sensors_syms = object_symbols(sensors_raw)
-    als_entries = object_vtable(sensors_raw, sensors_syms, '__ZTV14HoujiNativeAls', len(als_slots))
-    require(all(als_entries), f'__ZTV14HoujiNativeAls: expected {len(als_slots)} AppleEmbeddedHIDEventService vtable entries')
     als_slot_of = {}
     als_by_div = {}
     for i, (_, d) in enumerate(als_slots):
         als_by_div.setdefault(d, []).append(i)
     for n, v in als_abi['bindings'].items():
         hid_bindings[n] = int(v, 16) + als_slide
-    for i, (name, word) in enumerate(als_entries):
-        require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (((word >> 32) & 0xffff) == als_slots[i][1]),
-                f'__ZTV14HoujiNativeAls slot {i} ({name}) diversity mismatch: expected {als_slots[i][1]:#x}')
-        if '17IOHIDEventService' in name or '28AppleEmbeddedHIDEventService' in name:
-            require(als_slot_of.setdefault(name, i) == i, f'{name}: one slot')
-            hid_bindings[name] = als_slots[i][0] + als_slide
+    for vt_name in ('__ZTV14HoujiNativeAls', '__ZTV15HoujiNativeProx'):
+        emb_entries = object_vtable(sensors_raw, sensors_syms, vt_name, len(als_slots))
+        require(all(emb_entries), f'{vt_name}: expected {len(als_slots)} AppleEmbeddedHIDEventService vtable entries')
+        for i, (name, word) in enumerate(emb_entries):
+            require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and (((word >> 32) & 0xffff) == als_slots[i][1]),
+                    f'{vt_name} slot {i} ({name}) diversity mismatch: expected {als_slots[i][1]:#x}')
+            if '17IOHIDEventService' in name or '28AppleEmbeddedHIDEventService' in name:
+                require(als_slot_of.setdefault(name, i) == i, f'{name}: one slot')
+                hid_bindings[name] = als_slots[i][0] + als_slide
     ALS_SUPER_SLOTS = {
         '__ZN17IOHIDEventService4freeEv': 14,
         '__ZN17IOHIDEventService4initEP12OSDictionary': 21,
@@ -722,6 +724,7 @@ static_assert(sizeof(AppleEmbeddedHIDEventService) == 0xc8, "22G100 AppleEmbedde
         '__ZN17IOHIDEventService10handleStopEP9IOService': 169,
         '__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj': 198,
         '__ZN17IOHIDEventService9copyEventEjP10IOHIDEventj': 201,
+        '__ZN28AppleEmbeddedHIDEventService22dispatchProximityEventEyjjj': 222,
         '__ZN28AppleEmbeddedHIDEventService31dispatchAmbientLightSensorEventEyjjjjjj': 223,
     }
     for name in sorted({n for n, _, k in sensors_syms if k == 1 and ('17IOHIDEventService' in n or '28AppleEmbeddedHIDEventService' in n or '10IOHIDEvent' in n)} - set(hid_bindings)):

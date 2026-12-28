@@ -211,6 +211,13 @@ struct Audio {
     volatile uint32_t up = 0;
 
     uint32_t mode = 1, toneMs = 0, atten = 36, gainIdx = 16, rcvHigh = 1;
+    uint32_t earpieceGainIdx = 13, earpieceRcvHigh = 0;
+    int32_t  routePeak = 0;
+    uintptr_t rcvPinVa = 0;
+    volatile uint32_t wantRoute = HoujiAudioRouteSpeaker;
+    volatile uint32_t wantVoiceMode = 0;
+    uint32_t activeRoute = HoujiAudioRouteSpeaker;
+    uint32_t activeVoiceMode = 0;
     uint32_t ampsFound = 0;
     uint32_t i2cErrLogged = 0;
 
@@ -291,7 +298,16 @@ bool sendGpr(const uint8_t *packet, uint32_t length) {
 void handle(const ArAnswer &a);
 
 bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
-    if (!sendGpr(packet, length)) return false;
+    static uint64_t sLastFailLogMs = 0;
+    if (!sendGpr(packet, length)) {
+        houji_audio_stats[1] = -5;
+        const uint64_t now = nowMs();
+        if (now - sLastFailLogMs >= 5000u) {
+            sLastFailLogMs = now;
+            houji_adsp_log_state("audio-send-fail");
+        }
+        return false;
+    }
     ArAnswer a;
     const uint64_t end = nowMs() + 2000;
     while (nowMs() < end) {
@@ -315,6 +331,11 @@ bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
         }
     }
     houji_audio_stats[1] = -60;
+    const uint64_t now = nowMs();
+    if (now - sLastFailLogMs >= 5000u) {
+        sLastFailLogMs = now;
+        houji_adsp_log_state("audio-tmo");
+    }
     return false;
 }
 
@@ -465,6 +486,7 @@ bool setupPins() {
     /* Top speaker / receiver analog switch (GPIO 70). */
     uintptr_t rcv = mapPin(kRcvSwitchPin);
     if (!rcv) return false;
+    gAudio.rcvPinVa = rcv;
     wr32(rcv, 4u, gAudio.rcvHigh ? (1u << 1) : 0u);
     wr32(rcv, 0u, (1u << 9) | (gAudio.rcvHigh ? 3u : 0u));
 
@@ -479,9 +501,10 @@ bool setupPins() {
     wr32(rstBot, 4u, 1u << 1);
     wr32(rstTop, 4u, 1u << 1);
     IOSleep(10);
-    IOLog("HOUJI-AUDIO: TLMM ok i2c0=0x%x->0x%x i2c1=0x%x->0x%x rst85=0x%x/0x%x rst111=0x%x/0x%x rcv70=%u\n",
+    IOLog("HOUJI-AUDIO: TLMM ok i2c0=0x%x->0x%x i2c1=0x%x->0x%x rst85=0x%x/0x%x rst111=0x%x/0x%x rcv70=%u(0x%x/0x%x)\n",
           i2cBefore[0], i2cAfter[0], i2cBefore[1], i2cAfter[1],
-          rd32(rstBot, 0u), rd32(rstBot, 4u), rd32(rstTop, 0u), rd32(rstTop, 4u), gAudio.rcvHigh);
+          rd32(rstBot, 0u), rd32(rstBot, 4u), rd32(rstTop, 0u), rd32(rstTop, 4u),
+          gAudio.rcvHigh, rd32(rcv, 0u), rd32(rcv, 4u));
     return true;
 }
 
@@ -587,10 +610,55 @@ bool setupAmps() {
     return found != 0;
 }
 
+void setRcvPin(bool high) {
+    if (!gAudio.rcvPinVa) return;
+    wr32(gAudio.rcvPinVa, 4u, high ? (1u << 1) : 0u);
+    wr32(gAudio.rcvPinVa, 0u, (1u << 9) | (high ? 3u : 0u));
+}
+
+void applyRoute(uint32_t route) {
+    const bool rcv = (route == HoujiAudioRouteReceiver);
+    setRcvPin(rcv ? (gAudio.earpieceRcvHigh != 0u) : (gAudio.rcvHigh != 0u));
+    /* Amp 0 = Top/Left (0x42, earpiece + top speaker), Amp 1 = Bottom/Right (0x40, speaker only). */
+    if (gAudio.ampsFound & 1u) {
+        const Cs35l41Io ioTop = makeAmpIo(0u);
+        (void)cs35l41_set_gain(&ioTop, rcv ? gAudio.earpieceGainIdx : gAudio.gainIdx);
+        if (gAudio.running) (void)cs35l41_power_up(&ioTop);
+    }
+    if (gAudio.ampsFound & 2u) {
+        const Cs35l41Io ioBot = makeAmpIo(1u);
+        if (rcv) {
+            (void)cs35l41_power_down(&ioBot);
+        } else if (gAudio.running) {
+            (void)cs35l41_set_gain(&ioBot, gAudio.gainIdx);
+            (void)cs35l41_power_up(&ioBot);
+        }
+    }
+    gAudio.activeRoute = rcv ? HoujiAudioRouteReceiver : HoujiAudioRouteSpeaker;
+    if (gAudio.ctl) {
+        uint32_t rf = (gAudio.activeRoute & 1u) | ((gAudio.activeVoiceMode ? 1u : 0u) << 1);
+        __atomic_store_n(&gAudio.ctl->route_flags, rf, __ATOMIC_RELEASE);
+    }
+    const int32_t prevPeak = gAudio.routePeak;
+    gAudio.routePeak = 0;
+    IOLog("HOUJI-AUDIO: route -> %s (gpio70=%u[0x%x/0x%x] topGain=%u bot=%s running=%d prevPeak=%d)\n",
+          rcv ? "RECEIVER" : "SPEAKER",
+          rcv ? (gAudio.earpieceRcvHigh != 0u ? 1u : 0u) : (gAudio.rcvHigh != 0u ? 1u : 0u),
+          gAudio.rcvPinVa ? rd32(gAudio.rcvPinVa, 0u) : 0u,
+          gAudio.rcvPinVa ? rd32(gAudio.rcvPinVa, 4u) : 0u,
+          rcv ? gAudio.earpieceGainIdx : gAudio.gainIdx,
+          rcv ? "OFF" : (gAudio.running ? "ON" : "IDLE"),
+          gAudio.running ? 1 : 0, prevPeak);
+}
+
 void powerUpAmps() {
+    const bool rcv = (gAudio.activeRoute == HoujiAudioRouteReceiver);
+    setRcvPin(rcv ? (gAudio.earpieceRcvHigh != 0u) : (gAudio.rcvHigh != 0u));
     for (unsigned a = 0; a < CS35L41_NUM_AMPS; ++a) {
         if (!(gAudio.ampsFound & (1u << a))) continue;
+        if (rcv && a == 1u) continue; /* Keep bottom speaker powered down in earpiece mode */
         const Cs35l41Io io = makeAmpIo(a);
+        (void)cs35l41_set_gain(&io, (rcv && a == 0u) ? gAudio.earpieceGainIdx : gAudio.gainIdx);
         const int rc = cs35l41_power_up(&io);
         if (rc) IOLog("HOUJI-AUDIO: amp[%u] power_up rc=%d\n", a, rc);
     }
@@ -740,6 +808,7 @@ void notePeak(const int16_t *p, uint32_t count) {
         if (v > peak) peak = v;
     }
     if (peak > 0x7fff) peak = 0x7fff;
+    if (peak > gAudio.routePeak) gAudio.routePeak = peak;
     const uint32_t cur = (uint32_t)houji_audio_service_stats[7] & 0xffffu;
     if ((uint32_t)peak > cur)
         houji_audio_service_stats[7] = (int32_t)(((uint32_t)houji_audio_service_stats[7] & 0xffff0000u) | (uint32_t)peak);
@@ -773,10 +842,21 @@ bool submit(uint64_t period) {
     const uint64_t startFrame = period * kPeriodFrames;
     const bool haveFresh = gAudio.tone || (gAudio.ctl->out_written >= startFrame + kPeriodFrames);
     if (haveFresh) {
+        const bool rcv = (!gAudio.tone && gAudio.activeRoute == HoujiAudioRouteReceiver);
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const uint32_t idx = (uint32_t)((startFrame + i) % kRingFrames) * kChannels;
-            dst[2u * i]     = gAudio.out[idx];
-            dst[2u * i + 1] = gAudio.out[idx + 1u];
+            const int16_t l = gAudio.out[idx];
+            const int16_t r = gAudio.out[idx + 1u];
+            if (rcv) {
+                int32_t mono = ((int32_t)l + (int32_t)r) >> 1;
+                if (mono > 32767) mono = 32767;
+                else if (mono < -32768) mono = -32768;
+                dst[2u * i]     = (int16_t)mono;
+                dst[2u * i + 1] = (int16_t)mono; /* amp[1] is powered down; fill both slots safely */
+            } else {
+                dst[2u * i]     = l;
+                dst[2u * i + 1] = r;
+            }
             if (!gAudio.tone) { gAudio.out[idx] = 0; gAudio.out[idx + 1u] = 0; }
         }
         if (!gAudio.tone) notePeak(dst, kPeriodFrames * kChannels);
@@ -805,6 +885,7 @@ void startOutput() {
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
     gAudio.ctl->out_frames = 0;
     gAudio.inFlight = 0;
+    gAudio.routePeak = 0;
     gAudio.statusRead = false;
     gAudio.running = true;
     while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
@@ -820,8 +901,10 @@ void stopOutput() {
     graphsCmd(AR_OP_GRAPH_STOP);
     powerDownAmps();
     houji_audio_stats[14] = houji_audio_stats[14] + (1 << 16);
-    IOLog("HOUJI-AUDIO: output stopped (sent=%d ret=%d late=%u peak=%d)\n",
-          houji_audio_stats[4], houji_audio_stats[5], gAudio.ctl->out_late, houji_audio_service_stats[7] & 0xffff);
+    IOLog("HOUJI-AUDIO: output stopped (sent=%d ret=%d late=%u route=%s routePeak=%d maxPeak=%d)\n",
+          houji_audio_stats[4], houji_audio_stats[5], gAudio.ctl->out_late,
+          gAudio.activeRoute == HoujiAudioRouteReceiver ? "RECEIVER" : "SPEAKER",
+          gAudio.routePeak, houji_audio_service_stats[7] & 0xffff);
 }
 
 
@@ -1315,21 +1398,42 @@ void serve(uint32_t ms) {
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
+            const uint32_t wr = __atomic_load_n(&gAudio.wantRoute, __ATOMIC_ACQUIRE);
+            const uint32_t wv = __atomic_load_n(&gAudio.wantVoiceMode, __ATOMIC_ACQUIRE);
+            if (wv != gAudio.activeVoiceMode) {
+                gAudio.activeVoiceMode = wv;
+                if (gAudio.ctl) {
+                    uint32_t rf = (gAudio.activeRoute & 1u) | ((wv ? 1u : 0u) << 1);
+                    __atomic_store_n(&gAudio.ctl->route_flags, rf, __ATOMIC_RELEASE);
+                }
+                IOLog("HOUJI-AUDIO: voice_mode -> %u\n", wv);
+            }
+            if (wr != gAudio.activeRoute) {
+                applyRoute(wr);
+            }
+            const uint32_t keepMs = gAudio.activeVoiceMode ? 15000u : kKeepMs;
+            static uint64_t sLastInFailMs = 0, sLastOutFailMs = 0;
             if (want & HoujiAudioInputRunning) {
                 gAudio.capStopAsked = 0;
-                if (!gAudio.micRunning && gAudio.micReady) startInput();
+                if (!gAudio.micRunning && gAudio.micReady && nowMs() - sLastInFailMs >= 500u) {
+                    startInput();
+                    if (!gAudio.micRunning) sLastInFailMs = nowMs();
+                }
             } else if (gAudio.micRunning && !gAudio.capStopAsked) {
                 gAudio.capStopAsked = nowMs();
-            } else if (gAudio.micRunning && nowMs() - gAudio.capStopAsked >= kKeepMs) {
+            } else if (gAudio.micRunning && nowMs() - gAudio.capStopAsked >= keepMs) {
                 gAudio.capStopAsked = 0;
                 stopInput();
             }
             if (want & HoujiAudioOutputRunning) {
                 gAudio.stopAsked = 0;
-                if (!gAudio.running) startOutput();
+                if (!gAudio.running && nowMs() - sLastOutFailMs >= 500u) {
+                    startOutput();
+                    if (!gAudio.running) sLastOutFailMs = nowMs();
+                }
             } else if (gAudio.running && !gAudio.stopAsked) {
                 gAudio.stopAsked = nowMs();
-            } else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {
+            } else if (gAudio.running && nowMs() - gAudio.stopAsked >= keepMs) {
                 gAudio.stopAsked = 0;
                 stopOutput();
             }
@@ -1452,6 +1556,21 @@ extern "C" int houji_audio_request(uint32_t selector) {
     return 0;
 }
 
+extern "C" int houji_audio_set_route(uint32_t route) {
+    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
+    const uint32_t r = (route == HoujiAudioRouteReceiver) ? HoujiAudioRouteReceiver : HoujiAudioRouteSpeaker;
+    __atomic_store_n(&gAudio.wantRoute, r, __ATOMIC_RELEASE);
+    IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    return 0;
+}
+
+extern "C" int houji_audio_set_voice_mode(uint32_t mode) {
+    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
+    __atomic_store_n(&gAudio.wantVoiceMode, mode ? 1u : 0u, __ATOMIC_RELEASE);
+    IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    return 0;
+}
+
 /* Called inside houji_adsp_run() BEFORE adspWorker() starts GLINK, so "adsp_apps" is ready when ADSP opens it. */
 extern "C" void houji_audio_channel_register(void) {
     uint32_t mode = 1u;  /* enabled by default; houji-audio=0 disables; houji-audio=3 adds boot test tone */
@@ -1466,6 +1585,8 @@ extern "C" void houji_audio_channel_register(void) {
     PE_parse_boot_argn("houji-audio-atten",   &gAudio.atten,  sizeof(gAudio.atten));
     PE_parse_boot_argn("houji-audio-gain",    &gAudio.gainIdx, sizeof(gAudio.gainIdx));
     PE_parse_boot_argn("houji-audio-rcv",     &gAudio.rcvHigh, sizeof(gAudio.rcvHigh));
+    PE_parse_boot_argn("houji-earpiece-rcv",  &gAudio.earpieceRcvHigh, sizeof(gAudio.earpieceRcvHigh));
+    PE_parse_boot_argn("houji-earpiece-gain", &gAudio.earpieceGainIdx, sizeof(gAudio.earpieceGainIdx));
 
     if (!gAudio.lock)     gAudio.lock     = IOLockAlloc();
     if (!gAudio.ringLock) gAudio.ringLock = IOSimpleLockAlloc();

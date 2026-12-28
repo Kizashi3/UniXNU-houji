@@ -1,0 +1,127 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b2821f7..87b33c4 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1888,6 +1888,7 @@ @interface NMV2IoSurfaceRoot : NSObject {
+     BOOL _destroyInFlight;
+     BOOL _isNoCopyReservation;
+     BOOL _isUbwc4;
++    BOOL _ubwcKernelPaired; // True once kernel gUbwcEntries[] holds anchor->companion pairing for this root
+     IOSurfaceRef _ubwcAnchorSurface; // Original CAMetalLayer IOSurface paired with this UBWC4 companion root
+     uint32_t _ubwcAnchorSurfaceId;   // v437: Cached IOSurfaceGetID(_ubwcAnchorSurface) for 0-trap UBWC hint lookup
+     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+@@ -5383,6 +5384,21 @@ - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots {
+     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceRoot *> *failedRoots = [[NSMutableArray alloc] init];
+     for (NMV2IoSurfaceRoot *r in roots) {
+         if (!r) continue;
++        // Untag Opd2404UbwcSurfId BEFORE kernel BO_FREE clears gUbwcEntries[] so a concurrent wake
++        // frame cannot read a dying companion ID and acquire a fresh unpaired companion root.
++        IOSurfaceRef preUntagAnchor = nullptr;
++        uint32_t preUntagCompId = 0u;
++        [_ioSurfaceRootCond lock];
++        if (r->_ubwcAnchorSurface && (r->_gpuAccessMask & 2u) != 0u && r->_iosurfaceId != 0u) {
++            preUntagAnchor = r->_ubwcAnchorSurface;
++            CFRetain(preUntagAnchor);
++            preUntagCompId = r->_iosurfaceId;
++        }
++        [_ioSurfaceRootCond unlock];
++        if (preUntagAnchor) {
++            nm_v2_untag_ubwc_companion_id(preUntagAnchor, preUntagCompId);
++            CFRelease(preUntagAnchor);
++        }
+         NmV2Device *dev = r->_backendBox ? r->_backendBox->_dev : _dev;
+         uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+         if (r->_res.token_id != 0 && dev) {
+@@ -5407,6 +5423,7 @@ - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots {
+     for (NMV2IoSurfaceRoot *r in freedRoots) {
+         r->_res.token_id = 0;
+         r->_destroyInFlight = NO;
++        r->_ubwcKernelPaired = NO;
+         if (r->_ubwcAnchorSurface) {
+             if ((r->_gpuAccessMask & 2u) != 0u && r->_iosurfaceId != 0u) {
+                 anchorsToUntag.push_back({r->_ubwcAnchorSurface, r->_iosurfaceId});
+@@ -29992,7 +30009,30 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+                                                                 outRc:&rootRc
+                                                      outAliasConflict:nullptr];
+                         if (compRoot) {
+-                            [st _attachUbwcAnchorSurface:baseTex->_iosurface toRoot:compRoot];
++                            BOOL pairedOk = compRoot->_ubwcKernelPaired;
++                            if (!pairedOk) {
++                                const int32_t pairRc = nm_v2_resource_pair_ubwc_companion(
++                                    st->_dev,
++                                    baseTex->_iosurfaceRoot->_res.token_id, baseTex->_iosurfaceRoot->_res.token_generation,
++                                    baseTex->_iosurfaceRoot->_res.token_kind, baseTex->_iosurfaceRoot->_res.token_flags,
++                                    compRoot->_res.token_id, compRoot->_res.token_generation,
++                                    compRoot->_res.token_kind, compRoot->_res.token_flags,
++                                    (uint32_t)ubwcLayout.pixel_offset,
++                                    ubwcLayout.pixel_pitch,
++                                    ubwcLayout.flag_pitch,
++                                    (uint32_t)ubwcLayout.total_bo_bytes);
++                                if (pairRc == NM_V2_OK) {
++                                    compRoot->_ubwcKernelPaired = YES;
++                                    pairedOk = YES;
++                                }
++                            }
++                            if (pairedOk) {
++                                [st _attachUbwcAnchorSurface:baseTex->_iosurface toRoot:compRoot];
++                            } else {
++                                [st _releaseIoSurfaceRoot:compRoot];
++                                compRoot = nil;
++                                nm_v2_untag_ubwc_companion_id(baseTex->_iosurface, compId);
++                            }
+                         }
+                     }
+                 }
+@@ -30053,6 +30093,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+                                 ubwcLayout.flag_pitch,
+                                 (uint32_t)ubwcLayout.total_bo_bytes);
+                             if (pairRc == NM_V2_OK) {
++                                compRoot->_ubwcKernelPaired = YES;
+                                 [st _attachUbwcAnchorSurface:baseTex->_iosurface toRoot:compRoot];
+                                 IOSurfaceSetValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"),
+                                                   (__bridge CFNumberRef)@((int64_t)compId));
+@@ -43420,10 +43461,32 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                                                             outRc:&rootRc
+                                                  outAliasConflict:nullptr];
+                         if (root) {
+-                            [st _attachUbwcAnchorSurface:iosurface toRoot:root];
+-                            wantUbwc4 = YES;
+-                            effP0PhysRange = nm_v2_make_phys_range(
+-                                pairedCompId, 0ULL, compAddr, 0ULL, ubwcScanoutLayout.total_bo_bytes);
++                            BOOL pairedOk = wantRo || root->_ubwcKernelPaired;
++                            if (!pairedOk) {
++                                const int32_t pairRc = nm_v2_link_scanout_address(
++                                    st->_dev, pageAlignedBase,
++                                    root->_res.token_id, root->_res.token_generation,
++                                    root->_res.token_kind, root->_res.token_flags,
++                                    (uint32_t)ubwcScanoutLayout.pixel_offset,
++                                    ubwcScanoutLayout.pixel_pitch,
++                                    ubwcScanoutLayout.flag_pitch,
++                                    (uint32_t)ubwcScanoutLayout.total_bo_bytes);
++                                dbgPairRc = pairRc;
++                                if (pairRc == NM_V2_OK) {
++                                    root->_ubwcKernelPaired = YES;
++                                    pairedOk = YES;
++                                }
++                            }
++                            if (pairedOk) {
++                                [st _attachUbwcAnchorSurface:iosurface toRoot:root];
++                                wantUbwc4 = YES;
++                                effP0PhysRange = nm_v2_make_phys_range(
++                                    pairedCompId, 0ULL, compAddr, 0ULL, ubwcScanoutLayout.total_bo_bytes);
++                            } else {
++                                [st _releaseIoSurfaceRoot:root];
++                                root = nil;
++                                nm_v2_untag_ubwc_companion_id(iosurface, pairedCompId);
++                            }
+                         }
+                     }
+                 } else if (!wantRo) {
+@@ -43541,6 +43604,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                                 (uint32_t)ubwcScanoutLayout.total_bo_bytes);
+                             dbgPairRc = pairRc;
+                             if (pairRc == NM_V2_OK) {
++                                compRoot->_ubwcKernelPaired = YES;
+                                 [st _attachUbwcAnchorSurface:iosurface toRoot:compRoot];
+                                 IOSurfaceSetValue(iosurface, CFSTR("Opd2404UbwcSurfId"),
+                                                   (__bridge CFNumberRef)@((int64_t)compId));

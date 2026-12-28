@@ -206,6 +206,7 @@ loc_source = "userland/HoujiLocationEureka.c"
 bt_source = "userland/HoujiBlueTool.c"
 bt_type0_source = "userland/HoujiBtType0.c"
 bt_patch_tool = "scripts/patch-22G100-bluetoothd.py"
+voap_source = "userland/HoujiVoiceOnAp.cpp"
 sapd_tool = "tools/sapd/build-macos-ios.sh"
 
 [adt.pram.bytes]

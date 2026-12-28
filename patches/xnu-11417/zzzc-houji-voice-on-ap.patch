@@ -1,0 +1,83 @@
+Inject /System/Library/Extensions/HoujiVoiceOnAp.dylib into CommCenter when staged
+and houji-voice-on-ap != 0 (default 1), enabling native VoiceOnAP (AVCRTPStackController /
+avconferenced) for VoLTE/VoNR cellular voice calls over pdp_ip1 + CoreAudio.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -197,6 +197,7 @@
+ volatile int houji_sapd_ready = 0;
+ volatile int houji_loc_eureka_ready = 0;
+ volatile int houji_bluetool_ready = 0;
++volatile int houji_voice_on_ap_ready = 0;
+ 
+ int houji_sapd_target_name(const char *name);
+ int houji_sapd_proc_match(proc_t p);
+@@ -6224,7 +6225,7 @@
+ 				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
+ 			}
+ 		}
+-		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready || houji_bluetool_ready) {
++		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready || houji_bluetool_ready || houji_voice_on_ap_ready) {
+ 			const char *ep = imgp->ip_strings;
+ 			size_t elen = slen;
+ 			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
+@@ -6235,6 +6236,7 @@
+ 			bool want_sapd = false;
+ 			bool want_loc = false;
+ 			bool want_bt = false;
++			bool want_voap = false;
+ 			if (houji_kb_geom_ready) {
+ 				if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
+ 				    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
+@@ -6272,6 +6274,9 @@
+ 			}
+ 			if (houji_bluetool_ready && elen >= 9 && memcmp(ep + elen - 9, "/BlueTool", 9) == 0) {
+ 				want_bt = true;
++			}
++			if (houji_voice_on_ap_ready && elen >= 11 && memcmp(ep + elen - 11, "/CommCenter", 11) == 0) {
++				want_voap = true;
+ 			}
+ 			user_addr_t dyld_env = USER_ADDR_NULL;
+ 			if (want_kb && want_sapd) {
+@@ -6294,6 +6299,10 @@
+ 				static const char kInsertBt[] =
+ 				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiBlueTool.dylib";
+ 				dyld_env = CAST_USER_ADDR_T(kInsertBt);
++			} else if (want_voap) {
++				static const char kInsertVoap[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiVoiceOnAp.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertVoap);
+ 			}
+ 			if (dyld_env != USER_ADDR_NULL) {
+ 				error = exec_add_user_string(imgp, dyld_env, UIO_SYSSPACE, TRUE);
+@@ -6325,6 +6334,9 @@
+ 				}
+ 				if (want_bt) {
+ 					printf("HOUJI-BT-INJECT: %.*s\n", (int)elen, ep);
++				}
++				if (want_voap) {
++					printf("HOUJI-VOAP-INJECT: %.*s\n", (int)elen, ep);
+ 				}
+ 			}
+ 		}
+@@ -8711,6 +8723,20 @@
+ 				houji_bluetool_ready = 1;
+ 			}
+ 			printf("HOUJI-BT-BLUETOOL: ready=%d\n", houji_bluetool_ready);
++		}
++		{
++			uint32_t voap_en = 1;
++			PE_parse_boot_argn("houji-voice-on-ap", &voap_en, sizeof(voap_en));
++			if (voap_en) {
++				vfs_context_t vctx = vfs_context_current();
++				vnode_t vvp = NULLVP;
++				if (!vnode_lookup("/System/Library/Extensions/HoujiVoiceOnAp.dylib",
++				    VNODE_LOOKUP_NOFOLLOW, &vvp, vctx)) {
++					vnode_put(vvp);
++					houji_voice_on_ap_ready = 1;
++				}
++			}
++			printf("HOUJI-VOAP: ready=%d enabled=%u\n", houji_voice_on_ap_ready, voap_en);
+ 		}
+ 		{
+ 			extern int houji_bluetooth_enabled(void);
