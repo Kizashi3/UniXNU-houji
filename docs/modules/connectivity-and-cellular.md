@@ -1,4 +1,4 @@
-# 无线局域网、个人热点、原生蓝牙、5G/4G 蜂窝基带与 GPS 定位
+# 无线局域网、个人热点、原生蓝牙、5G/4G 蜂窝基带、VoLTE/VoNR 通话与 GPS 定位
 
 本文档说明 **Xiaomi 14（`houji`，SM8650）** 在 iOS 18.6.2（`22G100`）上的 **WCN7850 原生 Wi-Fi / 5 GHz SoftAP 个人热点**、**WCN7850 原生蓝牙与 A2DP 音频**、**MPSS 5G/4G 蜂窝基带 / IPA v5.5** 与 **MPSS `QMI_LOC` GPS 定位服务** 的架构、本地固件准备、启用方式、实机验收日志与故障排查。
 
@@ -32,7 +32,8 @@
 | :--- | :--- |
 | `drivers/NativeUfs/battery/`（`HoujiAdspTransport.cpp`、`QcomGlink.c`、`QcomQrtr.c`、`QcomMdt.c`、`QcomTftp.h`、`QcomRmtfs.h`） | 通过 PAS/MDT 加载原厂只读分区中的 MPSS 调制解调器，提供只读内存快照 RMTFS、静态 TFTP 与 GLINK/QRTR/QMI 通信；内置 QMI `0x423`（QWES Smart Transmit）应答服务防止基带自检复位 |
 | `drivers/NativeUfs/battery/HoujiIpaV55.cpp` | 驱动 SM8650 IPA v5.5 / GSI v5.0 与独立 APPS SMMU 上下文，启用 QMAPv5 硬件聚合收发，承载 5G NR / 4G LTE 数据通路 |
-| `drivers/NativeUfs/battery/baseband/` + `patches/xnu-11417/zzyz4-houji-baseband-stageb.patch` | 适配 22G100 `Mav22` QMUX 与 `NAS` 客户端池多路复用（`nasmux`），支持设置内 5G/4G 切换、信号上报、飞行模式恢复与短信（SMS）收发 |
+| `drivers/NativeUfs/battery/baseband/` + `patches/xnu-11417/zzyz4-houji-baseband-stageb.patch` | 适配 22G100 `Mav22` QMUX 与 `NAS` 客户端池多路复用（`nasmux`），支持设置内 5G/4G 切换、信号上报、飞行模式恢复（含 WDS `0x0022` DISCONNECTED 合成与 `NAS 0x00e2 -> 0x0033` LTE 重选）、Audio QMI `0xe1/0x0038` 与短信（SMS）收发 |
+| `userland/HoujiVoiceOnAp.cpp` + `patches/xnu-11417/zzzc-houji-voice-on-ap.patch` + `zzzd-houji-skywalk-nonnative-null.patch` | 洁净室 `__DATA,__interpose` 启用原生 AP 侧 `VoiceOnAP`（`AVCRTPStackController` / `avconferenced` RTP/RTCP + AMR-WB/EVS），并保护非 Skywalk BSD `pdp_ip1` 建立 QoS 流量规则时的空 `NA(ifp)` 路径；配合 `HoujiAudio` `Receiver`/`Codec` 单声道、`GPIO 70` 听筒切换与 `HoujiNativeProx` 贴耳灭屏实现 5G SA VoNR / 4G VoLTE 双向通话 |
 | `patches/uefi/darwinboot-houji-mpss-low.patch` | 在低物理地址空间为 MPSS 预留连续内存窗口（`mpss-page=`），满足基带引导与 RMTFS/TFTP 内存约束 |
 | `drivers/NativeUfs/battery/baseband/coachz_bb_gps.h` + `userland/HoujiLocationEureka.c` + `patches/xnu-11417/zzza-houji-location-eureka.patch` | 拦截 `locationd` 虚拟 `QMI_PDS (0x06)` 请求并桥接 MPSS `QMI_LOC (0x10)`，配合 `board.toml` `gps-capable = 1` 与 4K 签名 `HoujiLocationEureka.dylib` 使 `locationd` 启用 `CLEurekaController` 完成卫星定位 |
 
@@ -113,6 +114,7 @@
 | 原生蓝牙与 A2DP 音频 | `HOUJI-BT: WCN7850 ready`、`HOUJI-BT-STATS: ... err=0/0/0` | 设置页与关于本机正常显示蓝牙开关与 `02:48:4F:55:4A:4A` 地址；Classic/BLE 扫描配对、蓝牙音箱/耳机 A2DP 播放与开关复启正常，无串口/DMA 报错 |
 | MPSS / QRTR / SIM 槽位 | `HOUJI CELL: QRTR servers=... dms=1 uim=1 nas=1 wds=1 UIM slots=2 first_slot_state=1` | 核心 QMI 服务全部上线、SIM 卡识别正常 |
 | RMTFS / TFTP 服务 | `HOUJI CELL: TFTP RRQ path=readonly/firmware/image/modem_pr/...` | 基带正常拉取运营商配置文件且无重启循环 |
+| 5G VoNR / 4G VoLTE 通话 | `AVCRTPStackController::handleNotifyIpVersionResp_block_invoke Success`、`HOUJI-AUDIO: route -> RECEIVER (gpio70=0... topGain=13)`、`HOUJI-PROX-HID ... mask=0x40 mode=2` | 真实手机号双向呼出/呼入双方人声清晰，听筒与免提秒切，贴耳自动灭屏、离耳亮屏，飞行模式开关重拨立通 |
 | GPS 定位服务 | `HOUJI-LOC-EUREKA: ready=1`、`@ClxGps, state, 1, Eureka`、`COACHZ gps: LOC resp err=0` | 地图与指南针出现准确蓝标与经纬度，`locationd` 零崩溃 |
 | 无 AMFI 查杀 | 检索 `killing com.apple.coretelephony` 命中数 = **0** | `CommCenter` 未被沙盒或 AMFI 强杀 |
 

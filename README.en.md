@@ -86,7 +86,7 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | :--- | :---: | :--- |
 | CPU | ✅ Working | SM8650 8-core (`1×X4 + 5×A720 + 2×A520`), `arm64e` PAC, Edge sched, 4-domain DVFS, TSENS thermal |
 | GPU | ✅ Working | Adreno 750 (`NativeMetal` V2), GMEM / MSAA / UBWC 4.0, coherent memory, precompiled shader seed |
-| Cellular &amp; SMS | ✅ Working | SM8650 MPSS baseband + IPA v5.5 aggregation, 5G NR / 4G LTE data, SMS, Airplane Mode recovery |
+| Cellular, SMS &amp; Voice | ✅ Working | SM8650 MPSS baseband + IPA v5.5 aggregation, 5G NR / 4G LTE data &amp; SMS, **5G SA VoNR / 4G VoLTE two-way calls** (`VoiceOnAP`, instant earpiece/speaker switch, in-call ear blanking, Airplane Mode recovery) |
 | Wi-Fi &amp; Hotspot | ✅ Working | WCN7850 2.4/5 GHz (VHT80 2×2 MIMO), auto-join, 5 GHz multi-client Personal Hotspot |
 | Display | ✅ Working | 120 Hz, DPU 10.0 UBWC 4.0 direct scanout, hardware VSync, landscape rotation &amp; wallpaper blur fix, D73AP Dynamic Island &amp; corners |
 | Storage | ✅ Working | Native UFS 4.0 (32-slot zero-copy DMA), dedicated `sda34` root, 100 GiB persistent APFS Data |
@@ -94,17 +94,16 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | Touch | ✅ Working | S3910 SPI multi-touch, full-screen home swipe, multitasking hover, edge-back gestures |
 | Apple Services | ✅ Working | Apple ID / iCloud, App Store downloads with on-device decrypt &amp; re-sign, opt-in local seed recovery |
 | Video Decode | ✅ Working | `Iris33` (VPU3.3) + `VideoToolbox` hardware decode (H.264 / HEVC) |
-| Speaker Audio | ✅ Working | ADSP AudioReach + dual CS35L41 stereo speakers, `HoujiAudio` HAL with volume &amp; mute sync |
+| Speaker &amp; Earpiece Audio | ✅ Working | ADSP AudioReach + dual CS35L41 stereo speakers &amp; `GPIO 70` native earpiece switch, `HoujiAudio` HAL (`Speaker`/`Receiver`) with volume &amp; mute sync |
 | Backlight &amp; Power | ✅ Working | Native `CoreBrightness` auto-brightness (OLED leakage compensation) &amp; slider sync, auto-sleep/wake, PMIC telemetry |
 | Physical Buttons | ✅ Working | Power lock &amp; low-latency single-press wake, volume control &amp; UEFI menu navigation |
 | Haptics | ✅ Working | PM8550B linear actuator, native `Actuator` feedback (long-press / typing / charging / toggles) |
 | Flashlight | ✅ Working | PM8550 flash + `AVFlashlight`, multi-step brightness via Lock Screen, Control Center &amp; Island |
 | USB | ✅ Working | DWC3 Device, Apple `usbmuxd` / `lockdownd`, host trust pairing &amp; low-latency debugging |
 | Keyboard Layout | ✅ Working | Full-screen width calibration &amp; centering across system and third-party apps |
-| Location &amp; Sensors | ✅ Working | MPSS `QMI_LOC` GPS; ADSP `sensorspd` + SSC hub (auto-rotation, Xiaomi 14 `akm_rotv` 25 Hz compass, native auto-brightness, raise-to-wake, proximity) |
+| Location &amp; Sensors | ✅ Working | MPSS `QMI_LOC` GPS; ADSP `sensorspd` + SSC hub (auto-rotation, Xiaomi 14 `akm_rotv` 25 Hz compass, native auto-brightness, raise-to-wake, in-call proximity ear-blanking) |
 | Microphone | ✅ Working | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz capture, dedicated built-in `Codec` HAL input (Voice Memos record &amp; playback) |
 | Bluetooth | ✅ Working | Native WCN7850 BT 5.x (QUP2_SE6 3 Mbaud UART DMA + IBS wake), Classic/BLE discovery &amp; pairing, A2DP speaker/headphone playback &amp; OFF/ON power cycle |
-| Cellular Voice | ⏳ Planned | VoLTE voice calls |
 | Passcode | ⏳ Planned | Persistent Keybag &amp; lock-screen authentication |
 | Camera &amp; Face ID | ⏳ Planned | Front/rear camera ISP pipeline, Face ID |
 
@@ -120,9 +119,9 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 ├── dts/ & soc/sm8650/          # Xiaomi 14 (SM8650) device tree sources
 ├── profiles/os/                # iOS 18.6.2 (22G100) OS profile & D73AP ADT template
 ├── drivers/ & package-gpu/     # Board kernel drivers (Display/DPU10/HID, Bluetooth, Iris33, USB, UFS/ADSP/Baseband/Audio/Torch/Haptics, Adreno 750)
-├── patches/                    # xnu-11417 (109 patches), NativeMetal V2, Adreno740, GopFramebuffer, RamBlock, Mesa IR3, UEFI, XnuPrelink, UniXNU
+├── patches/                    # xnu-11417 (111 patches), NativeMetal V2 (8 patches), Adreno740, GopFramebuffer, RamBlock, Mesa IR3, UEFI, XnuPrelink, UniXNU
 ├── uefi/sharkyboot/            # Standalone dual-boot UEFI menu source & assembly scripts
-├── tools/ & userland/          # CoreAudio HAL (HoujiAudio), account/decrypt services (sapd), Bluetooth Type0/BlueTool, GPS Eureka & keyboard/haptics userland shims
+├── tools/ & userland/          # CoreAudio HAL (HoujiAudio), VoiceOnAP cellular voice shim, account/decrypt services (sapd), Bluetooth Type0/BlueTool, GPS Eureka & keyboard/haptics userland shims
 ├── scripts/                    # One-click packager, workspace prep, driver/NativeMetal builders & 5-stage packer
 ├── proprietary-files.txt       # External proprietary inputs manifest (metadata only; no binaries)
 ├── COPYING.md                  # Per-directory open-source licenses & notices
@@ -157,7 +156,7 @@ scripts/package.sh --no-deps --check
 | [docs/modules/kernel-and-prelink.md](docs/modules/kernel-and-prelink.md) | `xnu-11417` patches, 34-root `XnuPrelink`, 4K AMFI &amp; edge-gesture patches |
 | [docs/modules/display-and-graphics.md](docs/modules/display-and-graphics.md) | DPU 10.0 UBWC 4.0, Adreno 750, `NativeMetal` V2 &amp; Iris33 video decode |
 | [docs/modules/storage-usb-input.md](docs/modules/storage-usb-input.md) | UFS 4.0, persistent APFS, DWC3 USB, S3910 touch, SSC sensor hub, buttons &amp; keyboard layout |
-| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 Wi-Fi / 5 GHz hotspot, native WCN7850 Bluetooth &amp; A2DP, MPSS 5G/4G baseband, IPA v5.5 &amp; GPS |
+| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 Wi-Fi / 5 GHz hotspot, native WCN7850 Bluetooth &amp; A2DP, MPSS 5G/4G baseband, VoLTE/VoNR voice calls, IPA v5.5 &amp; GPS |
 | [docs/modules/audio-haptics-power.md](docs/modules/audio-haptics-power.md) | AudioReach stereo speakers &amp; WCD939x mic, PM8550 flashlight, PM8550B haptics &amp; thermal/power |
 
 <h3 align="center">Build &amp; Packaging Scripts</h3>

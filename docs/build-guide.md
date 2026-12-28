@@ -167,7 +167,7 @@ fastboot boot houji-ios18-22G100-<tag>.img
 # 第一步：一键向干净的 ../UniXNU 检出注入 iOS 18.6.2 配置、覆盖脚本与补丁（幂等可重复运行）
 python3 scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
 
-# 第二步：检查配置与 109 项 XNU 补丁序列（不触发编译）
+# 第二步：检查配置与 111 项 XNU 补丁序列（不触发编译）
 scripts/package.sh --no-deps --check
 
 # 完整一键构建并打包 boot.img + payload.img + kernel.macho + package.manifest.json

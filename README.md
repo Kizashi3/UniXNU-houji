@@ -86,7 +86,7 @@
 | :--- | :---: | :--- |
 | CPU | ✅ 可用 | SM8650 8 核（`1×X4 + 5×A720 + 2×A520`），`arm64e` PAC，Edge 调度，4 域 DVFS，TSENS 温控 |
 | GPU | ✅ 可用 | Adreno 750（`NativeMetal` V2），GMEM / MSAA / UBWC 4.0，一致性内存，着色器预编译种子 |
-| 蜂窝与短信 | ✅ 可用 | SM8650 MPSS 基带 + IPA v5.5 硬件聚合，5G NR / 4G LTE 数据，短信收发，飞行模式恢复 |
+| 蜂窝、短信与通话 | ✅ 可用 | SM8650 MPSS 基带 + IPA v5.5 硬件聚合，5G NR / 4G LTE 数据与短信，**5G SA VoNR / 4G VoLTE 双向通话**（`VoiceOnAP`、听筒/免提秒切、贴耳灭屏、飞行模式恢复） |
 | Wi-Fi 与热点 | ✅ 可用 | WCN7850 2.4/5 GHz（VHT80 2×2 MIMO），开机自连，5 GHz 个人热点多设备共享 |
 | 屏幕显示 | ✅ 可用 | 120 Hz，DPU 10.0 UBWC 4.0 硬件直扫，硬件 VSync，自动旋转与横屏/壁纸模糊适配，D73AP 灵动岛与圆角 |
 | 存储 | ✅ 可用 | 原生 UFS 4.0（32 槽零拷贝 DMA），独立 `sda34` 根分区，100 GiB 持久化 APFS Data |
@@ -94,17 +94,16 @@
 | 触控 | ✅ 可用 | S3910 SPI 多点触控，全面屏边缘上滑回桌面、多任务悬停与侧滑返回 |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store 下载与端侧自动解密重签，可选本地凭证自恢复 |
 | 视频硬解 | ✅ 可用 | `Iris33`（VPU3.3）+ `VideoToolbox` 硬解（H.264 / HEVC） |
-| 扬声器音频 | ✅ 可用 | ADSP AudioReach + 双 CS35L41 立体声外放，`HoujiAudio` HAL 与按键/静音联动 |
+| 扬声器与听筒音频 | ✅ 可用 | ADSP AudioReach + 双 CS35L41 立体声外放与 `GPIO 70` 原生听筒切换，`HoujiAudio` HAL（`Speaker`/`Receiver`）与按键/静音联动 |
 | 背光与电源 | ✅ 可用 | 原生 `CoreBrightness` 自动亮度（屏下漏光补偿）与滑块联动，自动息屏/休眠唤醒，PMIC 电量遥测 |
 | 物理按键 | ✅ 可用 | 电源键锁屏与低延迟亮屏，音量键调节与 UEFI 启动菜单选择 |
 | 线性马达 | ✅ 可用 | PM8550B 高压线性马达，原生 `Actuator` 触觉（长按 / 打字 / 充电 / 开关） |
 | 手电筒 | ✅ 可用 | PM8550 闪光灯 + `AVFlashlight`，锁屏 / 控制中心 / 灵动岛多档位调光 |
 | USB 通信 | ✅ 可用 | DWC3 Device，Apple `usbmuxd` / `lockdownd`，主机信任配对与低延迟调试 |
 | 键盘适配 | ✅ 可用 | 系统与第三方应用全面屏键盘几何校准与居中对齐 |
-| 定位与传感器 | ✅ 可用 | MPSS `QMI_LOC` GPS 定位；ADSP `sensorspd` + SSC 传感器集群（自动旋转、小米 14 `akm_rotv` 25 Hz 指南针、原生自动亮度、抬起唤醒、距离感应） |
+| 定位与传感器 | ✅ 可用 | MPSS `QMI_LOC` GPS 定位；ADSP `sensorspd` + SSC 传感器集群（自动旋转、小米 14 `akm_rotv` 25 Hz 指南针、原生自动亮度、抬起唤醒、通话贴耳熄屏距感） |
 | 麦克风 | ✅ 可用 | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz 采集，独立内置 `Codec` HAL 输入（语音备忘录录音与播放正常） |
 | 蓝牙 | ✅ 可用 | WCN7850 原生蓝牙 5.x（QUP2_SE6 3 Mbaud UART DMA + IBS 低功耗唤醒），Classic/BLE 扫描配对、A2DP 蓝牙音箱/耳机音频与开关复启 |
-| 蜂窝通话 | ⏳ 待适配 | VoLTE 语音通话 |
 | 锁屏密码 | ⏳ 待适配 | 持久化 Keybag 与锁屏认证 |
 | 相机与面容 ID | ⏳ 待适配 | 前后置摄像头 ISP 管线，Face ID |
 
@@ -120,9 +119,9 @@
 ├── dts/ & soc/sm8650/          # Xiaomi 14 (SM8650) 设备树源码
 ├── profiles/os/                # iOS 18.6.2 (22G100) 系统配置与 D73AP ADT 模板
 ├── drivers/ & package-gpu/     # 板级内核驱动（Display/DPU10/HID、Bluetooth、Iris33、USB、UFS/ADSP/Baseband/Audio/Torch/Haptics、Adreno 750）
-├── patches/                    # xnu-11417 (109 项)、NativeMetal V2、Adreno740、GopFramebuffer、RamBlock、Mesa IR3、UEFI、XnuPrelink、UniXNU 补丁
+├── patches/                    # xnu-11417 (111 项)、NativeMetal V2 (8 项)、Adreno740、GopFramebuffer、RamBlock、Mesa IR3、UEFI、XnuPrelink、UniXNU 补丁
 ├── uefi/sharkyboot/            # 独立双系统 UEFI 启动菜单源码与打包脚本
-├── tools/ & userland/          # CoreAudio HAL 插件（HoujiAudio）、账号/解密服务（sapd）、蓝牙 Type0/BlueTool、GPS Eureka 与键盘/触觉用户态桥接库
+├── tools/ & userland/          # CoreAudio HAL 插件（HoujiAudio）、VoiceOnAP 通话桥接、账号/解密服务（sapd）、蓝牙 Type0/BlueTool、GPS Eureka 与键盘/触觉用户态桥接库
 ├── scripts/                    # 一键出包入口、工作区初始化、驱动/NativeMetal 构建与 5 阶段打包脚本
 ├── proprietary-files.txt       # 外部专有输入清单（仅声明路径与校验，不含任何二进制）
 ├── COPYING.md                  # 分目录开源许可与版权说明
@@ -157,7 +156,7 @@ scripts/package.sh --no-deps --check
 | [docs/modules/kernel-and-prelink.md](docs/modules/kernel-and-prelink.md) | `xnu-11417` 补丁、34-root `XnuPrelink`、4K AMFI 与边缘手势补丁 |
 | [docs/modules/display-and-graphics.md](docs/modules/display-and-graphics.md) | DPU 10.0 UBWC 4.0、Adreno 750、`NativeMetal` V2 与 Iris33 硬解 |
 | [docs/modules/storage-usb-input.md](docs/modules/storage-usb-input.md) | UFS 4.0、APFS 持久化、DWC3 USB、S3910 触控、SSC 传感器集群、按键与键盘适配 |
-| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 Wi-Fi / 5 GHz 热点、WCN7850 原生蓝牙与 A2DP、MPSS 5G/4G 基带、IPA v5.5 与 GPS 定位 |
+| [docs/modules/connectivity-and-cellular.md](docs/modules/connectivity-and-cellular.md) | WCN7850 Wi-Fi / 5 GHz 热点、WCN7850 原生蓝牙与 A2DP、MPSS 5G/4G 基带与 VoLTE/VoNR 通话、IPA v5.5 与 GPS 定位 |
 | [docs/modules/audio-haptics-power.md](docs/modules/audio-haptics-power.md) | AudioReach 立体声扬声器与 WCD939x 麦克风、PM8550 手电筒、PM8550B 线性马达与温控电源 |
 
 <h3 align="center">构建与打包脚本</h3>
