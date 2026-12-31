@@ -10,7 +10,7 @@
 | [build-guide.md](build-guide.md) | 端到端源码构建指南：上游源码与补丁、XNU 内核编译、`NativeMetal` V2 与离线着色器种子构建、5 阶段镜像打包与启动方式 |
 | [compliance-and-redistribution.md](compliance-and-redistribution.md) | UniXNU 合规边界、专有固件与 Apple 资产红线、私有 FairPlay 凭证隔离规则及 CI 最小权限规范 |
 | [appstore-fairplay-guide.md](appstore-fairplay-guide.md) | Apple ID / iCloud 首次认证中继、App Store 下载安装、端侧自动解密重签与可选本地种子自恢复说明 |
-| [roadmap.md](roadmap.md) | 硬件与系统特性优先级路线图（GPS/传感器集群/麦克风/蓝牙/VoLTE·VoNR 通话已验证；待推进：录屏/硬编、锁屏密码、AirDrop、相机、面容 ID） |
+| [roadmap.md](roadmap.md) | 硬件与系统特性优先级路线图（GPS/传感器集群/麦克风/蓝牙/VoLTE·VoNR 通话已验证；相机基本拍照和录制可用待优化；待推进：录屏/硬编、锁屏密码、AirDrop、面容 ID） |
 
 ## 模块架构文档
 

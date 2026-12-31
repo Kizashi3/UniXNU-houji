@@ -93,7 +93,7 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | Boot &amp; Dual-Boot | ✅ Working | RAM-only Fastboot boot; SharkyBoot standalone UEFI dual-boot menu (HyperOS untouched) |
 | Touch | ✅ Working | S3910 SPI multi-touch, full-screen home swipe, multitasking hover, edge-back gestures |
 | Apple Services | ✅ Working | Apple ID / iCloud, App Store downloads with on-device decrypt &amp; re-sign, opt-in local seed recovery |
-| Video Decode | ✅ Working | `Iris33` (VPU3.3) + `VideoToolbox` hardware decode (H.264 / HEVC) |
+| Video Codec | ✅ Working | `Iris33` (VPU3.3) + `VideoToolbox` hardware decode (H.264 / HEVC) &amp; camera H.264 hardware video recording encode |
 | Speaker &amp; Earpiece Audio | ✅ Working | ADSP AudioReach + dual CS35L41 stereo speakers &amp; `GPIO 70` native earpiece switch, `HoujiAudio` HAL (`Speaker`/`Receiver`) with volume &amp; mute sync |
 | Backlight &amp; Power | ✅ Working | Native `CoreBrightness` auto-brightness (OLED leakage compensation) &amp; slider sync, auto-sleep/wake, PMIC telemetry |
 | Physical Buttons | ✅ Working | Power lock &amp; reliable single-press wake (with bidirectional RTW interlock), volume control &amp; UEFI menu navigation |
@@ -105,7 +105,8 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 | Microphone | ✅ Working | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz capture, dedicated built-in `Codec` HAL input (Voice Memos record &amp; playback) |
 | Bluetooth | ✅ Working | Native WCN7850 BT 5.x (QUP2_SE6 3 Mbaud UART DMA + IBS wake), Classic/BLE discovery &amp; pairing, A2DP speaker/headphone playback &amp; OFF/ON power cycle |
 | Passcode | ⏳ Planned | Persistent Keybag &amp; lock-screen authentication |
-| Camera &amp; Face ID | ⏳ Planned | Front/rear camera ISP pipeline, Face ID |
+| Camera (Quad-Cam) | 🔧 Needs Tuning | **Basic photo capture &amp; video recording working**; SM8650 Dual `IFE-Lite` + Adreno 750 Metal ISP + Iris33 H.264 recording, rear `0.6x / 1x / 2x / 3.2x` (`OVX9000` / `S5KJN1`) &amp; front `OV32B40` (multi-lens zoom transition, AF &amp; image quality under ongoing optimization) |
+| Face ID | ⏳ Planned | Front camera stream integration with `BiometricKit` enrollment &amp; unlock |
 
 <br />
 
@@ -118,10 +119,10 @@ Community [UniXNU](https://github.com/UniXNU/UniXNU) board port enabling **iOS 1
 ├── configs/                    # XNU kernel defconfig (houji_ios18_defconfig)
 ├── dts/ & soc/sm8650/          # Xiaomi 14 (SM8650) device tree sources
 ├── profiles/os/                # iOS 18.6.2 (22G100) OS profile & D73AP ADT template
-├── drivers/ & package-gpu/     # Board kernel drivers (Display/DPU10/HID, Bluetooth, Iris33, USB, UFS/ADSP/Baseband/Audio/Torch/Haptics, Adreno 750)
-├── patches/                    # xnu-11417 (111 patches), NativeMetal V2 (8 patches), Adreno740, GopFramebuffer, RamBlock, Mesa IR3, UEFI, XnuPrelink, UniXNU
+├── drivers/ & package-gpu/     # Board kernel drivers (Camera Dual IFE-Lite, Display/DPU10/HID, Bluetooth, Iris33, USB, UFS/ADSP/Baseband/Audio/Torch/Haptics, Adreno 750)
+├── patches/                    # xnu-11417 (112 patches), NativeMetal V2 (9 patches), Adreno740, GopFramebuffer, RamBlock, Mesa IR3, UEFI, XnuPrelink, UniXNU
 ├── uefi/sharkyboot/            # Standalone dual-boot UEFI menu source & assembly scripts
-├── tools/ & userland/          # CoreAudio HAL (HoujiAudio), VoiceOnAP cellular voice shim, account/decrypt services (sapd), Bluetooth Type0/BlueTool, GPS Eureka & keyboard/haptics userland shims
+├── tools/ & userland/          # Quad-Camera HAL (HoujiCameraHal / Metal ISP), CoreAudio HAL (HoujiAudio), VoiceOnAP cellular voice shim, account/decrypt services (sapd), Bluetooth Type0/BlueTool, GPS Eureka & keyboard/haptics userland shims
 ├── scripts/                    # One-click packager, workspace prep, driver/NativeMetal builders & 5-stage packer
 ├── proprietary-files.txt       # External proprietary inputs manifest (metadata only; no binaries)
 ├── COPYING.md                  # Per-directory open-source licenses & notices
@@ -167,7 +168,7 @@ scripts/package.sh --no-deps --check
 | **Firmware Extraction** | [`download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | Streams &amp; verifies local GPU firmware into `.cache/firmware/` per `board.toml` |
 | **Kernel Driver Archives** | [`build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`build-houji-usb.py`](scripts/build-houji-usb.py) / [`build-houji-iris.py`](scripts/build-houji-iris.py) | Builds static libraries for UFS/ADSP/Baseband/Audio/Torch/Haptics, Display/Touch, GPU, USB &amp; Iris33 |
 | **Graphics &amp; Shaders** | [`build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | Builds 4 KiB-signed `NativeAdrenoMetal.bundle` &amp; optional offline `air-cache.nmpack` seed |
-| **Userland Components** | [`build-houji-audio-hal.py`](scripts/build-houji-audio-hal.py) / [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | Builds CoreAudio `HoujiAudio.driver` HAL &amp; account/decryption services |
+| **Userland Components** | [`build-houji-camera-hal.py`](scripts/build-houji-camera-hal.py) / [`build-houji-audio-hal.py`](scripts/build-houji-audio-hal.py) / [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | Builds `HoujiCameraHal.dylib` (Metal ISP), CoreAudio `HoujiAudio.driver` HAL &amp; account/decryption services |
 | **Addon &amp; Boot Packing** | [`pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) / [`pack-ios18-boot.py`](scripts/pack-ios18-boot.py) / [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py) | Packs `NGPUADD2` + TrustCache, runs 5-stage prelink post-processing &amp; `CRC32`-locked `boot.img` |
 | **Dual-Boot UEFI** | [`patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | Silences UEFI bring-up and assembles standalone dual-boot `boot_a` with `SharkyBootDxe.c` |
 

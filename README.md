@@ -93,7 +93,7 @@
 | 引导与双系统 | ✅ 可用 | Fastboot 纯内存引导，SharkyBoot UEFI 独立双系统菜单（保留原厂 HyperOS） |
 | 触控 | ✅ 可用 | S3910 SPI 多点触控，全面屏边缘上滑回桌面、多任务悬停与侧滑返回 |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store 下载与端侧自动解密重签，可选本地凭证自恢复 |
-| 视频硬解 | ✅ 可用 | `Iris33`（VPU3.3）+ `VideoToolbox` 硬解（H.264 / HEVC） |
+| 视频编解码 | ✅ 可用 | `Iris33`（VPU3.3）+ `VideoToolbox` 硬件解码（H.264 / HEVC）与相机 H.264 硬件录像编码 |
 | 扬声器与听筒音频 | ✅ 可用 | ADSP AudioReach + 双 CS35L41 立体声外放与 `GPIO 70` 原生听筒切换，`HoujiAudio` HAL（`Speaker`/`Receiver`）与按键/静音联动 |
 | 背光与电源 | ✅ 可用 | 原生 `CoreBrightness` 自动亮度（屏下漏光补偿）与滑块联动，自动息屏/休眠唤醒，PMIC 电量遥测 |
 | 物理按键 | ✅ 可用 | 电源键锁屏与单次点按稳定低延迟亮屏（带抬起唤醒双向互锁），音量键调节与 UEFI 启动菜单选择 |
@@ -105,7 +105,8 @@
 | 麦克风 | ✅ 可用 | `WCD939x` SoundWire + AudioReach `CODEC_DMA` 48 kHz 采集，独立内置 `Codec` HAL 输入（语音备忘录录音与播放正常） |
 | 蓝牙 | ✅ 可用 | WCN7850 原生蓝牙 5.x（QUP2_SE6 3 Mbaud UART DMA + IBS 低功耗唤醒），Classic/BLE 扫描配对、A2DP 蓝牙音箱/耳机音频与开关复启 |
 | 锁屏密码 | ⏳ 待适配 | 持久化 Keybag 与锁屏认证 |
-| 相机与面容 ID | ⏳ 待适配 | 前后置摄像头 ISP 管线，Face ID |
+| 相机（前后四摄） | 🔧 待优化 | **基本拍照和录制可用**；SM8650 双 `IFE-Lite` 硬件并发 + Adreno 750 Metal ISP + Iris33 H.264 录像，后置 `0.6x / 1x / 2x / 3.2x`（`OVX9000` / `S5KJN1`）与前置 `OV32B40`（多摄切焦过渡、对焦与画质待持续优化） |
+| 面容 ID | ⏳ 待适配 | 基于前置摄像头图像流对接 `BiometricKit` 录入与解锁验证 |
 
 <br />
 
@@ -118,10 +119,10 @@
 ├── configs/                    # XNU 内核配置（houji_ios18_defconfig）
 ├── dts/ & soc/sm8650/          # Xiaomi 14 (SM8650) 设备树源码
 ├── profiles/os/                # iOS 18.6.2 (22G100) 系统配置与 D73AP ADT 模板
-├── drivers/ & package-gpu/     # 板级内核驱动（Display/DPU10/HID、Bluetooth、Iris33、USB、UFS/ADSP/Baseband/Audio/Torch/Haptics、Adreno 750）
-├── patches/                    # xnu-11417 (111 项)、NativeMetal V2 (8 项)、Adreno740、GopFramebuffer、RamBlock、Mesa IR3、UEFI、XnuPrelink、UniXNU 补丁
+├── drivers/ & package-gpu/     # 板级内核驱动（Camera 双 IFE-Lite、Display/DPU10/HID、Bluetooth、Iris33、USB、UFS/ADSP/Baseband/Audio/Torch/Haptics、Adreno 750）
+├── patches/                    # xnu-11417 (112 项)、NativeMetal V2 (9 项)、Adreno740、GopFramebuffer、RamBlock、Mesa IR3、UEFI、XnuPrelink、UniXNU 补丁
 ├── uefi/sharkyboot/            # 独立双系统 UEFI 启动菜单源码与打包脚本
-├── tools/ & userland/          # CoreAudio HAL 插件（HoujiAudio）、VoiceOnAP 通话桥接、账号/解密服务（sapd）、蓝牙 Type0/BlueTool、GPS Eureka 与键盘/触觉用户态桥接库
+├── tools/ & userland/          # 四摄相机 HAL（HoujiCameraHal / Metal ISP）、CoreAudio HAL 插件（HoujiAudio）、VoiceOnAP 通话桥接、账号/解密服务（sapd）、蓝牙 Type0/BlueTool、GPS Eureka 与键盘/触觉用户态桥接库
 ├── scripts/                    # 一键出包入口、工作区初始化、驱动/NativeMetal 构建与 5 阶段打包脚本
 ├── proprietary-files.txt       # 外部专有输入清单（仅声明路径与校验，不含任何二进制）
 ├── COPYING.md                  # 分目录开源许可与版权说明
@@ -167,7 +168,7 @@ scripts/package.sh --no-deps --check
 | **固件提取** | [`download-houji-firmware.py`](scripts/download-houji-firmware.py) / [`extract-houji-firmware.py`](scripts/extract-houji-firmware.py) | 按 `board.toml` 固定校验流式提取本地 GPU 固件至 `.cache/firmware/` |
 | **驱动静态库** | [`build-houji-source-storage.py`](scripts/build-houji-source-storage.py) / [`build-houji-display-hid.py`](scripts/build-houji-display-hid.py) / [`build-houji-gpu.py`](scripts/build-houji-gpu.py) / [`build-houji-usb.py`](scripts/build-houji-usb.py) / [`build-houji-iris.py`](scripts/build-houji-iris.py) | 编译 UFS/ADSP/基带/音频/手电筒/马达、显示/触控、GPU、USB 与 Iris33 静态库 |
 | **图形与着色器** | [`build-houji-nativemetal.py`](scripts/build-houji-nativemetal.py) / [`build-houji-air-seed.py`](scripts/build-houji-air-seed.py) | 构建 4 KiB 签名 `NativeAdrenoMetal.bundle` 与可选离线 `air-cache.nmpack` 种子 |
-| **用户态组件** | [`build-houji-audio-hal.py`](scripts/build-houji-audio-hal.py) / [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | 构建 CoreAudio `HoujiAudio.driver` HAL 与账号/解密服务 |
+| **用户态组件** | [`build-houji-camera-hal.py`](scripts/build-houji-camera-hal.py) / [`build-houji-audio-hal.py`](scripts/build-houji-audio-hal.py) / [`tools/audio/build-houji-audio-hal.py`](tools/audio/build-houji-audio-hal.py) / [`tools/sapd/build-macos-ios.sh`](tools/sapd/build-macos-ios.sh) | 构建 `HoujiCameraHal.dylib`（Metal ISP）、CoreAudio `HoujiAudio.driver` HAL 与账号/解密服务 |
 | **插件与镜像打包** | [`pack-nativemetal-addon.py`](scripts/pack-nativemetal-addon.py) / [`pack-ios18-boot.py`](scripts/pack-ios18-boot.py) / [`make-houji-ios18-bootimg.py`](scripts/make-houji-ios18-bootimg.py) | 封装 `NGPUADD2` 与 TrustCache，执行 5 阶段预链接后处理与 `CRC32` 锁定 `boot.img` |
 | **双系统 UEFI** | [`patch_silent_uefi.py`](uefi/sharkyboot/patch_silent_uefi.py) / [`patch_dualboot_img.py`](uefi/sharkyboot/patch_dualboot_img.py) | 静默化 UEFI 并配合 `SharkyBootDxe.c` 封装独立双系统 `boot_a` 镜像 |
 

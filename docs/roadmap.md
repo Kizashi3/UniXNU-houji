@@ -16,7 +16,7 @@
 | **阶段二** | 屏幕录制、硬件视频编码与 `M2Scaler` | 打通控制中心录屏与 `M2Scaler` 快路径、完善 Iris33 硬件编码与无线镜像 | 无 | 🔧 待推进 |
 | **阶段二** | 锁屏密码 | 适配 `AppleKeyStore` 持久化 Keybag 解锁流程，替代当前免密启动配置并确保与 FairPlay / USB 配对兼容 | 无 | 🔧 待推进 |
 | **阶段二** | 隔空投送（AirDrop / `awdl0`） | 基于 WCN7850 Wi-Fi 与 BLE 广播打通 `awdl0` 对接 `sharingd` 双向传图/文件 | 阶段二（蓝牙 BLE） | 🔧 待推进 |
-| **阶段三** | 前后置相机与 ISP | SM8650 CCI I2C 传感器控制、CSIPHY/IFE 原始帧采集、独立 SMMU Bank 分配、轻量化 ISP 管线及 `cameracaptured` 对接 | 无 | 🔧 待推进 |
+| **阶段三（基本可用）** | 前后置四摄相机与 ISP | SM8650 CCI I2C + CSIPHY + 双 `IFE-Lite` 并发采集与独立 SMMU 环形缓冲（`drivers/HoujiCamera`）+ Adreno 750 Metal 计算着色器 ISP + Iris33 H.264 硬件录像编码 + `HoujiCameraHal` 对接 `cameracaptured`（前后四摄 `0.6x/1x/2x/3.2x` **基本拍照和录制可用**；多摄切焦过渡、对焦与画质待持续优化） | 无 | 🔧 待优化 |
 | **阶段三** | 面容 ID | 基于前置摄像头图像流对接 `BiometricKit` 录入与解锁验证 | 阶段三（前置相机）、阶段二（锁屏密码） | 🔧 待推进 |
 
 ---
