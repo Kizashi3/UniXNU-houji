@@ -52,7 +52,7 @@ extern "C" int proc_selfpid(void);
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
 constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
-constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
+constexpr uint32_t QueueBytes = 1024 * 1024;      // 1 MiB queue so 1080p scene-change H.264 frames never drop chunks
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
@@ -260,9 +260,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
 bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
-    IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
-    IOLockUnlock(self->sendLock);
+    bool sent = false;
+    for (unsigned tries = 0; tries < 150; ++tries) {
+        IOLockLock(self->sendLock);
+        sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+        IOLockUnlock(self->sendLock);
+        if (sent || !self->queue) break;
+        IOSleep(1);
+    }
     if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
     else vt_paravirt_dropped = vt_paravirt_dropped + 1;
     return sent;

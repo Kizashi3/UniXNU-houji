@@ -19,6 +19,7 @@ IOService *native_keyevents_allocate(void);
 void houji_usb_probe(void);
 void houji_iris33_start(void);
 void houji_bluetooth_start(void);
+void houji_camera_start(void);
 void houji_hw_lock(void);
 void houji_hw_unlock(void);
 extern volatile uint32_t native_ufs_blocks_published;
@@ -151,6 +152,9 @@ extern "C" void native_source_storage_start(void)
 
     // Launch SM8650 WCN7850 Bluetooth bring-up thread (boot-arg houji-bt=0 disables)
     houji_bluetooth_start();
+
+    // Launch SM8650 quad-camera bring-up thread (gated by boot-arg houji-cam=1..5, default 0=off)
+    houji_camera_start();
 
     if (ok && rootMode && !probe) {
         unsigned waited = 0;

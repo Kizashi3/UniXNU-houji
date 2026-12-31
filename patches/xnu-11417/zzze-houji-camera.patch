@@ -1,0 +1,168 @@
+Enable com.apple.cameracaptured and inject /System/Library/Extensions/HoujiCameraHal.dylib
+when boot-arg houji-cam >= 5 (zero behavior change when houji-cam < 5), and grant
+cameracaptured a 384 MB non-fatal Jetsam floor for zero-copy triple-buffered DMA + Metal ISP.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -198,6 +198,7 @@
+ volatile int houji_loc_eureka_ready = 0;
+ volatile int houji_bluetool_ready = 0;
+ volatile int houji_voice_on_ap_ready = 0;
++volatile int houji_camera_hal_ready = 0;
+ 
+ int houji_sapd_target_name(const char *name);
+ int houji_sapd_proc_match(proc_t p);
+@@ -6225,7 +6226,7 @@
+ 				printf("HOUJI-NET-EXEC #%u: %.*s\n", nseq + 1u, (int)slen, imgp->ip_strings);
+ 			}
+ 		}
+-		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready || houji_bluetool_ready || houji_voice_on_ap_ready) {
++		if (houji_kb_geom_ready || houji_sapd_ready || houji_loc_eureka_ready || houji_bluetool_ready || houji_voice_on_ap_ready || houji_camera_hal_ready) {
+ 			const char *ep = imgp->ip_strings;
+ 			size_t elen = slen;
+ 			if (elen >= 16 && memcmp(ep, "executable_path=", 16) == 0) {
+@@ -6237,6 +6238,7 @@
+ 			bool want_loc = false;
+ 			bool want_bt = false;
+ 			bool want_voap = false;
++			bool want_cam = false;
+ 			if (houji_kb_geom_ready) {
+ 				if ((elen >= 8 && memcmp(ep + elen - 8, "/InputUI", 8) == 0) ||
+ 				    (elen >= 12 && memcmp(ep + elen - 12, "/Preferences", 12) == 0) ||
+@@ -6278,6 +6280,9 @@
+ 			if (houji_voice_on_ap_ready && elen >= 11 && memcmp(ep + elen - 11, "/CommCenter", 11) == 0) {
+ 				want_voap = true;
+ 			}
++			if (houji_camera_hal_ready && elen >= 15 && memcmp(ep + elen - 15, "/cameracaptured", 15) == 0) {
++				want_cam = true;
++			}
+ 			user_addr_t dyld_env = USER_ADDR_NULL;
+ 			if (want_kb && want_sapd) {
+ 				static const char kInsertBoth[] =
+@@ -6303,6 +6308,10 @@
+ 				static const char kInsertVoap[] =
+ 				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiVoiceOnAp.dylib";
+ 				dyld_env = CAST_USER_ADDR_T(kInsertVoap);
++			} else if (want_cam) {
++				static const char kInsertCam[] =
++				    "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/HoujiCameraHal.dylib";
++				dyld_env = CAST_USER_ADDR_T(kInsertCam);
+ 			}
+ 			if (dyld_env != USER_ADDR_NULL) {
+ 				error = exec_add_user_string(imgp, dyld_env, UIO_SYSSPACE, TRUE);
+@@ -6337,6 +6346,9 @@
+ 				if (want_voap) {
+ 					printf("HOUJI-VOAP-INJECT: %.*s\n", (int)elen, ep);
+ 				}
++				if (want_cam) {
++					printf("HOUJI-CAM-INJECT: %.*s\n", (int)elen, ep);
++				}
+ 			}
+ 		}
+ 		if (slen >= 11 && memcmp(imgp->ip_strings + slen - 11, "/backboardd", 11) == 0) {
+@@ -8341,14 +8353,17 @@
+ 			extern int houji_bluetooth_enabled(void);
+ 			const int bb_on = coachz_baseband_enabled() != 0;
+ 			const int bt_on = houji_bluetooth_enabled() != 0;
++			uint32_t cam_mode = 0;
++			PE_parse_boot_argn("houji-cam", &cam_mode, sizeof(cam_mode));
++			const int cam_on = (cam_mode >= 5u);
+ 			char xml_buf[1024];
+ 			int xml_n = snprintf(xml_buf, sizeof(xml_buf),
+ 			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+ 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+ 			    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+ 			    "<plist version=\"1.0\"><dict>\n"
+ 			    "\t<key>com.apple.fairplayd.H2</key><true/>\n"
+-			    "\t<key>com.apple.cameracaptured</key><true/>\n"
++			    "%s"
+ 			    "%s"
+ 			    "%s"
+ 			    "\t<key>com.apple.accessoryupdaterd</key><true/>\n"
+@@ -8358,6 +8373,7 @@
+ 			    "\t<key>com.apple.voicemail.vmd</key><true/>\n"
+ 			    "\t<key>com.apple.mobile.softwareupdated</key><true/>\n"
+ 			    "</dict></plist>\n",
++			    cam_on ? "" : "\t<key>com.apple.cameracaptured</key><true/>\n",
+ 			    bt_on ? "" : "\t<key>com.apple.bluetoothd</key><true/>\n",
+ 			    bb_on ? "" :
+ 			        "\t<key>com.apple.CommCenter</key><true/>\n"
+@@ -8368,8 +8384,8 @@
+ 			int perr = native_gpu_addon_parents(p, scratch, disabled_path);
+ 			int werr = native_gpu_addon_write(disabled_path, (const uint8_t *)xml_buf, xml_len, 0644, ctx);
+ 			int w501 = native_gpu_addon_write(disabled_501_path, (const uint8_t *)xml_buf, xml_len, 0644, ctx);
+-			printf("HOUJI-DAEMONS: disabled.plist bb=%d bt=%d parents=%d write=%d w501=%d\n",
+-			    bb_on, bt_on, perr, werr, w501);
++			printf("HOUJI-DAEMONS: disabled.plist bb=%d bt=%d cam=%d parents=%d write=%d w501=%d\n",
++			    bb_on, bt_on, cam_on, perr, werr, w501);
+ 		}
+ 	}
+ 
+@@ -8738,6 +8754,20 @@
+ 			}
+ 			printf("HOUJI-VOAP: ready=%d enabled=%u\n", houji_voice_on_ap_ready, voap_en);
+ 		}
++		{
++			uint32_t cam_mode = 0;
++			PE_parse_boot_argn("houji-cam", &cam_mode, sizeof(cam_mode));
++			if (cam_mode >= 5u) {
++				vfs_context_t cctx = vfs_context_current();
++				vnode_t cvp = NULLVP;
++				if (!vnode_lookup("/System/Library/Extensions/HoujiCameraHal.dylib",
++				    VNODE_LOOKUP_NOFOLLOW, &cvp, cctx)) {
++					vnode_put(cvp);
++					houji_camera_hal_ready = 1;
++				}
++			}
++			printf("HOUJI-CAM-HAL: ready=%d mode=%u\n", houji_camera_hal_ready, cam_mode);
++		}
+ 		{
+ 			extern int houji_bluetooth_enabled(void);
+ 			if (houji_bluetooth_enabled()) {
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -95,6 +95,7 @@
+ errno_t mach_to_bsd_errno(kern_return_t mach_err);
+ extern uint32_t vm_compressor_pool_size(void);
+ extern volatile int houji_sapd_ready;
++extern volatile int houji_camera_hal_ready;
+ extern uint32_t vm_compressor_fragmentation_level(void);
+ 
+ pid_t memorystatus_freeze_last_pid_thawed = 0;
+@@ -3246,6 +3247,11 @@
+ 		     strncmp(p->p_name, "redwood_anisetted", 31) == 0)) {
+ 			houji_floor = 256;
+ 			options &= ~(MEMLIMIT_ACTIVE_FATAL | MEMLIMIT_INACTIVE_FATAL);
++		} else if (houji_camera_hal_ready != 0 &&
++		    (strcmp(houji_name, "cameracaptured") == 0 ||
++		     strcmp(p->p_name, "cameracaptured") == 0)) {
++			houji_floor = 384;
++			options &= ~(MEMLIMIT_ACTIVE_FATAL | MEMLIMIT_INACTIVE_FATAL);
+ 		}
+ 		if (houji_floor > 0) {
+ 			if (active_limit > 0 && active_limit < houji_floor) {
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -175,17 +175,17 @@
+ 
+ 	vmm_present = !!vmm_present;
+ 	if (vmm_present != 0 && req != NULL && req->p != NULL) {
+-		static char vmm_hide[384];
++		static char vmm_hide[512];
+ 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 ready */
+ 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
+-		const char *active_list = "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool";
+-		char fallback[384];
++		const char *active_list = "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool,cameracaptured,Camera,mediaserverd";
++		char fallback[512];
+ 		if (state < 2) {
+ 			int expected = 0;
+ 			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
+ 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 				if (!PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide))) {
+-					strlcpy(vmm_hide, "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool", sizeof(vmm_hide));
++					strlcpy(vmm_hide, "backboardd,corebrightnessd,CommCenter,CommCenterMobileHelper,CommCenterRootHelper,abm-helper,WirelessRadioManagerd,MobileGestaltHelper,callservicesd,lockdownd,DumpBasebandCrash,Weather,WeatherWidget,WeatherPoster,PosterBoard,WidgetRenderer_Default,MobileSlideShow,bluetoothd,BlueTool,cameracaptured,Camera,mediaserverd", sizeof(vmm_hide));
+ 				}
+ 				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
+ 				__atomic_store_n(&vmm_hide_state, 2, __ATOMIC_RELEASE);

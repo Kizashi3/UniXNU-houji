@@ -169,15 +169,16 @@ def main() -> None:
         "xcrun", "--sdk", "iphoneos", "clang++",
         "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
         "-std=c++17", "-dynamiclib", "-O2", "-fobjc-arc", "-Wall",
-        "-install_name", "/System/Library/Extensions/HoujiKeyboardGeometry.dylib",
+        "-install_name", "/usr/lib/HoujiKeyboardGeometry.dylib",
         str(device / req.get("kb_source", "userland/HoujiKeyboardGeometry.mm")),
-        "-lobjc", "-framework", "Foundation", "-framework", "CoreGraphics",
+        "-lobjc", "-framework", "Foundation", "-framework", "UIKit",
+        "-framework", "CoreGraphics", "-framework", "CoreFoundation", "-framework", "Metal",
         "-o", str(kb_dylib),
     ], check=True)
     subprocess.run(["strip", "-x", str(kb_dylib)], check=True)
     subprocess.run([
         "/usr/bin/codesign", "--force", "--sign", "-", "--pagesize", "4096",
-        "--identifier", "org.unixnu.HoujiKeyboardGeometry", str(kb_dylib),
+        "--identifier", "com.houji.HoujiKeyboardGeometry", str(kb_dylib),
     ], check=True)
 
     loc_src = device / req.get("loc_source", "userland/HoujiLocationEureka.c")
@@ -282,6 +283,19 @@ def main() -> None:
             if mnt_bt is not None:
                 subprocess.run(["hdiutil", "detach", str(mnt_bt), "-force"], check=False)
 
+    cam_hal_tool = device / req.get("camera_hal_tool", "scripts/build-houji-camera-hal.py")
+    cam_src_dir = device / "userland/HoujiCameraHal"
+    cam_uapi_dir = device / "drivers/HoujiCamera"
+    cam_dylib = out_dir / "HoujiCameraHal.dylib"
+    if cam_hal_tool.is_file() and (cam_src_dir / "HoujiCameraHal.mm").is_file():
+        subprocess.run([
+            sys.executable, str(cam_hal_tool),
+            "--src-dir", str(cam_src_dir),
+            "--uapi-dir", str(cam_uapi_dir),
+            "--out-dir", str(out_dir / "camhal-build"),
+            "--out-dylib", str(cam_dylib),
+        ], check=True)
+
     voap_src = device / req.get("voap_source", "userland/HoujiVoiceOnAp.cpp")
     voap_dylib = out_dir / "HoujiVoiceOnAp.dylib"
     if voap_src.is_file():
@@ -352,6 +366,9 @@ def main() -> None:
         extract_cdhash(nm_bundle / "NativeAdrenoMetal"),
         extract_cdhash(kb_dylib),
     ]
+    if cam_dylib.is_file():
+        entries.append(("addons/HoujiCameraHal.dylib", 0o755, cam_dylib.read_bytes()))
+        cdhashes.append(extract_cdhash(cam_dylib))
     if loc_dylib.is_file():
         entries.append(("addons/HoujiLocationEureka.dylib", 0o755, loc_dylib.read_bytes()))
         cdhashes.append(extract_cdhash(loc_dylib))

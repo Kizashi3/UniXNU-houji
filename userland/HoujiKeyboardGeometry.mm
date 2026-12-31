@@ -21,6 +21,16 @@
 - (void)dictationConnnectionDidChangeAvailability:(id)conn;
 @end
 
+@interface HoujiDummyBinaryArchive : NSObject
+@property (copy, nonatomic) NSString *label;
+@property (strong, nonatomic) id device;
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error;
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error;
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error;
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
+@end
+
+
 using MacSyscallFn = int (*)(const char *, int, void *);
 static MacSyscallFn gMacSyscall = nullptr;
 static constexpr int kHoujiKbDiagCall = 0x484b4231;
@@ -728,6 +738,343 @@ void installHooks() {
     }
 }
 
+
+using NewBinArchiveImp = NS_RETURNS_RETAINED id (*)(id, SEL, id, NSError **);
+static NewBinArchiveImp gOrigNewBinArchive = nullptr;
+
+static NS_RETURNS_RETAINED id houjiNewBinArchive(id self, SEL _cmd, id desc, NSError **error) {
+    id res = gOrigNewBinArchive ? gOrigNewBinArchive(self, _cmd, desc, error) : nil;
+    if (res) return res;
+    if (error) *error = nil;
+    HoujiDummyBinaryArchive *dummy = [HoujiDummyBinaryArchive new];
+    dummy.device = self;
+    dummy.label = @"HoujiDummyBinaryArchive";
+    return dummy;
+}
+
+static void installCameraUiMetalFix() {
+    const char *proc = getprogname();
+    if (!proc || strcmp(proc, "Camera") != 0) return;
+    dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_GLOBAL);
+    using CreateDevFn = id (*)(void);
+    CreateDevFn fn = (CreateDevFn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    if (!fn) return;
+    id dev = fn();
+    if (!dev) return;
+    Protocol *proto = objc_getProtocol("MTLBinaryArchive");
+    if (proto) class_addProtocol([HoujiDummyBinaryArchive class], proto);
+    Class devCls = object_getClass(dev);
+    SEL sel = sel_registerName("newBinaryArchiveWithDescriptor:error:");
+    Method m = class_getInstanceMethod(devCls, sel);
+    if (m && !gOrigNewBinArchive) {
+        gOrigNewBinArchive = (NewBinArchiveImp)method_setImplementation(m, (IMP)houjiNewBinArchive);
+        char buf[160];
+        snprintf(buf, sizeof(buf), "HOUJI-CAM-UI: hooked [%s newBinaryArchiveWithDescriptor:error:] in Camera(%d)",
+                 class_getName(devCls), getpid());
+        kbLogC(buf);
+    }
+    /* Select native MostCompatible (JPEG photo + 8-bit SDR H.264 video via SM8650 Iris33 HW encoder) */
+    dlopen("/System/Library/PrivateFrameworks/CameraUI.framework/CameraUI", RTLD_LAZY | RTLD_GLOBAL);
+    Class prefCls = objc_getClass("CAMUserPreferences");
+    if (prefCls) {
+        int nh = 0;
+        IMP zeroInt = imp_implementationWithBlock(^NSInteger(id _self) { (void)_self; return 0; });
+        IMP noBool  = imp_implementationWithBlock(^BOOL(id _self) { (void)_self; return NO; });
+        IMP yesBool = imp_implementationWithBlock(^BOOL(id _self) { (void)_self; return YES; });
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("photoEncodingBehavior"))) {
+            method_setImplementation(m, zeroInt); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("_preferHEVCWhenAvailable"))) {
+            method_setImplementation(m, noBool); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("HDR10BitVideoEnabled"))) {
+            method_setImplementation(m, noBool); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("prefersHDR10BitVideoForCapabilities:"))) {
+            IMP noCap = imp_implementationWithBlock(^BOOL(id _self, id _caps) { (void)_self; (void)_caps; return NO; });
+            method_setImplementation(m, noCap); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("videoEncodingBehaviorForConfiguration:mode:desiredProResVideoMode:outputToExternalStorage:spatialVideoEnabled:"))) {
+            IMP zeroVid = imp_implementationWithBlock(^NSInteger(id _self, NSInteger _c, NSInteger _m, NSInteger _p, BOOL _e, BOOL _sp) {
+                (void)_self; (void)_c; (void)_m; (void)_p; (void)_e; (void)_sp; return 0;
+            });
+            method_setImplementation(m, zeroVid); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("usingMostCompatibleEncoding"))) {
+            method_setImplementation(m, yesBool); nh++;
+        }
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("livePhotoMode"))) {
+            method_setImplementation(m, zeroInt); nh++;
+        }
+        int nlp = 0;
+        if (Class capCls = objc_getClass("CAMCaptureCapabilities")) {
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isLivePhotoSupported"))) {
+                method_setImplementation(m, noBool); nlp++;
+            }
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isLivePhotoSupportedForDevicePosition:"))) {
+                IMP noPos = imp_implementationWithBlock(^BOOL(id _self, NSInteger _p) { (void)_self; (void)_p; return NO; });
+                method_setImplementation(m, noPos); nlp++;
+            }
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isLivePhotoSupportedForMode:devicePosition:"))) {
+                IMP noMp = imp_implementationWithBlock(^BOOL(id _self, NSInteger _m, NSInteger _p) { (void)_self; (void)_m; (void)_p; return NO; });
+                method_setImplementation(m, noMp); nlp++;
+            }
+        }
+        /* Disable Spatial OverCapture ("View Outside the Frame"): houji has single-VFE active
+         * sensor streaming (no simultaneous slave UltraWide stream), so OverCapture caused the
+         * translucent top/bottom letterbox frame to flash and leak green uninitialized margins. */
+        int noc = 0;
+        if (Method m = class_getInstanceMethod(prefCls, sel_registerName("isOverCapturePreviewEnabled"))) {
+            method_setImplementation(m, noBool); noc++;
+        }
+        if (Class capCls = objc_getClass("CAMCaptureCapabilities")) {
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isSpatialOverCaptureSupported"))) {
+                method_setImplementation(m, noBool); noc++;
+            }
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isBackSpatialOverCaptureSupported"))) {
+                method_setImplementation(m, noBool); noc++;
+            }
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("isFrontSpatialOverCaptureSupported"))) {
+                method_setImplementation(m, noBool); noc++;
+            }
+            if (Method m = class_getInstanceMethod(capCls, sel_registerName("spatialOverCaptureSupportForMode:device:"))) {
+                IMP zeroMd = imp_implementationWithBlock(^NSInteger(id _self, NSInteger _m, NSInteger _d) {
+                    (void)_self; (void)_m; (void)_d; return 0;
+                });
+                method_setImplementation(m, zeroMd); noc++;
+            }
+        }
+        /* Native Xiaomi 14 (houji) Leica focal lengths & optical zoom buttons:
+         *   0.6x = 14mm (S5KJN1 UltraWide), 1x = 23mm (OVX9000 Wide),
+         *   2x = 46mm (OVX9000 2x), 3.2x = 75mm (S5KJN1 Floating Telephoto M08).
+         * Matches CMCapture clientBaseZoomFactors (1.0 / 1.6667 / 5.3333) & optical baseZoom (1.0 / 1.6429 / 5.3571). */
+        int nfc = 0;
+        if (Class capCls = objc_getClass("CAMCaptureCapabilities")) {
+            auto hookInt = [&](const char *selName, NSInteger val) {
+                if (Method m = class_getInstanceMethod(capCls, sel_registerName(selName))) {
+                    method_setImplementation(m, imp_implementationWithBlock(^NSInteger(id _self) { (void)_self; return val; }));
+                    nfc++;
+                }
+            };
+            auto hookDbl = [&](const char *selName, double val) {
+                if (Method m = class_getInstanceMethod(capCls, sel_registerName(selName))) {
+                    method_setImplementation(m, imp_implementationWithBlock(^double(id _self) { (void)_self; return val; }));
+                    nfc++;
+                }
+            };
+            hookInt("backSuperWideFocalLengthDisplayValue", 14);
+            hookInt("backWideFocalLengthDisplayValue", 23);
+            hookInt("backQuadraWideFocalLengthDisplayValue", 46);
+            hookInt("backTelephotoFocalLengthDisplayValue", 75);
+            hookDbl("superWideDisplayZoomFactor", 0.6);
+            hookDbl("wideDisplayZoomFactor", 1.0);
+            hookDbl("quadraWideDisplayZoomFactor", 2.0);
+            hookDbl("telephotoDisplayZoomFactor", 3.2);
+            hookDbl("_backWideDualCameraSwitchOverZoomFactor", 5.0 / 3.0); /* 1.0 / 0.6 = 1.6667 */
+            hookDbl("_backDualCameraSwitchOverZoomFactor", 3.2);
+        }
+        /* Guarantee Video Recording Elapsed Time View (CAMElapsedTimeView) is visible & ticking:
+         * On D73AP fullscreen viewfinder, _elapsedTimeView is lazily allocated ONLY when
+         * setElapsedTimeViewVisible:YES runs; if _isReconfiguring or an indicator hides it at
+         * record-start, _targetElapsedTimeView is nil when videoRequestDidStartCapturing: calls
+         * startTimer! Ensure visibility during capture and start the red pill timer reliably. */
+        /* Fix CAMCaptureCapabilities/CAMFullscreenViewfinderLayout frontCameraInset on Xiaomi 14:
+         * On 1200x2670@3x, CAMCaptureCapabilities computes frontCameraInset = 2670/2 = 1335pt,
+         * which pushes CAMElapsedTimeView off the bottom of the 890pt screen (y=1289pt)!
+         * Clamping >72pt to 48.0pt keeps safeAreaInsets.top=48pt unchanged while placing the
+         * red recording timer pill dead-center in the top bar (y~56pt, below the punch-hole). */
+        int ntm = 0;
+        if (Class capCls = objc_getClass("CAMCaptureCapabilities")) {
+            SEL sFci = sel_registerName("frontCameraInset");
+            if (Method m = class_getInstanceMethod(capCls, sFci)) {
+                using FciImp = double (*)(id, SEL);
+                FciImp origFci = (FciImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^double(id _self) {
+                    double v = origFci ? origFci(_self, sFci) : 48.0;
+                    return (!std::isfinite(v) || v < 0.0 || v > 72.0) ? 48.0 : v;
+                }));
+                ntm++;
+            }
+        }
+        if (Class layCls = objc_getClass("CAMFullscreenViewfinderLayout")) {
+            SEL sFci = sel_registerName("frontCameraInset");
+            if (Method m = class_getInstanceMethod(layCls, sFci)) {
+                using FciImp = double (*)(id, SEL);
+                FciImp origFci = (FciImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^double(id _self) {
+                    double v = origFci ? origFci(_self, sFci) : 48.0;
+                    return (!std::isfinite(v) || v < 0.0 || v > 72.0) ? 48.0 : v;
+                }));
+                ntm++;
+            }
+        }
+        if (Class vfCls = objc_getClass("CAMViewfinderViewController")) {
+            auto ensureElapsedVisible = [](id vc) -> id {
+                if (!vc) return nil;
+                id fvf = [vc respondsToSelector:sel_registerName("_fullscreenViewfinder")]
+                             ? ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("_fullscreenViewfinder"))
+                             : nil;
+                if (fvf && [fvf respondsToSelector:sel_registerName("setElapsedTimeViewVisible:animated:")]) {
+                    ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(
+                        fvf, sel_registerName("setElapsedTimeViewVisible:animated:"), YES, NO);
+                    if ([fvf respondsToSelector:sel_registerName("setNeedsLayout")]) {
+                        ((void (*)(id, SEL))objc_msgSend)(fvf, sel_registerName("setNeedsLayout"));
+                    }
+                    if ([fvf respondsToSelector:sel_registerName("layoutIfNeeded")]) {
+                        ((void (*)(id, SEL))objc_msgSend)(fvf, sel_registerName("layoutIfNeeded"));
+                    }
+                }
+                id etv = [vc respondsToSelector:sel_registerName("_targetElapsedTimeView")]
+                             ? ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("_targetElapsedTimeView"))
+                             : nil;
+                if (!etv && fvf && [fvf respondsToSelector:sel_registerName("elapsedTimeView")]) {
+                    etv = ((id (*)(id, SEL))objc_msgSend)(fvf, sel_registerName("elapsedTimeView"));
+                }
+                if (etv) {
+                    if ([etv respondsToSelector:sel_registerName("setHidden:")]) {
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(etv, sel_registerName("setHidden:"), NO);
+                    }
+                    if ([etv respondsToSelector:sel_registerName("setAlpha:")]) {
+                        ((void (*)(id, SEL, double))objc_msgSend)(etv, sel_registerName("setAlpha:"), 1.0);
+                    }
+                    id sv = [etv respondsToSelector:sel_registerName("superview")]
+                                ? ((id (*)(id, SEL))objc_msgSend)(etv, sel_registerName("superview"))
+                                : nil;
+                    if (sv && [sv respondsToSelector:sel_registerName("bringSubviewToFront:")]) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(sv, sel_registerName("bringSubviewToFront:"), etv);
+                    }
+                }
+                return etv;
+            };
+
+            SEL sHide = sel_registerName("_shouldHideElapsedTimeViewForGraphConfiguration:orientation:");
+            if (Method m = class_getInstanceMethod(vfCls, sHide)) {
+                using HideImp = BOOL (*)(id, SEL, id, NSInteger);
+                HideImp origHide = (HideImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id _self, id cfg, NSInteger ori) {
+                    BOOL hide = origHide ? origHide(_self, sHide, cfg, ori) : NO;
+                    id cc = [_self respondsToSelector:sel_registerName("_captureController")]
+                                ? ((id (*)(id, SEL))objc_msgSend)(_self, sel_registerName("_captureController"))
+                                : nil;
+                    BOOL capVid = (cc && [cc respondsToSelector:sel_registerName("isCapturingVideo")])
+                                      ? ((BOOL (*)(id, SEL))objc_msgSend)(cc, sel_registerName("isCapturingVideo"))
+                                      : NO;
+                    if (capVid && hide) {
+                        static int sUnhideLogs = 0;
+                        if (++sUnhideLogs <= 3) {
+                            char tb[128];
+                            snprintf(tb, sizeof(tb), "HOUJI-CAM-UI: REC-TIMER overrode shouldHideElapsedTimeView=YES -> NO (ori=%ld)", (long)ori);
+                            kbLogC(tb);
+                        }
+                        return NO;
+                    }
+                    return hide;
+                }));
+                ntm++;
+            }
+
+            SEL sDidStart = sel_registerName("videoRequestDidStartCapturing:");
+            if (Method m = class_getInstanceMethod(vfCls, sDidStart)) {
+                using DidStartImp = void (*)(id, SEL, id);
+                DidStartImp origDidStart = (DidStartImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^(id _self, id req) {
+                    id preEtv = ensureElapsedVisible(_self);
+                    if (origDidStart) origDidStart(_self, sDidStart, req);
+                    id etv = ensureElapsedVisible(_self) ?: preEtv;
+                    if (etv) {
+                        if ([etv respondsToSelector:sel_registerName("setBackgroundStyle:animated:")]) {
+                            ((void (*)(id, SEL, NSInteger, BOOL))objc_msgSend)(
+                                etv, sel_registerName("setBackgroundStyle:animated:"), 1, YES);
+                        }
+                        CGRect fr = [etv respondsToSelector:sel_registerName("frame")]
+                                        ? ((CGRect (*)(id, SEL))objc_msgSend)(etv, sel_registerName("frame"))
+                                        : CGRectZero;
+                        double al = [etv respondsToSelector:sel_registerName("alpha")]
+                                        ? ((double (*)(id, SEL))objc_msgSend)(etv, sel_registerName("alpha"))
+                                        : -1.0;
+                        char tb[192];
+                        snprintf(tb, sizeof(tb), "HOUJI-CAM-UI: REC-TIMER didStart etv=%p fr=(%.0f,%.0f,%.0f,%.0f) a=%.1f",
+                                 (__bridge void *)etv, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height, al);
+                        kbLogC(tb);
+                    }
+                }));
+                ntm++;
+            }
+
+            SEL sStartCap = sel_registerName("_startCapturingVideoWithRequest:");
+            if (Method m = class_getInstanceMethod(vfCls, sStartCap)) {
+                using StartCapImp = BOOL (*)(id, SEL, id);
+                StartCapImp origStartCap = (StartCapImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id _self, id req) {
+                    BOOL ok = origStartCap ? origStartCap(_self, sStartCap, req) : NO;
+                    if (ok) {
+                        id etv = ensureElapsedVisible(_self);
+                        if (etv && [etv respondsToSelector:sel_registerName("setBackgroundStyle:animated:")]) {
+                            ((void (*)(id, SEL, NSInteger, BOOL))objc_msgSend)(
+                                etv, sel_registerName("setBackgroundStyle:animated:"), 1, YES);
+                        }
+                        __weak id weakSelf = _self;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                                       dispatch_get_main_queue(), ^{
+                            id strongSelf = weakSelf;
+                            if (!strongSelf) return;
+                            id cc = [strongSelf respondsToSelector:sel_registerName("_captureController")]
+                                        ? ((id (*)(id, SEL))objc_msgSend)(strongSelf, sel_registerName("_captureController"))
+                                        : nil;
+                            BOOL capVid = (cc && [cc respondsToSelector:sel_registerName("isCapturingVideo")])
+                                              ? ((BOOL (*)(id, SEL))objc_msgSend)(cc, sel_registerName("isCapturingVideo"))
+                                              : NO;
+                            if (!capVid) return;
+                            id e = ensureElapsedVisible(strongSelf);
+                            if (e) {
+                                id st = [e respondsToSelector:sel_registerName("startTime")]
+                                            ? ((id (*)(id, SEL))objc_msgSend)(e, sel_registerName("startTime"))
+                                            : nil;
+                                if (!st && [e respondsToSelector:sel_registerName("startTimer")]) {
+                                    ((void (*)(id, SEL))objc_msgSend)(e, sel_registerName("startTimer"));
+                                }
+                                if ([e respondsToSelector:sel_registerName("setBackgroundStyle:animated:")]) {
+                                    ((void (*)(id, SEL, NSInteger, BOOL))objc_msgSend)(
+                                        e, sel_registerName("setBackgroundStyle:animated:"), 1, YES);
+                                }
+                                CGRect fr = [e respondsToSelector:sel_registerName("frame")]
+                                                ? ((CGRect (*)(id, SEL))objc_msgSend)(e, sel_registerName("frame"))
+                                                : CGRectZero;
+                                char tb[192];
+                                snprintf(tb, sizeof(tb), "HOUJI-CAM-UI: REC-TIMER check+350ms etv=%p hadStart=%d fr=(%.0f,%.0f,%.0f,%.0f)",
+                                         (__bridge void *)e, st ? 1 : 0, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height);
+                                kbLogC(tb);
+                            }
+                        });
+                    }
+                    return ok;
+                }));
+                ntm++;
+            }
+
+            SEL sDidStop = sel_registerName("videoRequestDidStopCapturing:");
+            if (Method m = class_getInstanceMethod(vfCls, sDidStop)) {
+                using DidStopImp = void (*)(id, SEL, id);
+                DidStopImp origDidStop = (DidStopImp)method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^(id _self, id req) {
+                    id etv = [_self respondsToSelector:sel_registerName("_targetElapsedTimeView")]
+                                 ? ((id (*)(id, SEL))objc_msgSend)(_self, sel_registerName("_targetElapsedTimeView"))
+                                 : nil;
+                    if (origDidStop) origDidStop(_self, sDidStop, req);
+                    if (etv && [etv respondsToSelector:sel_registerName("endTimer")]) {
+                        ((void (*)(id, SEL))objc_msgSend)(etv, sel_registerName("endTimer"));
+                    }
+                }));
+                ntm++;
+            }
+        }
+        char buf[280];
+        snprintf(buf, sizeof(buf), "HOUJI-CAM-UI: MostCompatible(%d/7) LivePhotoOff(%d/3) OverCaptureOff(%d/5) HoujiFocalCal(%d/10) RecTimer(%d/6) in Camera(%d)",
+                 nh, nlp, noc, nfc, ntm, getpid());
+        kbLogC(buf);
+    }
+}
+
 __attribute__((constructor))
 void houjiKeyboardGeometryStart() {
     initMacSyscall();
@@ -737,6 +1084,7 @@ void houjiKeyboardGeometryStart() {
         installFlashlightHooks();
         installHapticsTimeHooks();
         installSplashBoardHooks();
+        installCameraUiMetalFix();
     }
     @autoreleasepool {
         if (NSClassFromString(@"UIKeyboardImpl") != Nil) {
@@ -755,4 +1103,11 @@ void houjiKeyboardGeometryStart() {
 - (void)dictationConnnectionDidChangeAvailability:(id)conn {
     self.hits++;
 }
+@end
+
+@implementation HoujiDummyBinaryArchive
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error { (void)desc; (void)error; return NO; }
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error { (void)desc; (void)error; return NO; }
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)desc error:(NSError **)error { (void)desc; (void)error; return NO; }
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error { (void)url; (void)error; return NO; }
 @end

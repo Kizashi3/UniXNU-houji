@@ -61,6 +61,8 @@ def main():
                     help="TrustCache bundle path (defaults to <work>/trustcache-22G100-p1-nativemetal-v2.bundle)")
     ap.add_argument("--iris-fw", type=Path, default=None,
                     help="Optional Xiaomi 14 vpu33_4v.mbn to embed as __IRIS_FW (defaults to <work>/houji-vpu33_4v.mbn)")
+    ap.add_argument("--camera-tables", type=Path, default=None,
+                    help="Optional local houji-camera-tables.bin to embed as __CAM_TBL (Stage 4d, local-only)")
     ap.add_argument("--fp-seed", type=Path, default=None,
                     help="Optional local private FairPlay credential/seed directory to embed as __FP_SEED (Stage 4c, local-only)")
     ap.add_argument("--fp-seed-file", action="append", default=[],
@@ -78,11 +80,13 @@ def main():
     k_edge = args.work / f"kernel-22G100-{args.tag}-edge.macho"
     k_wifi = args.work / f"kernel-22G100-{args.tag}-wifi.macho"
     k_iris = args.work / f"kernel-22G100-{args.tag}-iris.macho"
+    k_fp   = args.work / f"kernel-22G100-{args.tag}-fp.macho"
     k_final = args.work / f"kernel-22G100-{args.tag}-final.macho"
 
     for p in (
         k_pre, k_amfi, k_edge, k_wifi, k_wifi.with_suffix(".json"),
         k_iris, k_iris.with_suffix(".iris.json"),
+        k_fp, k_fp.with_suffix(".fpseed.json"),
         k_final, k_final.with_suffix(".json"), k_final.with_suffix(".iris.json"), k_final.with_suffix(".fpseed.json"),
     ):
         if p.exists():
@@ -126,9 +130,15 @@ def main():
     has_fp_loader = b"HOUJI-FP-SEED: __FP_SEED mapped read-only" in mach_bytes
     if want_fp_seed and not has_fp_loader:
         raise SystemExit("ABORT: --fp-seed requested, but kernel lacks __FP_SEED loader (zzyz8-houji-fp-seed.patch)")
+    cam_tbl = args.camera_tables
+    if cam_tbl is None:
+        env_cam = os.environ.get("HOUJI_CAMERA_TABLES", "")
+        if env_cam and Path(env_cam).is_file():
+            cam_tbl = Path(env_cam)
+    want_cam_tbl = (cam_tbl is not None) and (b"HOUJI-CAM: IOService published" in mach_bytes)
 
     print("=== [4/5] Embed WCN7850 Wi-Fi firmware ===", flush=True)
-    wifi_out = k_wifi if (has_iris_loader or want_fp_seed) else k_final
+    wifi_out = k_wifi if (has_iris_loader or want_fp_seed or want_cam_tbl) else k_final
     run_checked([
         sys.executable, str(args.repo / "scripts/embed-wifi-firmware.py"),
         "--kernel", str(k_edge),
@@ -140,7 +150,7 @@ def main():
         if not iris_fw.is_file():
             raise SystemExit(f"ABORT: Kernel expects __IRIS_FW but missing {iris_fw}")
         print("=== [4b/5] Embed Xiaomi 14 Iris33 VPU3.3 firmware (__IRIS_FW) ===", flush=True)
-        iris_out = k_iris if want_fp_seed else k_final
+        iris_out = k_iris if (want_fp_seed or want_cam_tbl) else k_final
         run_checked([
             sys.executable, str(args.repo / "scripts/embed-iris-firmware.py"),
             "--kernel", str(cur_k),
@@ -150,16 +160,28 @@ def main():
         cur_k = iris_out
     if want_fp_seed:
         print("=== [4c/5] Embed local FairPlay credential seed (__FP_SEED) ===", flush=True)
+        fp_out = k_fp if want_cam_tbl else k_final
         cmd4c = [
             sys.executable, str(args.repo / "scripts/embed-fp-seed.py"),
             "--kernel", str(cur_k),
-            "--out", str(k_final),
+            "--out", str(fp_out),
         ]
         if args.fp_seed is not None:
             cmd4c += ["--seed-dir", str(args.fp_seed)]
         for fspec in args.fp_seed_file:
             cmd4c += ["--file", fspec]
         run_checked(cmd4c)
+        cur_k = fp_out
+    if want_cam_tbl:
+        if not cam_tbl.is_file():
+            raise SystemExit(f"ABORT: --camera-tables missing {cam_tbl}")
+        print("=== [4d/5] Embed local Xiaomi 14 camera tables (__CAM_TBL) ===", flush=True)
+        run_checked([
+            sys.executable, str(args.repo / "scripts/embed-camera-tables.py"), "embed",
+            "--kernel", str(cur_k),
+            "--tables", str(cam_tbl),
+            "--out", str(k_final),
+        ])
         cur_k = k_final
 
     variants = []
@@ -169,6 +191,8 @@ def main():
             variants.append((vname, vextra))
     else:
         base_extra = "houji-sapd=1 houji-mpss-probe=3 houji-mpss-low=1 houji-rmtfs=1 houji-audio=1"
+        if want_cam_tbl:
+            base_extra += " houji-cam=5"
         variants = [
             (f"houji-ios18-22G100-{args.tag}-test.img", f"{base_extra} houji-autoreboot=150"),
             (f"houji-ios18-22G100-{args.tag}.img", f"{base_extra} houji-autoreboot=0"),
@@ -200,7 +224,8 @@ def main():
         print(f"  [OK] {out_img} ({out_img.stat().st_size} bytes)", flush=True)
 
     fp_note = " + __FP_SEED" if want_fp_seed else ""
-    print(f"ALL 5 STAGES PASSED FOR {args.tag} (4K AMFI + Edge Latch + WCN7850 + Iris33{fp_note} + UEFI).", flush=True)
+    cam_note = " + __CAM_TBL" if want_cam_tbl else ""
+    print(f"ALL 5 STAGES PASSED FOR {args.tag} (4K AMFI + Edge Latch + WCN7850 + Iris33{fp_note}{cam_note} + UEFI).", flush=True)
 
 
 if __name__ == "__main__":

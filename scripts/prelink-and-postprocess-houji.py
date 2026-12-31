@@ -222,6 +222,21 @@ def main() -> None:
             ])
             cur = k_fp
 
+        cam_cands = [
+            os.environ.get("HOUJI_CAMERA_TABLES", ""),
+            str(device_dir / ".cache/firmware/camera/houji-camera-tables.bin"),
+        ]
+        cam_tbl = next((Path(c) for c in cam_cands if c and Path(c).is_file()), None)
+        cam_tool = device_dir / "scripts/embed-camera-tables.py"
+        if cam_tbl and cam_tool.is_file() and b"HOUJI-CAM: IOService published" in kernel_path.read_bytes():
+            k_cam = td_p / "kernel-cam.macho"
+            print(f"=== [houji-prelink 4d] Embed local camera tables ({cam_tbl.name}) ===", flush=True)
+            run_checked([
+                sys.executable, str(cam_tool), "embed",
+                "--kernel", str(cur), "--tables", str(cam_tbl), "--out", str(k_cam),
+            ])
+            cur = k_cam
+
         shutil.copy2(cur, output_path)
         final_sha = sha256_file(output_path)
         final_size = output_path.stat().st_size

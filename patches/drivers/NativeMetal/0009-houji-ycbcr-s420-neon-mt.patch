@@ -1,0 +1,253 @@
+--- a/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalYCbCr.h
+@@ -10,6 +10,9 @@
+ #import <Metal/Metal.h>
+ #include <TargetConditionals.h>
+ #include <mach/mach.h>
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -317,7 +320,7 @@
+         if (!surf_base || alloc_sz == 0u) break;
+ 
+         const bool is_xr10_2p_early = (fi.out == OutputKind::Xr10Linear || fi.out == OutputKind::Xr10Srgb);
+-        if (can_civac && !is_xr10_2p_early) dcache_civac_range(surf_base, alloc_sz);
++        if (can_civac && !is_xr10_2p_early && IOSurfaceGetSeed(surface) == 0u) dcache_civac_range(surf_base, alloc_sz);
+         if (out_fp) *out_fp = sample_surface_fingerprint(surf_base, alloc_sz);
+ 
+         const uint32_t fourcc = static_cast<uint32_t>(IOSurfaceGetPixelFormat(surface));
+@@ -488,61 +491,178 @@
+             }
+         } else if (fi.bits == 8u && fi.two_plane && fi.sub == Subsampling::S420 &&
+                    fi.out == OutputKind::Codes) {
+-            // Fast path: MTLPixelFormatRGB8_420_2P (540, Photos '420f' thumbnails/previews)
+-            // Exact Apple 9/3/3/1 chroma filter -> R=Cr, G=Y, B=Cb, A=255
++            // Fast path: MTLPixelFormatRGB8_420_2P (540, Camera/Photos '420f' previews)
++            // L1 row-burst memcpy + ARM64 NEON + 6-band dispatch_apply -> R=Cr, G=Y, B=Cb, A=255
+             const uint32_t cw_m1 = cw - 1u;
+             const uint32_t ch_m1 = ch - 1u;
+-            for (uint32_t y = 0; y < height; ++y) {
+-                const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
+-                const uint32_t cy0 = std::min(y >> 1u, ch_m1);
+-                const uint32_t cy1 = (y & 1u) ? std::min(cy0 + 1u, ch_m1) : (cy0 > 0u ? cy0 - 1u : 0u);
+-                const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
+-                const uint8_t* cr1 = p1 + static_cast<size_t>(cy1) * p1_row;
+-                uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
+-                for (uint32_t x = 0; x < width; ++x) {
+-                    const uint32_t cx0 = std::min(x >> 1u, cw_m1);
+-                    const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
+-                    const uint32_t i0 = cx0 << 1u;
+-                    const uint32_t i1 = cx1 << 1u;
+-                    const uint32_t cb = (9u * cr0[i0] + 3u * cr0[i1] + 3u * cr1[i0] + cr1[i1] + 8u) >> 4u;
+-                    const uint32_t cr = (9u * cr0[i0 + 1u] + 3u * cr0[i1 + 1u] + 3u * cr1[i0 + 1u] + cr1[i1 + 1u] + 8u) >> 4u;
+-                    drow[x * 4u + 0u] = static_cast<uint8_t>(cr);
+-                    drow[x * 4u + 1u] = yrow[x];
+-                    drow[x * 4u + 2u] = static_cast<uint8_t>(cb);
+-                    drow[x * 4u + 3u] = 255u;
++            const size_t c_row_bytes = static_cast<size_t>(cw) * 2u;
++            const size_t out_row_bytes = static_cast<size_t>(width) * 4u;
++            auto pack_codes_rows = [&](uint32_t y0, uint32_t y1) {
++                std::vector<uint8_t> row_y(width);
++                std::vector<uint8_t> row_c(c_row_bytes + 4u);
++                std::vector<uint8_t> row_o(out_row_bytes);
++                uint8_t* ry = row_y.data();
++                uint8_t* rc = row_c.data();
++                uint8_t* ro = row_o.data();
++                uint32_t last_cy = UINT32_MAX;
++                for (uint32_t y = y0; y < y1; ++y) {
++                    std::memcpy(ry, p0 + static_cast<size_t>(y) * p0_row, width);
++                    const uint32_t cy = std::min(y >> 1u, ch_m1);
++                    if (cy != last_cy) {
++                        std::memcpy(rc, p1 + static_cast<size_t>(cy) * p1_row, c_row_bytes);
++                        rc[c_row_bytes + 0u] = rc[c_row_bytes - 2u];
++                        rc[c_row_bytes + 1u] = rc[c_row_bytes - 1u];
++                        last_cy = cy;
++                    }
++                    uint32_t x = 0u;
++#if defined(__ARM_NEON)
++                    const uint32_t vec_end = std::min(width, cw * 2u) & ~15u;
++                    const uint8x16_t v255 = vdupq_n_u8(255u);
++                    for (; x < vec_end; x += 16u) {
++                        const uint8x16_t vy = vld1q_u8(ry + x);
++                        const uint8x8x2_t vuv0 = vld2_u8(rc + x);
++                        const uint8x8x2_t vuv1 = vld2_u8(rc + x + 2u);
++                        const uint8x8_t cb_odd = vrhadd_u8(vuv0.val[0], vuv1.val[0]);
++                        const uint8x8_t cr_odd = vrhadd_u8(vuv0.val[1], vuv1.val[1]);
++                        const uint8x16_t vcb = vcombine_u8(vzip1_u8(vuv0.val[0], cb_odd), vzip2_u8(vuv0.val[0], cb_odd));
++                        const uint8x16_t vcr = vcombine_u8(vzip1_u8(vuv0.val[1], cr_odd), vzip2_u8(vuv0.val[1], cr_odd));
++                        uint8x16x4_t out4;
++                        out4.val[0] = vcr;
++                        out4.val[1] = vy;
++                        out4.val[2] = vcb;
++                        out4.val[3] = v255;
++                        vst4q_u8(ro + static_cast<size_t>(x) * 4u, out4);
++                    }
++#endif
++                    for (; x < width; ++x) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : cx0;
++                        const uint8_t cb = static_cast<uint8_t>((static_cast<uint32_t>(rc[cx0 * 2u]) + rc[cx1 * 2u] + 1u) >> 1u);
++                        const uint8_t cr = static_cast<uint8_t>((static_cast<uint32_t>(rc[cx0 * 2u + 1u]) + rc[cx1 * 2u + 1u] + 1u) >> 1u);
++                        ro[x * 4u + 0u] = cr;
++                        ro[x * 4u + 1u] = ry[x];
++                        ro[x * 4u + 2u] = cb;
++                        ro[x * 4u + 3u] = 255u;
++                    }
++                    std::memcpy(dst_base + static_cast<size_t>(y) * dst_row_bytes, ro, out_row_bytes);
++                }
++            };
++            if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) >= 65536ull && height >= 64u) {
++                constexpr size_t kBands = 6u;
++                dispatch_apply(kBands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
++                    const uint32_t y0 = static_cast<uint32_t>((static_cast<uint64_t>(height) * b) / kBands);
++                    const uint32_t y1 = static_cast<uint32_t>((static_cast<uint64_t>(height) * (b + 1u)) / kBands);
++                    pack_codes_rows(y0, y1);
++                });
++            } else {
++                pack_codes_rows(0u, height);
++            }
++        } else if (fi.bits == 8u && fi.two_plane && fi.sub == Subsampling::S420 &&
++                   (fi.out == OutputKind::Converted || fi.out == OutputKind::SrgbHw)) {
++            // Fast path: 8-bit 2-plane S420 YCbCr -> RGBA8Unorm / RGBA8Unorm_sRGB (500/520)
++            // L1 row-burst memcpy + ARM64 NEON Q6 fixed-point + 6-band dispatch_apply
++            const uint32_t cw_m1 = cw - 1u;
++            const uint32_t ch_m1 = ch - 1u;
++            const size_t c_row_bytes = static_cast<size_t>(cw) * 2u;
++            const size_t out_row_bytes = static_cast<size_t>(width) * 4u;
++            const int16_t y_off_q = full_range ? 0 : 16;
++            const int16_t y_mul_q = full_range ? 64 : 75;
++            const int16_t kr_r_q = static_cast<int16_t>((c.kr_r + (c.kr_r >= 0 ? 64 : -64)) / 128);
++            const int16_t kb_g_q = static_cast<int16_t>((c.kb_g + (c.kb_g >= 0 ? 64 : -64)) / 128);
++            const int16_t kr_g_q = static_cast<int16_t>((c.kr_g + (c.kr_g >= 0 ? 64 : -64)) / 128);
++            const int16_t kb_b_q = static_cast<int16_t>((c.kb_b + (c.kb_b >= 0 ? 64 : -64)) / 128);
++            auto conv_s420_rows = [&](uint32_t y0, uint32_t y1) {
++                std::vector<uint8_t> row_y(width);
++                std::vector<uint8_t> row_c(c_row_bytes + 4u);
++                std::vector<uint8_t> row_o(out_row_bytes);
++                uint8_t* ry = row_y.data();
++                uint8_t* rc = row_c.data();
++                uint8_t* ro = row_o.data();
++                uint32_t last_cy = UINT32_MAX;
++                for (uint32_t y = y0; y < y1; ++y) {
++                    std::memcpy(ry, p0 + static_cast<size_t>(y) * p0_row, width);
++                    const uint32_t cy = std::min(y >> 1u, ch_m1);
++                    if (cy != last_cy) {
++                        std::memcpy(rc, p1 + static_cast<size_t>(cy) * p1_row, c_row_bytes);
++                        rc[c_row_bytes + 0u] = rc[c_row_bytes - 2u];
++                        rc[c_row_bytes + 1u] = rc[c_row_bytes - 1u];
++                        last_cy = cy;
++                    }
++                    uint32_t x = 0u;
++#if defined(__ARM_NEON)
++                    const uint32_t vec_end = std::min(width, cw * 2u) & ~15u;
++                    const int16x8_t v_yoff = vdupq_n_s16(y_off_q);
++                    const int16x8_t v_128  = vdupq_n_s16(128);
++                    const int16x8_t v_rnd  = vdupq_n_s16(32);
++                    const uint8x16_t v255  = vdupq_n_u8(255u);
++                    for (; x < vec_end; x += 16u) {
++                        const uint8x16_t vy = vld1q_u8(ry + x);
++                        const uint8x8x2_t vuv0 = vld2_u8(rc + x);
++                        const uint8x8x2_t vuv1 = vld2_u8(rc + x + 2u);
++                        const uint8x8_t cb_odd = vrhadd_u8(vuv0.val[0], vuv1.val[0]);
++                        const uint8x8_t cr_odd = vrhadd_u8(vuv0.val[1], vuv1.val[1]);
++                        const uint8x8_t cb_lo8 = vzip1_u8(vuv0.val[0], cb_odd);
++                        const uint8x8_t cb_hi8 = vzip2_u8(vuv0.val[0], cb_odd);
++                        const uint8x8_t cr_lo8 = vzip1_u8(vuv0.val[1], cr_odd);
++                        const uint8x8_t cr_hi8 = vzip2_u8(vuv0.val[1], cr_odd);
++
++                        const int16x8_t y_lo = vaddq_s16(vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy))), v_yoff), y_mul_q), v_rnd);
++                        const int16x8_t y_hi = vaddq_s16(vmulq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy))), v_yoff), y_mul_q), v_rnd);
++                        const int16x8_t cb_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb_lo8)), v_128);
++                        const int16x8_t cb_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb_hi8)), v_128);
++                        const int16x8_t cr_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr_lo8)), v_128);
++                        const int16x8_t cr_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr_hi8)), v_128);
++
++                        const uint8x8_t r_lo = vqshrun_n_s16(vqaddq_s16(y_lo, vmulq_n_s16(cr_lo, kr_r_q)), 6);
++                        const uint8x8_t r_hi = vqshrun_n_s16(vqaddq_s16(y_hi, vmulq_n_s16(cr_hi, kr_r_q)), 6);
++                        const uint8x8_t g_lo = vqshrun_n_s16(vqaddq_s16(vqaddq_s16(y_lo, vmulq_n_s16(cb_lo, kb_g_q)), vmulq_n_s16(cr_lo, kr_g_q)), 6);
++                        const uint8x8_t g_hi = vqshrun_n_s16(vqaddq_s16(vqaddq_s16(y_hi, vmulq_n_s16(cb_hi, kb_g_q)), vmulq_n_s16(cr_hi, kr_g_q)), 6);
++                        const uint8x8_t b_lo = vqshrun_n_s16(vqaddq_s16(y_lo, vmulq_n_s16(cb_lo, kb_b_q)), 6);
++                        const uint8x8_t b_hi = vqshrun_n_s16(vqaddq_s16(y_hi, vmulq_n_s16(cb_hi, kb_b_q)), 6);
++
++                        uint8x16x4_t out4;
++                        out4.val[0] = vcombine_u8(r_lo, r_hi);
++                        out4.val[1] = vcombine_u8(g_lo, g_hi);
++                        out4.val[2] = vcombine_u8(b_lo, b_hi);
++                        out4.val[3] = v255;
++                        vst4q_u8(ro + static_cast<size_t>(x) * 4u, out4);
++                    }
++#endif
++                    for (; x < width; ++x) {
++                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
++                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : cx0;
++                        const uint32_t cb = (static_cast<uint32_t>(rc[cx0 * 2u]) + rc[cx1 * 2u] + 1u) >> 1u;
++                        const uint32_t cr = (static_cast<uint32_t>(rc[cx0 * 2u + 1u]) + rc[cx1 * 2u + 1u] + 1u) >> 1u;
++                        const int yq = (static_cast<int>(ry[x]) - y_off_q) * y_mul_q + 32;
++                        const int cb_s = static_cast<int>(cb) - 128;
++                        const int cr_s = static_cast<int>(cr) - 128;
++                        ro[x * 4u + 0u] = static_cast<uint8_t>(std::clamp((yq + kr_r_q * cr_s) >> 6, 0, 255));
++                        ro[x * 4u + 1u] = static_cast<uint8_t>(std::clamp((yq + kb_g_q * cb_s + kr_g_q * cr_s) >> 6, 0, 255));
++                        ro[x * 4u + 2u] = static_cast<uint8_t>(std::clamp((yq + kb_b_q * cb_s) >> 6, 0, 255));
++                        ro[x * 4u + 3u] = 255u;
++                    }
++                    std::memcpy(dst_base + static_cast<size_t>(y) * dst_row_bytes, ro, out_row_bytes);
+                 }
++            };
++            if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) >= 65536ull && height >= 64u) {
++                constexpr size_t kBands = 6u;
++                dispatch_apply(kBands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
++                    const uint32_t y0 = static_cast<uint32_t>((static_cast<uint64_t>(height) * b) / kBands);
++                    const uint32_t y1 = static_cast<uint32_t>((static_cast<uint64_t>(height) * (b + 1u)) / kBands);
++                    conv_s420_rows(y0, y1);
++                });
++            } else {
++                conv_s420_rows(0u, height);
+             }
+         } else if (fi.bits == 8u && fi.two_plane &&
+                    (fi.out == OutputKind::Converted || fi.out == OutputKind::SrgbHw)) {
+-            // Fast path: 8-bit 2-plane YCbCr -> RGBA8Unorm / RGBA8Unorm_sRGB (500/502/503/520/522/523)
++            // Fast path: 8-bit 2-plane S422/S444 YCbCr -> RGBA8Unorm / RGBA8Unorm_sRGB (502/503/522/523)
+             const uint32_t cw_m1 = cw - 1u;
+             const uint32_t ch_m1 = ch - 1u;
+             for (uint32_t y = 0; y < height; ++y) {
+                 const uint8_t* yrow = p0 + static_cast<size_t>(y) * p0_row;
+                 uint8_t* drow = dst_base + static_cast<size_t>(y) * dst_row_bytes;
+-                if (fi.sub == Subsampling::S420) {
+-                    const uint32_t cy0 = std::min(y >> 1u, ch_m1);
+-                    const uint32_t cy1 = (y & 1u) ? std::min(cy0 + 1u, ch_m1) : (cy0 > 0u ? cy0 - 1u : 0u);
+-                    const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
+-                    const uint8_t* cr1 = p1 + static_cast<size_t>(cy1) * p1_row;
+-                    for (uint32_t x = 0; x < width; ++x) {
+-                        const uint32_t cx0 = std::min(x >> 1u, cw_m1);
+-                        const uint32_t cx1 = (x & 1u) ? std::min(cx0 + 1u, cw_m1) : (cx0 > 0u ? cx0 - 1u : 0u);
+-                        const uint32_t i0 = cx0 << 1u;
+-                        const uint32_t i1 = cx1 << 1u;
+-                        const uint32_t y_code = yrow[x];
+-                        const uint32_t cb = (9u * cr0[i0] + 3u * cr0[i1] + 3u * cr1[i0] + cr1[i1] + 8u) >> 4u;
+-                        const uint32_t cr = (9u * cr0[i0 + 1u] + 3u * cr0[i1 + 1u] + 3u * cr1[i0 + 1u] + cr1[i1 + 1u] + 8u) >> 4u;
+-                        const int luma = full_range
+-                            ? (256 * static_cast<int>((y_code * 32768u + 127u) / 255u))
+-                            : (9576 * (static_cast<int>(y_code << 2u) - 64));
+-                        const int cb_s = static_cast<int>(cb << 2u) - 512;
+-                        const int cr_s = static_cast<int>(cr << 2u) - 512;
+-                        drow[x * 4u + 0u] = clamp_u8_from_t(luma + c.kb_r * cb_s + c.kr_r * cr_s);
+-                        drow[x * 4u + 1u] = clamp_u8_from_t(luma + c.kb_g * cb_s + c.kr_g * cr_s);
+-                        drow[x * 4u + 2u] = clamp_u8_from_t(luma + c.kb_b * cb_s + c.kr_b * cr_s);
+-                        drow[x * 4u + 3u] = 255u;
+-                    }
++                if (false) {
+                 } else if (fi.sub == Subsampling::S422) {
+                     const uint32_t cy0 = std::min(y, ch_m1);
+                     const uint8_t* cr0 = p1 + static_cast<size_t>(cy0) * p1_row;
+@@ -834,7 +954,7 @@
+ };
+ 
+ constexpr size_t kMaxStrongLruEntries = 48u;
+-constexpr uint64_t kMaxStrongLruBytes = 96ull * 1024ull * 1024ull;
++constexpr uint64_t kMaxStrongLruBytes = 160ull * 1024ull * 1024ull;
+ 
+ struct Cache {
+     std::mutex mu;

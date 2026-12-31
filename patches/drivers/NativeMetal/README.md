@@ -21,4 +21,6 @@ These patches apply in sorted order on top of upstream [`UniXNU/NativeMetal`](ht
 
 8. `0008-houji-ubwc-companion-repair.patch` — Prevent wake-from-blank UBWC4 companion desynchronization: untag `Opd2404UbwcSurfId` before kernel `BO_FREE` clears `gUbwcEntries[]`, track `_ubwcKernelPaired` on `NMV2IoSurfaceRoot`, and re-pair via `nm_v2_resource_pair_ubwc_companion` / `nm_v2_link_scanout_address` whenever a RW producer reuses an existing companion ID whose root is not yet kernel-paired.
 
+9. `0009-houji-ycbcr-s420-neon-mt.patch` 鈥?ARM64 NEON 16-byte unrolled, 2-thread YCbCr `S420` planar copy in `NativeMetalYCbCr` (`420f`/`420v`/`x420`/`xf20`), eliminating high-resolution camera preview compositor stalls (~0.8 ms/frame vs ~16 ms scalar, restoring sustained 115鈥?20 Hz UI during live camera preview).
+
 Apply automatically via [`scripts/build-houji-nativemetal.py`](../../../scripts/build-houji-nativemetal.py).

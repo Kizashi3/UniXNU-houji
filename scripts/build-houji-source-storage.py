@@ -297,6 +297,36 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
             compile_cpp(record, unit, obj, bt_includes, [*extra, "-Oz"])
             objects.append(obj)
 
+    cam_dir = device / "drivers/HoujiCamera"
+    if not (cam_dir / "HoujiCameraProbe.cpp").is_file():
+        cam_dir = ROOT / "drivers/HoujiCamera"
+    if (cam_dir / "HoujiCameraProbe.cpp").is_file():
+        cam_includes = ["-I", str(cam_dir), *includes]
+        cam_cpp_sources = [
+            cam_dir / "HoujiCameraPower.cpp",
+            cam_dir / "HoujiCameraCci.cpp",
+            cam_dir / "HoujiCameraTables.cpp",
+            cam_dir / "HoujiCameraCsiphy.cpp",
+            cam_dir / "HoujiCameraService.cpp",
+            cam_dir / "HoujiCameraProbe.cpp",
+        ]
+        for unit in cam_cpp_sources:
+            obj = out / (unit.stem + ".cam.o")
+            compile_cpp(record, unit, obj, cam_includes, [*extra, "-Oz"])
+            if unit.name == "HoujiCameraService.cpp":
+                late = obj.with_suffix(".late.o")
+                sym = f"__GLOBAL__sub_I_{unit.name}"
+                subprocess.run(
+                    [objcopy, "--remove-section=__DATA,__mod_init_func", f"--globalize-symbol={sym}", str(obj), str(late)],
+                    check=True,
+                )
+                nm_out = subprocess.check_output(["xcrun", "nm", "-g", str(late)], text=True)
+                if sym not in nm_out:
+                    raise SystemExit(f"Expected globalized symbol {sym} missing in {late}")
+                objects.append(late)
+            else:
+                objects.append(obj)
+
     archive = out / "libHoujiSourceStorage.a"
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)

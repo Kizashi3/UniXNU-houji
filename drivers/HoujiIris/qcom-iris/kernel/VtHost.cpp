@@ -2007,10 +2007,10 @@ void encoderPixelBufferAttributes(Session *s) {
     Plist *p = new Plist();
     uint8_t buffer[512];
     if (!p) return;
-    const int format = p->integer(875704438);   // '420v'
+    const int formats[2] = {p->integer(875704438), p->integer(875704422)};   // '420v', '420f'
     const int keys[6] = {p->string("Width"), p->string("Height"), p->string("PixelFormatType"), p->string("BytesPerRowAlignment"),
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties")};
-    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(64), p->integer(64),
+    const int values[6] = {p->integer(s->width), p->integer(s->height), p->array(formats, 2), p->integer(64), p->integer(64),
                            p->dict(nullptr, nullptr, 0)};
     const int attributes = p->dict(keys, values, 6);
     Writer w(buffer, sizeof buffer);
@@ -2090,6 +2090,9 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     thread_deallocate(s->worker);
     encoderPixelBufferAttributes(s);
     trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
+    IOLog("HOUJI-IRIS33-ENC: start sess=%u %ux%u %c%c%c%c stride=%u scan=%u\n", s->v4l2, width, height,
+          int(s->codec >> 24), int((s->codec >> 16) & 0xff), int((s->codec >> 8) & 0xff), int(s->codec & 0xff),
+          s->encStride, s->encScanline);
     return 0;
 }
 
@@ -2202,19 +2205,59 @@ void teardown(Session *s) {
 // or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
 void supportedProperties(Client *c, const Header &h) {
     Plist *p = new Plist();
-    uint8_t buffer[384];
-    if (!p) return;
-    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};
-    const int values[1] = {p->dict(typeKeys, typeValues, 2)};
-    const int supported = p->dict(names, values, 1);
-    Writer w(buffer, sizeof buffer);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, supported);
-    sendToGuest(c, w, buffer);
+    const bool enc = h.type == cc("esup");
+    const uint32_t bufSize = enc ? 4096u : 384u;
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(bufSize));
+    if (p && buffer) {
+        const int kType = p->string("PropertyType"), kRw = p->string("ReadWriteStatus");
+        const int vBool = p->string("Boolean"), vNum = p->string("Number");
+        const int vRo = p->string("ReadOnly"), vRw = p->string("ReadWrite");
+        const int tk[2] = {kType, kRw};
+        const int tvRo[2] = {vBool, vRo};
+        const int boolRo = p->dict(tk, tvRo, 2);
+        int keys[48], vals[48];
+        unsigned count = 0;
+        keys[count] = p->string(enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder");
+        vals[count++] = boolRo;
+        if (enc) {
+            const int tvBoolRw[2] = {vBool, vRw};
+            const int tvNumRw[2]  = {vNum, vRw};
+            const int boolRw = p->dict(tk, tvBoolRw, 2);
+            const int numRw  = p->dict(tk, tvNumRw, 2);
+            const int anyRw  = p->dict(&kRw, &vRw, 1);
+            static const char *const kBools[] = {
+                "RealTime", "AllowFrameReordering", "AllowTemporalCompression", "AllowOpenGOP",
+                "PrioritizeEncodingSpeedOverQuality", "MinimizeMemoryUsage", "RelaxAverageBitRateTarget",
+                "AllowPixelTransfer", "TemporalNoiseReduction", "PrepareEncodedSampleBuffersForPaddedWrites",
+                "EnableQPModulation",
+            };
+            static const char *const kNums[] = {
+                "AverageBitRate", "ConstantBitRate", "ExpectedFrameRate", "BaseLayerFrameRate",
+                "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "MaxFrameDelayCount",
+                "Quality", "Priority", "FigThreadPriority", "MaxAllowedFrameQP", "MinAllowedFrameQP",
+                "SourceFrameCount", "InputPixelFormat", "OutputBitDepth", "FieldCount",
+                "ExpectedDuration", "MaxH264SliceBytes", "NumberOfTemporalLayers",
+                "FrameRateTargetForAverageBitrate", "MaximumRealTimeFrameRate",
+                "StrictKeyFrameInterval", "StrictKeyFrameIntervalDuration",
+            };
+            static const char *const kAnys[] = {
+                "ProfileLevel", "H264EntropyMode", "ColorPrimaries", "TransferFunction",
+                "YCbCrMatrix", "DataRateLimits", "CleanAperture", "PixelAspectRatio",
+                "PixelTransferProperties", "HDRMetadataInsertionMode",
+            };
+            for (const char *s : kBools) { keys[count] = p->string(s); vals[count++] = boolRw; }
+            for (const char *s : kNums)  { keys[count] = p->string(s); vals[count++] = numRw; }
+            for (const char *s : kAnys)  { keys[count] = p->string(s); vals[count++] = anyRw; }
+        }
+        const int supported = p->dict(keys, vals, count);
+        Writer w(buffer, bufSize);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        sendToGuest(c, w, buffer);
+    }
     delete p;
+    if (buffer) IOFree(buffer, bufSize);
 }
 
 bool hevcOffered() {

@@ -180,6 +180,8 @@ kernel_args = [
   "houji-mpss-low=1",
   "houji-rmtfs=1",
   "houji-audio=1",
+  # Opt-in when local HOUJI_CAMERA_TABLES embeds __CAM_TBL and ADT includes /arm-io/isp + /product/camera:
+  # "houji-cam=5",
 ]
 
 [payload.adt]
@@ -201,6 +203,7 @@ trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,A
 nativemetal_tool = "scripts/build-houji-nativemetal.py"
 air_seed_tool = "scripts/build-houji-air-seed.py"
 audio_tool = "scripts/build-houji-audio-hal.py"
+camera_hal_tool = "scripts/build-houji-camera-hal.py"
 kb_source = "userland/HoujiKeyboardGeometry.mm"
 loc_source = "userland/HoujiLocationEureka.c"
 bt_source = "userland/HoujiBlueTool.c"
