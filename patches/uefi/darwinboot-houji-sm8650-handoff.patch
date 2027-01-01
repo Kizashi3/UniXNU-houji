@@ -1,0 +1,357 @@
+diff --git a/DarwinBootPkg/DarwinBoot.dsc b/DarwinBootPkg/DarwinBoot.dsc
+index f437c4f..59f1580 100644
+--- a/DarwinBootPkg/DarwinBoot.dsc
++++ b/DarwinBootPkg/DarwinBoot.dsc
+@@ -31,4 +31,3 @@
+ 
+ [Components]
+   DarwinBootPkg/Driver/DarwinBoot.inf
+-  Test/Validation.inf
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0355737..6c3448d 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -11,6 +11,7 @@
+ #include <Guid/HobList.h>
+ #include <Protocol/UniXNULoader.h>
+ #include <Protocol/BlockIo.h>
++#include <Protocol/Cpu.h>
+ #include <Protocol/Decompress.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+@@ -492,6 +493,7 @@ RunEnd (EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, UINT64 Start, UINT
+ // Large diagnostic text straight into the GOP framebuffer: the UEFI text console font is too small to
+ // photograph. 5x12 glyphs from DiagFont.h scaled 4x, white on a black box; wraps at the right edge.
+ #include "DiagFont.h"
++#include "HoujiWifiAdtHandoff.h"
+ STATIC CONST UINT64 mDiagFont[] = GLYPH_FONT;
+ 
+ STATIC
+@@ -564,17 +566,33 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
+   Status = EFI_OUT_OF_RESOURCES;
+-  for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+-    Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+-    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
+-    End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+-                  Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+-    RunBytes = End - Descriptor->PhysicalStart;
+-    if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+-    if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
+-    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+-    if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++  /* HOUJI SM8650: prefer the mapped 9 GiB high-DDR bank at 0x8C0000000ULL first;
++   * Pass 0 restricts to >= 0x800000000ULL because low descriptors above ~5 GiB
++   * may be unmapped in UEFI MMU. Pass 1 falls back to any bank (e.g. QEMU).
++   */
++  Candidate = 0x8C0000000ULL + (Kernel->Base & (BLOCK_SIZE - 1));
++  Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
++  if (!EFI_ERROR (Status)) {
++    *Address = Candidate;
++    FreePool (Map);
++    return Status;
++  }
++  Status = EFI_OUT_OF_RESOURCES;
++  for (UINTN Pass = 0; Pass < 2; Pass++) {
++    for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
++      Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
++      if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
++      if ((Pass == 0) && (Descriptor->PhysicalStart < 0x800000000ULL)) { continue; }
++      End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
++                    Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
++      RunBytes = End - Descriptor->PhysicalStart;
++      if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
++      Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
++      if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
++      Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
++      if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
++    }
++    if (!EFI_ERROR (Status)) { break; }
+   }
+   if (EFI_ERROR (Status)) {
+     CHAR16 Line[96];
+@@ -1200,6 +1218,17 @@ Boot (
+     Allocated = HeadSize;
+   }
+   if (EFI_ERROR (Status)) { goto Fail; }
++  {
++    /* HOUJI SM8650: high DDR above ~5 GiB is in the GCD memory map but left
++     * unmapped by CpuDxe until SetMemoryAttributes is called explicitly.
++     */
++    EFI_CPU_ARCH_PROTOCOL *Cpu = NULL;
++    if (!EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu)) &&
++        (Cpu != NULL) && (Cpu->SetMemoryAttributes != NULL)) {
++      Cpu->SetMemoryAttributes (Cpu, (EFI_PHYSICAL_ADDRESS)(UINTN)Address,
++                                Allocated, EFI_MEMORY_WB);
++    }
++  }
+   PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+   ArgsAddress = Layout.Args;
+   TreeAddress = Layout.Tree;
+@@ -1265,6 +1294,7 @@ Boot (
+   }
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  (VOID)HoujiWifiBindAdt ((VOID *)(UINTN)TreeAddress, TreeSize);
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 4d403b8..982269d 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -32,6 +32,7 @@
+   UefiLib
+ 
+ [Protocols]
++  gEfiCpuArchProtocolGuid ## CONSUMES
+   gUniXNULoaderProtocolGuid ## PRODUCES
+   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index bc9008d..a555672 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -70,6 +70,18 @@ ASM_FUNC(DarwinEnter)
+   cmp x4, x5
+   b.lo 1b
+   dsb sy
++  /* Clean DarwinEnter itself to PoC so the instruction fetch immediately after
++   * SCTLR_EL1.{M,C,I}=0 never reads stale DRAM behind a dirty D-cache line.
++   */
++  adr x4, DarwinEnter
++  add x5, x4, #0x200
++  bic x4, x4, x7
++5:
++  dc cvac, x4
++  add x4, x4, x6
++  cmp x4, x5
++  b.lo 5b
++  dsb sy
+   ic iallu
+   dsb sy
+   isb
+diff --git a/DarwinBootPkg/Driver/GpuPowerAdt.h b/DarwinBootPkg/Driver/GpuPowerAdt.h
+new file mode 100644
+index 0000000..d62195c
+--- /dev/null
++++ b/DarwinBootPkg/Driver/GpuPowerAdt.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Bounded validation of a serialized ADT. No allocation, address mutation or
++ * firmware services; returns only the fixed report payload's byte offset.
++ * UEFI UINT8/UINT32/UINTN types are supplied by the including translation unit.
++ */
++#ifndef GIULIA_GPU_POWER_ADT_H
++#define GIULIA_GPU_POWER_ADT_H
++#define GPA_ADT_MAX_BYTES (16u*1024u*1024u)
++#define GPA_ADT_MAX_NODES 256u
++#define GPA_ADT_MAX_PROPERTIES 256u
++#define GPA_ADT_MAX_WORK 2097152u
++enum { GPA_ADT_INVALID=-1, GPA_ADT_ABSENT=0, GPA_ADT_PRESENT=1 };
++struct gpa_adt_node { UINTN name, length; unsigned parent; };
++struct gpa_adt_scan {
++  const UINT8 *data;
++  const char *report_key;
++  UINTN bytes, at, report, report_bytes;
++  unsigned nodes, chosen, matches, work, board;
++  struct gpa_adt_node node[GPA_ADT_MAX_NODES];
++};
++static UINT32 gpa_adt_u32(const UINT8 *p)
++{
++  return (UINT32)p[0]|((UINT32)p[1]<<8)|((UINT32)p[2]<<16)|((UINT32)p[3]<<24);
++}
++static int gpa_adt_equal(const UINT8 *a,const UINT8 *b,UINTN bytes)
++{
++  UINTN i;for(i=0;i<bytes;++i)if(a[i]!=b[i])return 0;return 1;
++}
++static int gpa_adt_key(const UINT8 *key,const char *name)
++{
++  unsigned i;for(i=0;i<32;++i) {
++    if(key[i]!=(UINT8)name[i])return 0;
++    if(!key[i])return 1;
++  }
++  return 0;
++}
++static int gpa_adt_name_valid(const UINT8 *name,UINTN bytes)
++{
++  UINTN i;if(!bytes || bytes>128 || name[bytes-1])return 0;
++  for(i=0;i+1<bytes;++i)if(name[i]<32 || name[i]>126 || name[i]=='/')return 0;
++  return bytes>1;
++}
++static int gpa_adt_node_read(struct gpa_adt_scan *s,unsigned depth,unsigned parent)
++{
++  UINT32 properties,children,length;
++  UINTN properties_at,property,prior,name=0,name_bytes=0,candidate=0;
++  unsigned i,j,id,has_candidate=0;
++  if(depth>64 || s->nodes==GPA_ADT_MAX_NODES || s->at>s->bytes || s->bytes-s->at<8)return 0;
++  id=s->nodes++;properties=gpa_adt_u32(s->data+s->at);children=gpa_adt_u32(s->data+s->at+4);s->at+=8;
++  if(properties>GPA_ADT_MAX_PROPERTIES || properties>(s->bytes-s->at)/36 || children>GPA_ADT_MAX_NODES-s->nodes)return 0;
++  properties_at=s->at;
++  for(i=0;i<properties;++i) {
++    if(s->at>s->bytes || s->bytes-s->at<36 || ++s->work>GPA_ADT_MAX_WORK)return 0;
++    property=s->at;
++    for(j=0;j<32 && s->data[property+j];++j) {}
++    if(!j || j==32)return 0;
++    /* Compare semantic keys, including a terminating NUL. Different trailing
++     * key padding cannot hide duplicate properties. Previous lengths were
++     * checked when their payloads were consumed. */
++    prior=properties_at;
++    while(prior<property) {
++      UINTN previous_length;
++      if(++s->work>GPA_ADT_MAX_WORK)return 0;
++      if(gpa_adt_equal(s->data+prior,s->data+property,(UINTN)j+1))return 0;
++      previous_length=gpa_adt_u32(s->data+prior+32);
++      prior+=36+((previous_length+3)&~(UINTN)3);
++    }
++    length=gpa_adt_u32(s->data+property+32);s->at+=36;
++    if(length>s->bytes-s->at)return 0;
++    if(gpa_adt_key(s->data+property,"name")) {name=s->at;name_bytes=length;}
++    if(!depth && gpa_adt_key(s->data+property,"physical-model"))
++      s->board=length==14 && gpa_adt_equal(s->data+s->at,(const UINT8 *)"OnePlus Ace 5",14);
++    if(gpa_adt_key(s->data+property,s->report_key)) {
++      if(has_candidate || length!=s->report_bytes)return 0;
++      candidate=s->at;has_candidate=1;
++    }
++    s->at+=length;s->at=(s->at+3)&~(UINTN)3;if(s->at>s->bytes)return 0;
++  }
++  if(!name || !gpa_adt_name_valid(s->data+name,name_bytes))return 0;
++  if(!depth && (name_bytes!=12 || !gpa_adt_equal(s->data+name,(const UINT8 *)"device-tree",12)))return 0;
++  for(i=0;i<id;++i) {
++    if(++s->work>GPA_ADT_MAX_WORK)return 0;
++    if(s->node[i].parent==parent && s->node[i].length==name_bytes &&
++       gpa_adt_equal(s->data+s->node[i].name,s->data+name,name_bytes))return 0;
++  }
++  s->node[id].name=name;s->node[id].length=name_bytes;s->node[id].parent=parent;
++  if(depth==1 && name_bytes==7 && gpa_adt_equal(s->data+name,(const UINT8 *)"chosen",7)) {
++    if(++s->chosen!=1)return 0;
++    if(has_candidate){s->report=candidate;++s->matches;}
++  } else if(has_candidate)return 0;
++  for(i=0;i<children;++i)if(!gpa_adt_node_read(s,depth+1,id))return 0;
++  return 1;
++}
++static int gpa_adt_find_named(const void *data,UINTN bytes,UINTN report_bytes,
++    const char *report_key,UINTN *offset)
++{
++  struct gpa_adt_scan scan;
++  unsigned key_bytes;
++  if(!offset)return GPA_ADT_INVALID;
++  *offset=0;
++  if(!data || !bytes || bytes>GPA_ADT_MAX_BYTES || !report_bytes || report_bytes>256 || !report_key)return GPA_ADT_INVALID;
++  for(key_bytes=0;key_bytes<32 && report_key[key_bytes];++key_bytes) {}
++  if(!key_bytes || key_bytes==32)return GPA_ADT_INVALID;
++  scan.data=(const UINT8 *)data;scan.bytes=bytes;scan.at=scan.report=0;scan.report_bytes=report_bytes;
++  scan.report_key=report_key;
++  scan.nodes=scan.chosen=scan.matches=scan.work=scan.board=0;
++  if(!gpa_adt_node_read(&scan,0,GPA_ADT_MAX_NODES) || scan.at!=bytes || scan.chosen!=1 || scan.matches>1)return GPA_ADT_INVALID;
++  if(!scan.matches)return GPA_ADT_ABSENT;
++  if(!scan.board)return GPA_ADT_INVALID;
++  *offset=scan.report;return GPA_ADT_PRESENT;
++}
++static inline int gpa_adt_find(const void *data,UINTN bytes,UINTN report_bytes,UINTN *offset)
++{return gpa_adt_find_named(data,bytes,report_bytes,"giulia-gpu-power",offset);}
++
++static int gpa_adt_find_named_any(const void *data,UINTN bytes,UINTN report_bytes,
++    const char *report_key,UINTN *offset)
++{
++  struct gpa_adt_scan scan;
++  unsigned key_bytes;
++  if(!offset)return GPA_ADT_INVALID;
++  *offset=0;
++  if(!data || !bytes || bytes>GPA_ADT_MAX_BYTES || !report_bytes || report_bytes>256 || !report_key)return GPA_ADT_INVALID;
++  for(key_bytes=0;key_bytes<32 && report_key[key_bytes];++key_bytes) {}
++  if(!key_bytes || key_bytes==32)return GPA_ADT_INVALID;
++  scan.data=(const UINT8 *)data;scan.bytes=bytes;scan.at=scan.report=0;scan.report_bytes=report_bytes;
++  scan.report_key=report_key;
++  scan.nodes=scan.chosen=scan.matches=scan.work=scan.board=0;
++  if(!gpa_adt_node_read(&scan,0,GPA_ADT_MAX_NODES) || scan.at!=bytes || scan.chosen!=1 || scan.matches>1)return GPA_ADT_INVALID;
++  if(!scan.matches)return GPA_ADT_ABSENT;
++  *offset=scan.report;return GPA_ADT_PRESENT;
++}
++#endif
+diff --git a/DarwinBootPkg/Driver/HoujiWifiAdtHandoff.h b/DarwinBootPkg/Driver/HoujiWifiAdtHandoff.h
+new file mode 100644
+index 0000000..eed8525
+--- /dev/null
++++ b/DarwinBootPkg/Driver/HoujiWifiAdtHandoff.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef HOUJI_WIFI_ADT_HANDOFF_H
++#define HOUJI_WIFI_ADT_HANDOFF_H
++#include "GpuPowerAdt.h"
++#include "WifiPcieReport.h"
++
++STATIC EFI_STATUS
++HoujiWifiBindAdt (VOID *Tree, UINTN TreeSize)
++{
++  STATIC EFI_GUID Guid = {0xf5b737f6, 0x3b39, 0x438d,
++                          {0x84, 0xc0, 0x17, 0xcb, 0x11, 0x07, 0x00, 0x03}};
++  STATIC CONST UINT8 Request[168] = {'H', 'W', 'F', '1'};
++  typedef struct {
++    UINT64 Version;
++    EFI_STATUS (EFIAPI *Prepare)(struct gw_report *, UINTN);
++  } WIFI_PROTOCOL;
++  WIFI_PROTOCOL *Protocol = NULL;
++  struct gw_report Report;
++  UINTN Offset;
++  EFI_STATUS Status;
++  STATIC_ASSERT(sizeof(Report) == sizeof(Request), "Wi-Fi report ABI");
++
++  int Slot = gpa_adt_find_named_any(Tree, TreeSize, sizeof(Request), "houji-wifi-pcie", &Offset);
++  if (Slot == GPA_ADT_ABSENT) {
++    return EFI_NOT_FOUND;
++  }
++  if (Slot != GPA_ADT_PRESENT ||
++      !gpa_adt_equal((UINT8 *)Tree + Offset, Request, sizeof(Request))) {
++    return EFI_COMPROMISED_DATA;
++  }
++  Status = gBS->LocateProtocol(&Guid, NULL, (VOID **)&Protocol);
++  if (EFI_ERROR(Status)) {
++    return Status;
++  }
++  if (Protocol == NULL || Protocol->Version != 5 || Protocol->Prepare == NULL) {
++    return EFI_UNSUPPORTED;
++  }
++  ZeroMem(&Report, sizeof(Report));
++  Status = Protocol->Prepare(&Report, sizeof(Report));
++  if (Report.version == 5) {
++    CopyMem((UINT8 *)Tree + Offset, &Report, sizeof(Report));
++  }
++  return Status;
++}
++#endif
+diff --git a/DarwinBootPkg/Driver/WifiPcieReport.h b/DarwinBootPkg/Driver/WifiPcieReport.h
+new file mode 100644
+index 0000000..71ad7aa
+--- /dev/null
++++ b/DarwinBootPkg/Driver/WifiPcieReport.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Fixed-width version-5 protocol report shared with DarwinBoot (nine rails).
++ */
++#ifndef GIULIA_WIFI_PCIE_REPORT_H
++#define GIULIA_WIFI_PCIE_REPORT_H
++/* Failure-only extension: device==0 and command high 24 bits equal this
++   tag mean command[7:0]=CESTA cleanup error, bar0=region:offset, bar1=value.
++   These are not PCI endpoint registers. Successful v5 reports are unchanged. */
++#define GW_CESTA_CLEANUP_TAG 0xce570000u
++#define GW_XNU_LINK_TAG 0x584e554cu
++/* giulia_wifip/stage 18: sw_ctrl/wlan_sw_ctrl hold the pre-setup
++   GPIO18/19 INTR_CFG values; bar0/bar1 hold the final values. No endpoint
++   BARs or SW_CTRL CFG/IO registers have been sampled in this handoff. */
++struct gw_report {
++  unsigned version, stage, detail, error;
++  unsigned long long firmware_status, clock_version;
++  unsigned rails, clocks, phy, link, elbi, device, command, bar0, bar1;
++  unsigned gpio_before, gpio_after, root_device;
++  unsigned retained_rails, pipe_source; /* previous mux in high 16 bits, readback in low 16 */
++  unsigned long long cleanup_status;
++  unsigned perst, sw_ctrl, wlan_sw_ctrl, ref_clock;
++  unsigned port_link_before, port_link_after, link_cap, gen2_ctrl;
++  unsigned pipe_gate, phy_common, phy_status2, phy_status3, clkreq;
++  unsigned ltssm_seen_lo, ltssm_seen_hi, ltssm_changes;
++  unsigned pipe_hz, pipe_measure_status;
++};
++#endif

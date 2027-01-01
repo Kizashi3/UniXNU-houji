@@ -8,8 +8,9 @@
 
 | 文件 / 补丁 | 作用说明 |
 | :--- | :--- |
-| `patches/uefi/darwinboot-houji-arm64e.patch` | 适配 SM8650 `arm64e` 入口、`HoujiWifiBindAdt()` PCIe/MAC 注入及 `HOUJIXNU` FAT32 卷加载 |
+| `patches/uefi/darwinboot-houji-arm64e.patch` | 放宽 `ParseKernel()` 对 `arm64e` PAC `cpusubtype` 标志位（`& 0x00ffffff`）的校验 |
 | `patches/uefi/darwinboot-houji-mpss-low.patch` | 在低物理地址空间为 MPSS 基带预留连续页窗口（`mpss-page=`） |
+| `patches/uefi/darwinboot-houji-sm8650-handoff.patch` | 补齐实测 `DarwinBoot@59fcf5d`（`DarwinBootPkg`）所需的 SM8650 改动：`0x8C0000000ULL` 高位 DDR 内核窗口 + `Cpu->SetMemoryAttributes(..., EFI_MEMORY_WB)`、`Entry.S` 关 MMU 前 `dc cvac` 清理 `DarwinEnter`，以及 `HoujiWifiBindAdt()`（`GpuPowerAdt.h` / `HoujiWifiAdtHandoff.h` / `WifiPcieReport.h`） |
 | `board.toml`（`[firmware]`、`[bootimg]`、`[payload]`） | 声明 UEFI EDK II 构建参数、Android `boot.img` v0 加载地址、`176 MiB` `HOUJIXNU` 载荷与 `CRC32 = 0x0525501f` 校验锁 |
 | `scripts/make-houji-ios18-bootimg.py` + `scripts/fix-houji-payload-crc.py` | 封装 178 MiB 启动镜像、写入 UEFI 菜单（`iOS 18.6.2` / `Reboot` / `Shutdown`）并锁定整卷 CRC32 |
 | `uefi/sharkyboot/SharkyBootDxe.c` | 原生 1.5× Retina 双系统图形启动菜单 DXE 驱动（支持音量键选择、电源键确认） |
@@ -52,10 +53,18 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
   - **显式追加 `houji-bcb=off`（或 `houji-bcb=0`）**：跳过写 `misc`（`HOUJI-BOOTEXIT: arm 'off' rc=-2`），完全不改写 BCB，关机/重启可直接按原厂引导链回到安卓桌面。
   - **显式追加 `houji-bcb=recovery`**（回归调试推荐，可在本地 `unixnu.local.toml` 的 `kernel_args` 中追加）：向 `misc` 写入 `boot-recovery`（`HOUJI-BOOTEXIT: arm 'boot-recovery' rc=1`），重启或 panic 后**进入 TWRP Recovery**（便于免按键执行 `adb reboot bootloader` 再次 `fastboot boot` 或只读提取日志）；此时在 TWRP 中点击「重启系统」即可正常回到安卓桌面。
 
-### 方式 2：复用或重编 `SILICIUM_UEFI-arm64e.fd`
+### 方式 2：复用或重编 `SILICIUM_UEFI-arm64e.fd` 与 `BootShim`
 
 - **复用预编 UEFI（推荐提速）**：将已验证的 `SILICIUM_UEFI-arm64e.fd` 置于 `.cache/firmware/uefi/SILICIUM_UEFI-arm64e.fd`，并在 `../UniXNU/unixnu.local.toml` 中设置 `fd = "..."`（或在命令行传 `--fd ...`）。
-- **从源码重编 UEFI**：注释掉 `unixnu.local.toml` 中的 `fd` 字段，确保 `uefi = "../uefi-houji"` 指向 `Kizashi3/uefi-houji` 检出，运行 `scripts/package.sh` 时会自动应用 `patches/uefi/*.patch` 与 `Resources/MuPatches/Houji-MuBasecore.patch` 并通过 EDK II `CLANGPDB` 构建新卷。
+- **从源码重编 UEFI 与 `DarwinBoot` 路径说明**：
+  - 注释掉 `unixnu.local.toml` 中的 `fd` 字段，确保 `uefi = "../uefi-houji"` 指向 `Kizashi3/uefi-houji@2f660c5` 检出；
+  - `scripts/prepare-unixnu-workspace.py` 会将 `patches/uefi/` 下全部 3 份补丁按顺序打入 `UniXNU/drivers/DarwinBoot`（`DarwinBoot@59fcf5d`，路径 `DarwinBootPkg/Driver/DarwinBoot.inf`），使源码树与实测 `darwinboot-mpss92` 保持逐字节一致；
+  - 注意 `Kizashi3/uefi-houji@2f660c5` 中的 `Platforms/Xiaomi/houjiPkg/houji.dsc` / `Include/DXE.inc` 默认引用的是该仓库内置的 `UniXNUPkg/Driver/DarwinBoot/DarwinBoot.inf`（较早快照，不含 `arm64e` 与 `mpss-page=` 补丁）；若从 `uefi-houji` 完整重编 `SILICIUM_UEFI-arm64e.fd`，请将构建目标切到打完 `patches/uefi/*.patch` 后的 `DarwinBootPkg/Driver/DarwinBoot.inf`（EDK II `AARCH64 / RELEASE`），或单独编译 `DarwinBoot.efi` 替换基础 FD 内的驱动。
+- **`BootShim` 编译参数**（源码位于 `Kizashi3/uefi-houji@2f660c5` `BootShim/BootShim.S`，由 `UniXNU/scripts/unixnu/bootimg.py` 自动执行）：
+  ```bash
+  clang --target=aarch64-none-elf -c     -DFD_BASE=0xA2D00000     -DFD_SIZE=0x00300000     -DREQUIRES_KERNEL_HEADER=1     BootShim/BootShim.S -o shim.o
+  llvm-objcopy -O binary shim.o bootshim.bin
+  ```
 
 ### 方式 3：SharkyBoot 独立双系统冷启（进阶，需提前备份原厂分区）
 
