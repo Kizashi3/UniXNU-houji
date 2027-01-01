@@ -28,7 +28,7 @@
 | `base` / `kernel_offset` | `0x10000000` / `0x8000` | UEFI BootShim + FD 加载基址 `0x10008000` |
 | `ramdisk_offset` | `0x98000000` | `payload.img` 物理地址 `0xa8000000`，避开 UEFI FD（`0xa2d00000`，3 MiB）与 ramoops（`0xa7000000`，4 MiB） |
 | `tags_offset` | `0x100` | 设备树 `houji.dtb` 加载地址 `0x10000100` |
-| `payload` 卷标 / 大小 / CRC32 | `HOUJIXNU` / `176 MiB` / `0x0525501f` | 整卷 FAT32 严格校验，最终 `boot.img` 为 `186,447,872 B`（上限 `201,326,592 B`） |
+| `payload` 卷标 / 大小 / CRC32 | `HOUJIXNU` / `176 MiB` / `0x0525501f` | 整卷 FAT32 严格校验（`184,549,376 B`），最终 `boot.img` 典型约 `186,447,872 B`（随 `dtb`/`fd` 压缩长度略有浮动，上限 `201,326,592 B`） |
 
 ---
 
@@ -36,7 +36,7 @@
 
 ### 方式 1：Fastboot 纯内存临时启动（推荐，零风险开发调试）
 
-此方式完全不写入任何原厂分区（不触碰 `boot_a/boot_b`、`misc` 与 `sda33`）：
+此方式完全不刷写原厂 `boot_a/boot_b` 与 `sda33`（`userdata`）系统数据分区：
 
 ```bash
 # 1. 通过一键出包生成 boot.img（已有预编 UEFI 卷时在 unixnu.local.toml 中配置 fd 跳过 EDK II 编译）
@@ -47,9 +47,10 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 ```
 
 - **进入系统桌面的存储前提**：纯 RAM 引导在仅有原厂安卓分区布局的机器上可验证到 UEFI + `kernel.macho` + `NativeUfs` GPT 扫描，但因默认携带 `houji-root-partition=ios18` 且绝不回退到原厂 `userdata`，必须提前在设备预置独立 `ios18`（`sda34`）`SHNGROOT` 根卷才能完整进入 iOS 18.6.2 桌面（只读核验命令见 [storage-usb-input.md](storage-usb-input.md#只读确认-ios18-根卷前提仅安卓分区布局时的行为说明)）。
-- **重启回程区别（安卓桌面 vs TWRP Recovery）**：
-  - **默认配置（不带 `houji-bcb=recovery`）**：从 iOS 18.6.2 关机/重启（或强制重启）后，手机直接按原厂引导链**实际回到原厂 HyperOS 安卓桌面**；
-  - **回归调试模式（手动在本地 `unixnu.local.toml` 的 `kernel_args` 追加 `"houji-bcb=recovery"`）**：内核重启或触发 panic 前会向 BCB 写入 `boot-recovery`，因此重启后会**先进入 TWRP Recovery**（便于免按键执行 `adb reboot bootloader` 再次 `fastboot boot` 或只读提取日志）；此时在 TWRP 中点击「重启系统」同样可正常回到 HyperOS 安卓桌面。
+- **重启回程与 `houji-bcb` 行为（见 `drivers/NativeUfs/NativeUfs.cpp` `houjiBcbCommand` / `houjiInstallExit`）**：
+  - **省略 `houji-bcb`（当前 `board.toml` 默认行为）**：挂载 `ios18` 根卷后，内核默认按 **`bootonce-bootloader`** 向 `misc`（LBA `1024`）写入一次性 Fastboot 标记（`HOUJI-BOOTEXIT: arm 'bootonce-bootloader' rc=1`），因此**首次重启会被 ABL 拦进 Fastboot**；ABL 清除该一次性标记后，执行 `fastboot reboot` 或再次重启即进入安卓桌面。（若仅有原厂安卓分区而无 `ios18`，驱动在 `readRootLayout()` 提前返回，不会写 `misc`。）
+  - **显式追加 `houji-bcb=off`（或 `houji-bcb=0`）**：跳过写 `misc`（`HOUJI-BOOTEXIT: arm 'off' rc=-2`），完全不改写 BCB，关机/重启可直接按原厂引导链回到安卓桌面。
+  - **显式追加 `houji-bcb=recovery`**（回归调试推荐，可在本地 `unixnu.local.toml` 的 `kernel_args` 中追加）：向 `misc` 写入 `boot-recovery`（`HOUJI-BOOTEXIT: arm 'boot-recovery' rc=1`），重启或 panic 后**进入 TWRP Recovery**（便于免按键执行 `adb reboot bootloader` 再次 `fastboot boot` 或只读提取日志）；此时在 TWRP 中点击「重启系统」即可正常回到安卓桌面。
 
 ### 方式 2：复用或重编 `SILICIUM_UEFI-arm64e.fd`
 

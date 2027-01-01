@@ -213,7 +213,7 @@ bash scripts/package.sh --no-deps
 
 | 产物路径（相对 `out/houji/ios-18.6.2-22G100/houji_ios18/`） | 典型大小 | 说明 |
 | :--- | :--- | :--- |
-| `boot/boot.img` | `186,447,872 B`（177.8 MiB） | 可直接用于 `fastboot boot` 的完整 Android v0 启动镜像 |
+| `boot/boot.img` | 约 `186,447,872 B`（177.8 MiB，上限 `201,326,592 B`） | 可直接用于 `fastboot boot` 的完整 Android v0 启动镜像（体积随 `houji.dtb` 与 `SILICIUM_UEFI.fd` 压缩后长度略有浮动） |
 | `payload/payload.img` | `184,549,376 B`（176 MiB） | `HOUJIXNU` FAT32 载荷（`CRC32 = 0x0525501f`） |
 | `kernel/kernel.macho` | ~85 MB | 完成 34-root 预链接与后处理的最终 `arm64e` XNU 内核 |
 | `package.manifest.json` | 数 KB | 本次构建全部输入、产物与 SHA-256 校验清单 |
@@ -249,19 +249,20 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 - USB 连接电脑可识别 `iPhone15,2 / D73AP / 18.6.2 (22G100)`；
 - 120 Hz DPU 10.0 UBWC 4.0 直出、`NativeMetal` V2 渲染、WCN7850 Wi-Fi / 蓝牙、S3910 触控、实体按键、立体声扬声器、麦克风、手电筒与线性马达均可正常使用。
 
-**重启回程验证（区分默认参数与调试参数）**：
-- **默认 `board.toml` 参数（不带 `houji-bcb=recovery`）**：`fastboot boot` 不触碰 `boot_a/boot_b`、`misc` 与 `userdata`，在 iOS 18.6.2 中关机/重启或强制重启后，手机按原厂引导链**直接实际进入原厂 HyperOS 安卓桌面**，系统与数据完好无损。
-- **调试期手动追加 `houji-bcb=recovery`**：内核重启/panic 前会向 BCB 写入 `boot-recovery`，重启后**进入 TWRP Recovery** 便于免按键执行 `adb reboot bootloader` 或只读采集日志；在 TWRP 中选择「重启系统」即可正常回到 HyperOS 安卓桌面。
+**重启回程与 `houji-bcb` 行为（以 `drivers/NativeUfs/NativeUfs.cpp` 实际实现为准）**：
+- **省略 `houji-bcb`（当前 `board.toml` 默认状态）**：挂载 `ios18` 根卷后，`houjiInstallExit()` 会按默认目标 **`bootonce-bootloader`** 向 `misc` 分区（LBA `1024`）写入一次性 Fastboot 标记（`HOUJI-BOOTEXIT: arm 'bootonce-bootloader' rc=1`）。因此**首次重启会被高通 ABL 拦进 Fastboot**；ABL 消费并清除该一次性标记后，执行 `fastboot reboot` 或再次重启即可进入安卓桌面。（注：若手机仅有原厂安卓分区而无 `ios18`，`NativeUfs` 在 `readRootLayout()` 提前返回，尚未执行到 `houjiInstallExit()`，不会写 `misc`。）
+- **显式追加 `houji-bcb=off`（或 `houji-bcb=0`）**：跳过写 `misc`（`HOUJI-BOOTEXIT: arm 'off' rc=-2`），不修改 BCB，重启可直接按原厂引导链回到安卓桌面。
+- **显式追加 `houji-bcb=recovery`**（回归调试推荐）：向 `misc` 写入 `boot-recovery`（`HOUJI-BOOTEXIT: arm 'boot-recovery' rc=1`），重启或 panic 后进入 **TWRP Recovery** 便于免按键执行 `adb reboot bootloader` 或只读采集日志；在 TWRP 中选择「重启系统」即可正常回到安卓桌面。
 
 ### 6.3 实测参考环境与校验口径
 
 | 项目 | 实测参考值 / 校验说明 |
 | :--- | :--- |
 | **机型与地区** | 小米 14 标准版（`houji`，SM8650），国行版（CN，`23127PN0CC`） |
-| **构建期公开固件源** | `board.toml` `[firmware.image]` 锁定国行官方包 **`OS3.0.307.0.WNCCNXM`**（`houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz`，SHA-256 `2ae5613baf929700ed0137da0f844a21ada61f39d37f7b753ea4e5f808c99ec1`），用于提取 `houji.dtb` 与硬件固件 |
-| **已验证机内底包** | 早期基于国行 `OS3.0.307.0.WNCCNXM` 验证；后续机内升级至国行 `OS4.0.2.0.XNCCN` 底包（基带 `MPSS.DE.5.0-CN-1cb5074db8`）+ `OS4.0.36.0.XNCCNXM` 后，同样通过 `fastboot boot` 实测进桌面与重启回安卓 |
+| **构建期公开固件源** | `board.toml` `[firmware.image]` 锁定小米官方公开国行线刷包 **`OS3.0.307.0.WNCCNXM`**（`houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz`，`9,570,518,171 B`，MD5 `59aa823eacaa3a165cc71723621b2d0b`，SHA-256 `2ae5613baf929700ed0137da0f844a21ada61f39d37f7b753ea4e5f808c99ec1`），用于公开提取 `houji.dtb` 与硬件固件 |
+| **实测机实际系统/底包** | 实测机日常运行社区第三方移植的 HyperOS 4 移植包（`OS4.0.36.0.XNCCNXM`，底层指纹 `swinfo.fingerprint=houji:14/OS4.0.2.0.XNCCN:user`，基带 `MPSS.DE.5.0-CN-1cb5074db8`；`d067747` 及后续回归均在该机内环境下实测） |
 | **洁净室首次验收提交** | `Kizashi3/UniXNU-houji@d067747` + `Kizashi3/uefi-houji@2f660c5` + `UniXNU@0ae58170` + `NativeMetal@24d15979`（`d067747` 首次验收时为 `NativeMetal@abc03b3`，现文档基线统一至 `24d15979`） |
-| **镜像大小与 SHA-256 口径** | 最终 `boot.img` 大小固定为 `186,447,872 B`、`payload.img` 整卷 `CRC32 = 0x0525501f`；因内嵌每台设备独立的 `unique_chip_id` 与本地 `data-22G100-100g.dbr`（以及可选着色器种子包），不同构建环境的 `boot.img` SHA-256 天然不同，完整本地清单记录于 `package.manifest.json` |
+| **镜像大小与 SHA-256 口径** | `payload.img` 固定为 `184,549,376 B`（`176 MiB`）且整卷 `CRC32 = 0x0525501f`；最终 `boot.img` 上限 `201,326,592 B`（已实测的一组 `darwinboot-mpss92` 输入：`bootshim.bin` 352 B + `SILICIUM_UEFI-arm64e.fd` 3,145,728 B + `houji.dtb` 961,025 B 打包为 `186,447,872 B`，不同 `dtb`/`fd` 压缩后总字节数会略有浮动）。另因内嵌每台设备独立的 `unique_chip_id` 与本地 `data-22G100-100g.dbr`，不同构建环境的 `boot.img` SHA-256 天然不同，完整本地清单记录于 `boot.json` 与 `package.manifest.json` |
 
 ---
 
