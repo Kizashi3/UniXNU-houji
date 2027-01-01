@@ -36,7 +36,7 @@
 
 ### 方式 1：Fastboot 纯内存临时启动（推荐，零风险开发调试）
 
-此方式完全不写入任何原厂分区，重启即可自动返回 HyperOS：
+此方式完全不写入任何原厂分区（不触碰 `boot_a/boot_b`、`misc` 与 `sda33`）：
 
 ```bash
 # 1. 通过一键出包生成 boot.img（已有预编 UEFI 卷时在 unixnu.local.toml 中配置 fd 跳过 EDK II 编译）
@@ -46,9 +46,10 @@ bash scripts/package.sh --no-deps
 fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 ```
 
-**自动化回归调试技巧（`houji-bcb=recovery`）**：
-- 若希望 iOS 18.6.2 重启或触发 panic 后自动回到 TWRP（无需手动按组合键再进 Fastboot），可在本地 `unixnu.local.toml` 的 `kernel_args` 中追加 `"houji-bcb=recovery"`；
-- 回到 TWRP 后直接执行 `adb reboot bootloader` 即可再次 `fastboot boot` 下一版测试镜像。
+- **进入系统桌面的存储前提**：纯 RAM 引导在仅有原厂安卓分区布局的机器上可验证到 UEFI + `kernel.macho` + `NativeUfs` GPT 扫描，但因默认携带 `houji-root-partition=ios18` 且绝不回退到原厂 `userdata`，必须提前在设备预置独立 `ios18`（`sda34`）`SHNGROOT` 根卷才能完整进入 iOS 18.6.2 桌面（只读核验命令见 [storage-usb-input.md](storage-usb-input.md#只读确认-ios18-根卷前提仅安卓分区布局时的行为说明)）。
+- **重启回程区别（安卓桌面 vs TWRP Recovery）**：
+  - **默认配置（不带 `houji-bcb=recovery`）**：从 iOS 18.6.2 关机/重启（或强制重启）后，手机直接按原厂引导链**实际回到原厂 HyperOS 安卓桌面**；
+  - **回归调试模式（手动在本地 `unixnu.local.toml` 的 `kernel_args` 追加 `"houji-bcb=recovery"`）**：内核重启或触发 panic 前会向 BCB 写入 `boot-recovery`，因此重启后会**先进入 TWRP Recovery**（便于免按键执行 `adb reboot bootloader` 再次 `fastboot boot` 或只读提取日志）；此时在 TWRP 中点击「重启系统」同样可正常回到 HyperOS 安卓桌面。
 
 ### 方式 2：复用或重编 `SILICIUM_UEFI-arm64e.fd`
 

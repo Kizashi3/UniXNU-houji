@@ -25,6 +25,19 @@
 | **`sda34`（独立 `ios18` 分区）** | 承载只读 `SHNGROOT`（`SystemOS` + `OS`）、持久化可写 `100 GiB` APFS `SHNGDATA` 卷，以及尾部 `32 MiB` 持久内核日志环 | 需提前为 iOS 18.6.2 规划好独立 `sda34` 分区 |
 | **`data-22G100-100g.dbr` + `unique_chip_id`** | 首次安装生成的 APFS Data 种子与 8 位十六进制平台种子 | **已有安装严禁再次运行 `--init-data` 或更换 `unique_chip_id`**，否则 Data Volume UUID 变更会导致现有数据无法挂载 |
 
+### 只读确认 `ios18` 根卷前提（仅安卓分区布局时的行为说明）
+
+- **仅原厂安卓分区布局时的预期表现**：`board.toml` 默认启用 `native-ufs-root=1 houji-root-partition=ios18`。`drivers/NativeUfs/RootLayout.h` 在检测到显式 `houji-root-partition` 参数时，**严格只匹配同名 GPT 分区，绝不会回退到 `userdata`（`sda33`）**。因此若设备尚未划分 `ios18` 分区，仅执行 `fastboot boot` 最多运行到 `NativeUfs` 扫描 GPT 并报 `no matching root partition`，随后在挂载根卷前停止（不触碰任何安卓分区）；若已划出空 `ios18` 分区但尚未写入合法的 `SHNGROOT` v1 清单头，则会在校验块 0 魔数阶段停止（`manifestStatus=1`）。
+- **只读核验命令**（在 TWRP 或具备只读块设备访问权限的 Shell 中执行，不产生任何写入）：
+  ```sh
+  # 1. 只读查看 UFS LUN 0 GPT 分区表，确认存在独立 ios18 分区及 LBA 范围（对比 board.toml [userdata]）
+  sgdisk --print /dev/block/sda
+  ls -l /dev/block/by-name/ios18
+
+  # 2. 只读检查 ios18 分区块 0 魔数（已写入合法根卷时应输出 SHNGROOT）
+  dd if=/dev/block/by-name/ios18 bs=4096 count=1 2>/dev/null | head -c 8
+  ```
+
 ---
 
 ## 三、关键启动参数与配置项（`board.toml`）

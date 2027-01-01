@@ -203,7 +203,7 @@ bash scripts/package.sh --no-deps
 | 阶段 | 执行内容 | 预计耗时（首次 / 增量） |
 | :--- | :--- | :--- |
 | **`deps` / `preflight`** | 检查工具链、加载 `houji_ios18_defconfig` 与本地路径配置 | < 5 秒 |
-| **`patches`** | 按 `series` 顺序校验并应用 111 项 `xnu-11417` 内核补丁 | ~10 秒 |
+| **`patches`** | 按 `series` 顺序校验并应用 112 项 `xnu-11417` 内核补丁 | ~10 秒 |
 | **`runtime`**（`build-houji-runtime.py`） | 编译 Mesa IR3 编译器归档、`NativeMetal` V2（4 KiB 签名 `arm64e`）、`HoujiAudio.driver` CoreAudio HAL、键盘几何修正库、GPS Eureka 及蓝牙 Type0/BlueTool 适配组件，封装 `NGPUADD2` 与合并版 TrustCache | ~6–10 分钟 / ~30 秒 |
 | **`kernel`** | 编译 10 项板级静态库（`corecrypto`、`ArmDTPlatform`、`ArmCpu`、`libpthread`、`houji-source-storage`、`houji-display-hid`、`houji-gpu`、`houji-usb`、`houji-iris`）及 `xnu-11417.140.69` 内核 | ~10–15 分钟 / ~1 分钟 |
 | **`prelink`**（`prelink-and-postprocess-houji.py`） | 首次自动构建 `iOS 18.6 / Darwin 24.6.0` RELEASE LTO 参考内核（含 `LC_DYLD_CHAINED_FIXUPS`），随后执行 34-root `XnuPrelink`（零未解析）、4K AMFI + CoreTrust 补丁、全面屏边缘手势锁存补丁（硬断言 `PASS:`）及 WCN7850 / Iris33 固件只读段嵌入 | ~15–20 分钟（仅首次参考内核） / ~2 分钟 |
@@ -225,16 +225,43 @@ bash scripts/package.sh --no-deps
 > [!WARNING]
 > **测试新镜像时请始终使用 `fastboot boot`（纯内存临时启动），严禁直接 `fastboot flash` 刷写原厂 `boot_a` / `boot_b` 分区！** 纯内存引导不改动任何原厂 HyperOS 分区，异常时重启即可恢复原厂系统。
 
+### 6.1 区分“临时加载启动镜像”与“进入系统桌面”的前提
+
+首次在小米 14 上复现时，务必区分以下两个阶段：
+
+1. **仅 RAM 临时加载启动镜像（UEFI → XNU → `NativeUfs`）**：
+   - 即使手机**只有原厂安卓分区布局**（尚未创建 `ios18` 分区），`fastboot boot boot.img` 仍可验证 `BootShim` + `SILICIUM_UEFI.fd` + `DarwinBoot` 校验 `176 MiB` `HOUJIXNU` 载荷（`CRC32 = 0x0525501f`）、拉起 `kernel.macho` 与 UFS 4.0 驱动并扫描 GPT 分区表。
+   - 由于 `board.toml` 默认携带 `native-ufs-root=1 houji-root-partition=ios18`，`drivers/NativeUfs/RootLayout.h` 在显式指定分区名时**严格只匹配 `ios18`，绝不回退到原厂 `userdata`（`sda33`）**。因此缺少 `ios18` 分区时内核会记录 `no matching root partition` 并在挂载根卷前停止（不写入任何安卓分区，也不会进入 iOS 桌面）；仅有空 `ios18` 分区而无合法 `SHNGROOT` v1 清单头时会在校验块 0 魔数阶段停止。
+2. **完整进入 iOS 18.6.2 系统桌面**：
+   - 要求实机已提前预置独立的 **`ios18` 分区（`sda34`）**，并在其中写入 22G100 只读 `SHNGROOT` 根卷（`SystemOS` + `OS`），同时隔离保留原厂 HyperOS `userdata`（`sda33`）只读不写。
+   - 只读核验 `ios18` 分区与 `SHNGROOT` 首块魔数的命令见 [存储、USB 与输入指南](modules/storage-usb-input.md#只读确认-ios18-根卷前提仅安卓分区布局时的行为说明)。
+
+### 6.2 实机启动与重启回程验收
+
 将小米 14 进入 Fastboot 模式并连接电脑：
 
 ```bash
 fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 ```
 
-正常启动表现：
+满足 `ios18` 根卷前提时的正常启动表现：
 - 约 15–30 秒内经过 UEFI 与白苹果进度条进入 iOS 18.6.2 主屏幕；
 - USB 连接电脑可识别 `iPhone15,2 / D73AP / 18.6.2 (22G100)`；
 - 120 Hz DPU 10.0 UBWC 4.0 直出、`NativeMetal` V2 渲染、WCN7850 Wi-Fi / 蓝牙、S3910 触控、实体按键、立体声扬声器、麦克风、手电筒与线性马达均可正常使用。
+
+**重启回程验证（区分默认参数与调试参数）**：
+- **默认 `board.toml` 参数（不带 `houji-bcb=recovery`）**：`fastboot boot` 不触碰 `boot_a/boot_b`、`misc` 与 `userdata`，在 iOS 18.6.2 中关机/重启或强制重启后，手机按原厂引导链**直接实际进入原厂 HyperOS 安卓桌面**，系统与数据完好无损。
+- **调试期手动追加 `houji-bcb=recovery`**：内核重启/panic 前会向 BCB 写入 `boot-recovery`，重启后**进入 TWRP Recovery** 便于免按键执行 `adb reboot bootloader` 或只读采集日志；在 TWRP 中选择「重启系统」即可正常回到 HyperOS 安卓桌面。
+
+### 6.3 实测参考环境与校验口径
+
+| 项目 | 实测参考值 / 校验说明 |
+| :--- | :--- |
+| **机型与地区** | 小米 14 标准版（`houji`，SM8650），国行版（CN，`23127PN0CC`） |
+| **构建期公开固件源** | `board.toml` `[firmware.image]` 锁定国行官方包 **`OS3.0.307.0.WNCCNXM`**（`houji_images_OS3.0.307.0.WNCCNXM_20260921.0000.00_16.0_cn_59aa823eac.tgz`，SHA-256 `2ae5613baf929700ed0137da0f844a21ada61f39d37f7b753ea4e5f808c99ec1`），用于提取 `houji.dtb` 与硬件固件 |
+| **已验证机内底包** | 早期基于国行 `OS3.0.307.0.WNCCNXM` 验证；后续机内升级至国行 `OS4.0.2.0.XNCCN` 底包（基带 `MPSS.DE.5.0-CN-1cb5074db8`）+ `OS4.0.36.0.XNCCNXM` 后，同样通过 `fastboot boot` 实测进桌面与重启回安卓 |
+| **洁净室首次验收提交** | `Kizashi3/UniXNU-houji@d067747` + `Kizashi3/uefi-houji@2f660c5` + `UniXNU@0ae58170` + `NativeMetal@24d15979`（`d067747` 首次验收时为 `NativeMetal@abc03b3`，现文档基线统一至 `24d15979`） |
+| **镜像大小与 SHA-256 口径** | 最终 `boot.img` 大小固定为 `186,447,872 B`、`payload.img` 整卷 `CRC32 = 0x0525501f`；因内嵌每台设备独立的 `unique_chip_id` 与本地 `data-22G100-100g.dbr`（以及可选着色器种子包），不同构建环境的 `boot.img` SHA-256 天然不同，完整本地清单记录于 `package.manifest.json` |
 
 ---
 
