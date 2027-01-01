@@ -62,9 +62,19 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
   - 注意 `Kizashi3/uefi-houji@2f660c5` 中的 `Platforms/Xiaomi/houjiPkg/houji.dsc` / `Include/DXE.inc` 默认引用的是该仓库内置的 `UniXNUPkg/Driver/DarwinBoot/DarwinBoot.inf`（较早快照，不含 `arm64e` 与 `mpss-page=` 补丁）；若从 `uefi-houji` 完整重编 `SILICIUM_UEFI-arm64e.fd`，请将构建目标切到打完 `patches/uefi/*.patch` 后的 `DarwinBootPkg/Driver/DarwinBoot.inf`（EDK II `AARCH64 / RELEASE`），或单独编译 `DarwinBoot.efi` 替换基础 FD 内的驱动。
 - **`BootShim` 编译参数**（源码位于 `Kizashi3/uefi-houji@2f660c5` `BootShim/BootShim.S`，由 `UniXNU/scripts/unixnu/bootimg.py` 自动执行）：
   ```bash
-  clang --target=aarch64-none-elf -c     -DFD_BASE=0xA2D00000     -DFD_SIZE=0x00300000     -DREQUIRES_KERNEL_HEADER=1     BootShim/BootShim.S -o shim.o
+  clang --target=aarch64-none-elf -c \
+    -DFD_BASE=0xA2D00000 \
+    -DFD_SIZE=0x00300000 \
+    -DREQUIRES_KERNEL_HEADER=1 \
+    BootShim/BootShim.S -o shim.o
   llvm-objcopy -O binary shim.o bootshim.bin
   ```
+- **重建 `SILICIUM_UEFI.fd` 时的 Vendor DXE 派发策略与 `ClockDxe` 已知规避说明**：
+  - **DXE 派发顺序与 DEPEX 策略**：保持公开的 9 条 EDK II 核心 `Include/APRIORI.inc`（`144 B`）；将高通 vendor 驱动（`EnvDxeEnhanced` 至 `ButtonsDxe`，不含本身无 DEPEX 的 `ShmBridgeDxeLA` / `ScmDxeCompat` / `TzDxeLA`）的 `DXE_DEPEX` 设为 `TRUE`（`06 08`），并严格保持 `Include/DXE.inc` 的 FV FFS 线性顺序（可消除 `DALModEnv.c+115` 断言）。
+  - **`ClockDxe` 卡在 `Clock_InitCESTA` 的定位与临时规避手段**：在 `houji` 上重建 UEFI 时，因 `SPMI` 与 `PmicDxe` 在 `DXE.inc` 中由于 `0x0C775008` external abort 仍处于禁用状态（仅保留 `RscDxe` / `RscRtDxe`），直接放入官方 `OS3.0.307.0.WNCCNXM` 原厂 `ClockDxe.efi`（`229,376 B`，SHA-256 `f498e08bf978b36af750a3958c83b788d39f786069d31d6483d4df66d4ce69ba`）会在 `Loading driver ... ClockDxe` 后静默卡死——具体停在 `Clock_InitCESTA()`（`0xA6F4`）逐条 rail 循环调用 `0xA668` 处。调试阶段可先将原厂 `ClockDxe.efi` 文件偏移 `0xA810`（`RVA 0xA810`）的 4 字节由 `96 ff ff 97`（`bl 0xa668`）替换为 `e0 03 1f 2a`（`mov w0, wzr`，替换后整文件 PE SHA-256 为 `e92f2fecf8a6fdd28eea4f73c13b309c5e1a1a50fa6f70510fbcf2ff9f45367c`），跳过 `0xA668` 以定位确认已越过 `ClockDxe`（放行后续 `ICBDxe → DALTLMM → I2C`）。
+
+> [!WARNING]
+> **上述 `ClockDxe.efi` 4 字节替换不是根因修复**。它跳过了 CESTA 逐条 rail 的配置逻辑（本质上需要向 PMIC / RSC 获取 rail 信息），仅作为“在 `houji` 上重建 UEFI 时，若 `ClockDxe` 卡在 `Clock_InitCESTA` 的 rail 循环上，可先用这 4 字节定位确认，然后再去补齐 PMIC / RSC”的已知临时规避手段。彻底的根因修复路线是先解决 `0x0C775008` SPMI arbiter 访问异常、把 `SPMI` / `PmicDxe` / RSC 协议栈正常拉起，待 `0xA668` 自然不再卡死后即可彻底移除该 4 字节规避。
 
 ### 方式 3：SharkyBoot 独立双系统冷启（进阶，需提前备份原厂分区）
 
@@ -90,6 +100,7 @@ fastboot boot ../UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
 | 现象 / 报错 | 常见原因 | 解决方案 |
 | :--- | :--- | :--- |
 | `fastboot boot` 传输成功但黑屏/立刻重启进澎湃 | `houji.dtb` 缺失或未合并 DTBO；或 `ramdisk_offset` 与 UEFI FD / `ramoops` 物理区间重叠 | 使用 `extract-houji-firmware.py` 重新生成合并版 `.cache/firmware/uefi/houji.dtb`，并核对 `board.toml` `[bootimg.image]` 未被改动 |
+| 自编 `SILICIUM_UEFI.fd` 停在 `Loading driver ... ClockDxe` 且其后无输出（或触发 `DALModEnv.c+115` 断言） | `SPMI`/`PmicDxe` 禁用状态下原厂 `ClockDxe.efi` 卡在 `Clock_InitCESTA()` 逐条 rail 调用（`0xA668`）；或高通 vendor 驱动 DEPEX / FFS 顺序偏离 `DXE.inc` | 保持 9 条 `APRIORI` + 高通 vendor 驱动 `TRUE`（`06 08`）DEPEX + 严格 `DXE.inc` 顺序；定位阶段可先按「方式 2」中 `ClockDxe.efi` `0xA810` 的 4 字节临时规避确认越过 `ClockDxe`（**它不是根因修复**），根治需解决 `0x0C775008` SPMI arbiter 异常并补齐 PMIC / RSC 栈 |
 | UEFI 菜单卡住或报 `HOUJIXNU` 卷校验失败 | 手动修改了 `payload.img` 内容但未重新锁定 FAT32 整卷 CRC32 | 运行 `scripts/fix-houji-payload-crc.py` 修正至 `0x0525501f`（通过 `scripts/package.sh` 打包会自动完成） |
 | `patch_dualboot_img.py` 报 `Expected 96 MiB stock boot.img` | 输入的不是从设备完整提取的 96 MiB（`0x6000000`）原厂 `boot_a` 镜像（含尾部 `AVB0`+`AVBf`） | 在 TWRP 中通过 `dd if=/dev/block/by-name/boot_a` 提取完整 96 MiB 原厂镜像 |
 | 早期内核尚未起 USB 就崩溃，看不到日志 | 早期日志保存在物理内存 `0xA7000000`（4 MiB `ramoops`）与 `sda34` 尾部 32 MiB 持久日志环 | 重启进入 TWRP 后查看 `/sys/fs/pstore/` 或读取 `sda34` 尾部 32 MiB 日志环定位 panic 调用栈 |
