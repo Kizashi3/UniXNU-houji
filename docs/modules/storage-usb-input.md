@@ -27,6 +27,9 @@
 
 ### 只读确认 `ios18` 根卷前提（仅安卓分区布局时的行为说明）
 
+> [!WARNING]
+> **请按 GPT 分区名 `ios18` 识别，切勿硬按 `sda34` 分区编号写入！** 部分地区/底包或第三方 Android ROM（例如部分 PixelOS / 国行分区表）中原厂 `sda34` 本身就是 `super_ext` 等已有分区。`NativeUfs` 的 `houji-root-partition=ios18` 严格按 **GPT 分区名 `ios18`** 匹配而非按编号硬编码；划分或写入前务必先用 `sgdisk --print /dev/block/sda` 核实真实分区名与扇区边界，严禁直接覆盖原厂分区。
+
 - **仅原厂安卓分区布局时的预期表现**：`board.toml` 默认启用 `native-ufs-root=1 houji-root-partition=ios18`。`drivers/NativeUfs/RootLayout.h` 在检测到显式 `houji-root-partition` 参数时，**严格只匹配同名 GPT 分区，绝不会回退到 `userdata`（`sda33`）**。因此若设备尚未划分 `ios18` 分区，仅执行 `fastboot boot` 最多运行到 `NativeUfs` 扫描 GPT 并报 `no matching root partition`，随后在挂载根卷前停止（不触碰任何安卓分区）；若已划出空 `ios18` 分区但尚未写入合法的 `SHNGROOT` v1 清单头，则会在校验块 0 魔数阶段停止（`manifestStatus=1`）。
 - **只读核验命令**（在 TWRP 或具备只读块设备访问权限的 Shell 中执行，不产生任何写入）：
   ```sh
